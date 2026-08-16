@@ -112,13 +112,14 @@ Current status: **pre-Milestone A.** Git initialized (branch `master`), docs and
 ```
 docs/ARCHITECTURE.md   # the v0.1 spec — authoritative
 docs/notes/            # study notes: how real systems solve X, what we picked
+docs/notes/stack.md        # tooling decisions + rejected alternatives
 docs/notes/roadmap.md      # post-v0.1 backlog (deliberately outside the spec)
 docs/notes/source-video.md # source material the roadmap derives from
 src/                   # target layout in ARCHITECTURE.md §21
 tests/
 ```
 
-**Commands:** none exist yet. Stack is TypeScript on Node (§23), so the usual `npm run build` / `npm test` shape will apply once scaffolded — verify against the real `package.json` rather than assuming.
+**Commands:** none exist yet — nothing is scaffolded. Stack is TypeScript on **Node 24** with **pnpm**; full reasoning and rejected alternatives in `docs/notes/stack.md`. Node 24 strips types natively, so there is no build step: `.ts` files run directly and `tsc --noEmit` is a separate check. Verify against the real `package.json` once it exists rather than assuming.
 
 **Testing** (§20): the valuable tests are not UI tests. Drive the loop with a **fake provider** returning predetermined tool calls, then assert event order and resulting file state — deterministic, no model spend. Unit-test the safety-carrying boundaries: path restrictions, permission decisions, schema validation, provider normalization, config precedence, session serialization.
 
