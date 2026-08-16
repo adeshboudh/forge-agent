@@ -112,8 +112,8 @@ Current status: **pre-Milestone A.** Git initialized (branch `master`), docs and
 ```
 docs/ARCHITECTURE.md   # the v0.1 spec — authoritative
 docs/notes/            # study notes: how real systems solve X, what we picked
-docs/notes/roadmap.md  # post-v0.1 backlog (deliberately outside the spec)
-transcript.md          # source material for the roadmap
+docs/notes/roadmap.md      # post-v0.1 backlog (deliberately outside the spec)
+docs/notes/source-video.md # source material the roadmap derives from
 src/                   # target layout in ARCHITECTURE.md §21
 tests/
 ```

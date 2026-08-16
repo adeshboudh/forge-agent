@@ -2,7 +2,7 @@
 
 **Status:** backlog, not spec. `docs/ARCHITECTURE.md` defines v0.1 and stays authoritative. Nothing here starts before Milestone A ships.
 
-**Source:** ["How I Interview AI Engineers (And the Projects That'd Impress Me)"](https://www.youtube.com/watch?v=XRQ6YTdU0fU) — Harkirat, ~July 2026. Full transcript at `transcript.md`. The video frames five interview questions asked of candidates at a coding-agent company, plus seven projects worth building.
+**Source:** ["How I Interview AI Engineers (And the Projects That'd Impress Me)"](https://www.youtube.com/watch?v=XRQ6YTdU0fU) — Harkirat, ~July 2026. Structured summary at [`source-video.md`](./source-video.md). The video frames five interview questions asked of candidates at a coding-agent company, plus seven projects worth building.
 
 ---
 
