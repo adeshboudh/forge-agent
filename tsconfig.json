@@ -1,0 +1,28 @@
+{
+  "compilerOptions": {
+    "target": "esnext",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "lib": ["esnext"],
+    "types": ["node"],
+
+    // Node 24 strips types rather than compiling them, so tsc never emits.
+    // It is a checker only -- the mypy of this project.
+    "noEmit": true,
+
+    // Reject any syntax that cannot be erased (enums, namespaces, parameter
+    // properties, decorators). Without this we would only find out at runtime.
+    "erasableSyntaxOnly": true,
+
+    // Node requires the real file extension in import specifiers, so we import
+    // "./events.ts" -- not "./events". These two flags make tsc accept that.
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "skipLibCheck": true
+  },
+  "include": ["src/**/*.ts", "tests/**/*.ts"]
+}
