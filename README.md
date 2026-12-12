@@ -4,7 +4,20 @@ An educational reimplementation of a production coding-agent harness, in Rust. T
 
 ## Status
 
-Milestone A in progress. The agent loop, `read_file`, permissions and the JSONL session store are built and tested against a scripted provider. **There is no real model adapter yet, so `forge` cannot run a task.**
+Milestone A in progress. `forge` can answer a prompt by reading files through Meta's Model API. It has one tool, `read_file`. The adapter is tested against a local mock server and has been run once against the live API.
+
+## Run
+
+```bash
+export MODEL_API_KEY=...            # from the Meta Model API dashboard; forge does not read .env itself
+cargo run -- "read Cargo.toml and explain what this project does"
+```
+
+> **Data terms.** The default model, `muse-spark-1.3-contributor`, is discounted in exchange for [permission to train future Meta models](https://dev.meta.ai/docs/pricing-rate-limits) on your prompts, code, files and replies. For work that must not be shared, use `--model muse-spark-1.3` or set `FORGE_MODEL`.
+>
+> `read_file` contents are sent to the model. Files that look like secrets by name (`.env`, `*.pem`, `*.key`, SSH keys and similar) are refused, but a secret inside any other file is not detected.
+
+`FORGE_BASE_URL` points the adapter at another OpenAI-compatible server. `MODEL_API_KEY` is sent to whatever it names. Sessions are logged to `~/.forge-agent/sessions/`.
 
 ## Develop
 

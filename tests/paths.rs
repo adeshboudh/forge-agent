@@ -126,3 +126,48 @@ fn is_inside_compares_components_not_prefixes() {
     assert!(!inside("/etc/passwd"));
     assert!(!inside("/"));
 }
+
+#[test]
+fn rejects_secret_files_by_name() {
+    let (_tmp, root, _) = fixture();
+    for input in [
+        ".env",
+        "src/.ENV.local",
+        "prod.env",
+        "server.pem",
+        "tls.key",
+        "id_ed25519",
+        ".netrc",
+        "credentials.json",
+        ".ssh/config",
+        ".aws/anything",
+    ] {
+        assert_rejected(input, &root, "secrets file");
+    }
+}
+
+#[test]
+fn a_symlink_cannot_disguise_a_secret_either_way() {
+    let (_tmp, root, _) = fixture();
+    fs::write(root.join(".env"), "KEY=1\n").unwrap();
+    fs::write(root.join("plain.txt"), "KEY=2\n").unwrap();
+    symlink(".env", root.join("notes.txt")).unwrap();
+    symlink("plain.txt", root.join(".env.local")).unwrap();
+
+    assert_rejected("notes.txt", &root, "secrets file");
+    assert_rejected(".env.local", &root, "secrets file");
+}
+
+#[test]
+fn allows_templates_and_lookalikes() {
+    let (_tmp, root, _) = fixture();
+    for input in [
+        ".env.example",
+        ".env.sample",
+        "src/env.rs",
+        "monkey.txt",
+        "id_rsa.pub",
+    ] {
+        assert!(resolve_in_workspace(input, &root).is_ok(), "{input}");
+    }
+}

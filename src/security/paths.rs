@@ -30,6 +30,52 @@ pub fn is_inside(root: &Path, target: &Path) -> bool {
     target.starts_with(root)
 }
 
+/// Does this path name a file that usually holds credentials?
+///
+/// Whatever a tool reads is sent to the model provider and written to the
+/// session log, so these are refused outright.
+///
+/// NAIVE: judged by name only. A key pasted into another file, or a hard link
+/// to one of these, gets through. Production also scans content. Tools that
+/// walk directories (`grep`) must call this for every file they find.
+pub fn is_secret(relative: &Path) -> bool {
+    const PRIVATE_DIRS: [&str; 3] = [".ssh", ".aws", ".gnupg"];
+    const NAMES: [&str; 9] = [
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        "credentials",
+        "credentials.json",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+        "id_rsa",
+    ];
+    const TEMPLATES: [&str; 3] = [".env.example", ".env.sample", ".env.template"];
+
+    let lower: Vec<String> = relative
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect();
+    if lower
+        .iter()
+        .any(|part| PRIVATE_DIRS.contains(&part.as_str()))
+    {
+        return true;
+    }
+    let Some(name) = lower.last().map(String::as_str) else {
+        return false;
+    };
+    if TEMPLATES.contains(&name) {
+        return false;
+    }
+    NAMES.contains(&name)
+        || name.starts_with(".env.")
+        || [".env", ".pem", ".key"]
+            .iter()
+            .any(|end| name.ends_with(end))
+}
+
 /// Fold `.` and `..` textually, without touching the disk.
 fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -108,7 +154,8 @@ pub fn resolve_in_workspace(input: &str, workspace_root: &Path) -> Result<Resolv
         .canonicalize()
         .map_err(|e| format!("cannot open workspace: {e}"))?;
     // `join` with an absolute input discards `root`; containment catches that.
-    let absolute = resolve_links(&normalize(&root.join(input)))?;
+    let requested = normalize(&root.join(input));
+    let absolute = resolve_links(&requested)?;
 
     let Ok(relative) = absolute.strip_prefix(&root) else {
         return Err(format!(
@@ -116,6 +163,13 @@ pub fn resolve_in_workspace(input: &str, workspace_root: &Path) -> Result<Resolv
             root.display()
         ));
     };
+    // Both names: a harmless one may link to a secret, and the reverse.
+    let asked_for = requested.strip_prefix(&root).unwrap_or(&requested);
+    if is_secret(relative) || is_secret(asked_for) {
+        return Err(format!(
+            "{input} looks like a secrets file, so it is not read"
+        ));
+    }
     let relative = if relative.as_os_str().is_empty() {
         PathBuf::from(".")
     } else {

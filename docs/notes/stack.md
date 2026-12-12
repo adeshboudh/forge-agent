@@ -14,6 +14,7 @@ What we picked, what we rejected, and why. Written for a Python developer.
 | `tokio` | `asyncio` | the runtime is a library you choose |
 | `spawn_blocking` | `asyncio.to_thread` | |
 | trait | `typing.Protocol` | implemented explicitly, not by shape |
+| `reqwest` | HTTPS to the model provider |
 | `clap` | `argparse` / Typer | |
 | `tracing` | `logging` / structlog | |
 
@@ -31,7 +32,7 @@ The work is waiting on a model, a child process or a user. One thread is enough,
 
 ## Provider calls: raw HTTP, no SDK
 
-An SDK hides what this project exists to learn: how tool calls are encoded, how deltas arrive, how usage is reported. The cost is writing our own retry and error handling. `reqwest` is added with the first real adapter.
+An SDK hides what this project exists to learn: how tool calls are encoded, how deltas arrive, how usage is reported. The cost is writing our own retry and error handling. HTTP goes through `reqwest` with `rustls`.
 
 ## Dependencies
 
@@ -46,7 +47,7 @@ An SDK hides what this project exists to learn: how tool calls are encoded, how 
 | `tracing`, `tracing-subscriber` | diagnostics |
 | `tempfile` (tests) | throwaway directories |
 
-Deferred until used: `reqwest`, `portable-pty`, `ratatui`.
+Deferred until used: `portable-pty`, `ratatui`.
 
 The rule: no library may make a core concept disappear. The agent loop, tool dispatch and permission engine are written by hand (`AGENTS.md` §2).
 

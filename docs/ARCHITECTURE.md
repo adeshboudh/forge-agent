@@ -241,7 +241,7 @@ Provider adapters are responsible for:
 Order of adapters:
 
 1. A scripted fake, for tests (built)
-2. OpenAI-compatible HTTP (covers DeepSeek, Ollama, vLLM)
+2. OpenAI-compatible Chat Completions, configured for Meta's Model API (built)
 3. Additional providers as needed
 
 The agent runtime should not change when a new provider is added.
@@ -311,7 +311,7 @@ Record event
 Return result to model
 ```
 
-Path-taking tools must resolve paths through `security::paths`, which follows symlinks one component at a time.
+Path-taking tools must resolve paths through `security::paths`, which follows symlinks one component at a time and refuses files that look like secrets by name. A tool that walks directories must apply the same check to each file it finds.
 
 ### 8.3 Tool result format
 
@@ -705,9 +705,9 @@ One package: a library and the `forge` binary. A workspace split is mechanical i
 | Provider contract, fake provider | built |
 | Permissions (read-only), dispatcher, agent loop | built |
 | JSONL session store, session state | built |
-| OpenAI-compatible adapter | next |
+| OpenAI-compatible adapter (Meta) | built |
 | `list_directory`, `grep`, `find_files` | next |
-| CLI rendering | next |
+| CLI rendering | built |
 
 ```bash
 forge "inspect this repository and explain where authentication is implemented"
@@ -753,7 +753,7 @@ Provider switching, persistent memory and stricter sandboxing or worktrees stay 
 
 These do not need to be answered before Milestone A, but should be tracked:
 
-1. Which provider/model is the default for local development?
+1. ~~Default provider and model?~~ Meta, `muse-spark-1.3-contributor` (its content may be used for training).
 2. ~~SDK or raw HTTP?~~ Raw HTTP (`docs/notes/stack.md`).
 3. What patch format should `edit_file` support first?
 4. How should shell command classification work across Linux and macOS, and is Windows in scope?
@@ -798,7 +798,7 @@ If this works without the CLI containing agent logic, without the model directly
 
 ## 26. Next action
 
-Finish Milestone A: the OpenAI-compatible adapter, `list_directory`, `grep`, `find_files`, and a CLI that renders events. The first end-to-end target is:
+Finish Milestone A: add `list_directory`, `grep` and `find_files`. The first end-to-end target is:
 
 ```bash
 forge "read Cargo.toml and explain what this project does"

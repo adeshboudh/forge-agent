@@ -1,2 +1,3 @@
 pub mod fake;
+pub mod openai_compatible;
 pub mod provider;

@@ -95,7 +95,7 @@ Defined in `docs/ARCHITECTURE.md` §22, not repeated here: **A** read-only agent
 
 **After D:** `docs/notes/roadmap.md`: benchmark harness, crash durability, compaction, observability, model router. Backlog only. Nothing there starts before A ships.
 
-Current status: **Milestone A in progress.** The core loop, one tool, the fake provider and the JSONL store are built and tested. There is no real provider yet, so `forge` cannot run a task.
+Current status: **Milestone A in progress.** The core loop, `read_file`, the JSONL store and a Meta adapter are built and tested. Search and listing tools are next.
 
 ---
 
