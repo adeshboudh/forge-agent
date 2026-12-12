@@ -4,3 +4,4 @@
 !.env.example
 .forge-agent/
 target/
+.idea/
