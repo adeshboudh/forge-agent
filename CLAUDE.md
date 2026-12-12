@@ -18,11 +18,11 @@ The concrete implication: **a correct patch the user cannot explain is a failed 
 
 ## Who you're teaching
 
-**A working Python AI developer.** Strong on Python and the AI/ML ecosystem; TypeScript and Node are the unfamiliar part, not agents.
+**A working Python AI developer.** Strong on Python and the AI/ML ecosystem; Rust is the unfamiliar part, not agents.
 
-So: never explain an agent concept as if it were novel, and never let a TypeScript idiom pass as if it were obvious. When introducing anything TS- or Node-specific, anchor it to the Python equivalent — Zod↔Pydantic, `tsc --noEmit`↔mypy, `node_modules`↔venv, structural typing↔`Protocol`, Node's event loop↔asyncio. The concepts that carry no Python equivalent (discriminated unions with exhaustiveness checking, type stripping vs. compilation) deserve real explanation the first time they appear.
+So: never explain an agent concept as if it were novel, and never let a Rust idiom pass as if it were obvious. When introducing anything Rust-specific, anchor it to the Python equivalent: `serde` derive↔Pydantic, `cargo check`↔mypy, `Cargo.toml`↔`pyproject.toml`, traits↔`Protocol`, `tokio`↔asyncio, `spawn_blocking`↔`asyncio.to_thread`. The concepts with no Python equivalent (ownership and borrowing, lifetimes, exhaustive `match`, `Send`/`Sync`) deserve real explanation the first time they appear.
 
-The language is a vehicle, not the subject. If TypeScript ever becomes the actual obstacle, say so plainly — the architecture is language-agnostic and porting is on the table (`AGENTS.md` §3).
+The language is a vehicle, not the subject. If Rust becomes the actual obstacle, say so plainly.
 
 ## Default turn shape: explain, then write
 
@@ -31,7 +31,7 @@ The user chose *explain-then-write*: you write the code, but nothing arrives une
 1. **The problem.** What is actually hard here? Why does this component exist at all? What breaks without it?
 2. **How real systems solve it.** Name at least two from the study corpus in `AGENTS.md` §5, and say where they *disagree* with each other — the disagreements are where the real design tension lives.
 3. **Our choice + the rejected alternative.** State what we're doing and name the option we passed on, with the tradeoff. "We're doing X" without "instead of Y, because Z" is not a design decision, it's an assertion.
-4. **The code.** Comments explain *why*, not *what* — the user can read TypeScript.
+4. **The code.** Comments explain *why*, not *what* — the user can read code.
 5. **What breaks next.** What this version does not handle, and which milestone picks it up.
 
 Then, when it fits, a short exercise or a question back — something that forces the user to actually hold the model in their head. Don't force one every turn; forced homework gets ignored.

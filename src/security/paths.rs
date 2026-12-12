@@ -1,0 +1,125 @@
+//! Workspace path containment (ARCHITECTURE.md section 9).
+//!
+//! This module alone decides whether a path is inside the workspace. Every
+//! path comes from the model, so it is hostile input by default.
+//!
+//! NAIVE: the check and the later open are two steps, so a process that swaps a
+//! directory for a symlink in between wins. Production closes that by resolving
+//! relative to an open directory (`openat2` with `RESOLVE_BENEATH` on Linux).
+//! We revisit it with sandboxing.
+
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+
+/// Same limit the Linux kernel uses before giving up with `ELOOP`.
+const MAX_SYMLINK_HOPS: u32 = 40;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    pub absolute: PathBuf,
+    pub relative: PathBuf,
+}
+
+/// Is `target` at or beneath `root`, both already absolute and resolved?
+///
+/// `Path::starts_with` compares whole components, unlike `str::starts_with`,
+/// so `/repo-evil` is not inside `/repo`.
+pub fn is_inside(root: &Path, target: &Path) -> bool {
+    target.starts_with(root)
+}
+
+/// Fold `.` and `..` textually, without touching the disk.
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn parts(path: &Path) -> impl DoubleEndedIterator<Item = OsString> + '_ {
+    path.components().map(|c| c.as_os_str().to_owned())
+}
+
+/// Follow every symlink, one component at a time.
+///
+/// `Path::canonicalize` is not enough: it fails on a missing target, and a
+/// *dangling* symlink looks missing while still redirecting a later write.
+/// So we read each link ourselves and keep going, whether or not it exists.
+fn resolve_links(path: &Path) -> Result<PathBuf, String> {
+    let mut pending: VecDeque<OsString> = parts(path).collect();
+    let mut resolved = PathBuf::new();
+    let mut hops = 0;
+
+    while let Some(part) = pending.pop_front() {
+        // Only link targets can still contain these.
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            resolved.pop();
+            continue;
+        }
+        // Pushing "/" replaces the whole path, which is what an absolute link means.
+        resolved.push(&part);
+
+        match resolved.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                hops += 1;
+                if hops > MAX_SYMLINK_HOPS {
+                    return Err("too many symbolic links".into());
+                }
+                let target = resolved.read_link().map_err(|e| e.to_string())?;
+                resolved.pop();
+                for next in parts(&target).rev() {
+                    pending.push_front(next);
+                }
+            }
+            Ok(_) => {}
+            // Nothing there yet: legitimate for a file about to be written.
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(e) => return Err(format!("cannot resolve path: {e}")),
+        }
+    }
+    Ok(resolved)
+}
+
+/// Resolve a model-supplied path against the workspace, or say why not.
+///
+/// The error is a plain message because it goes back to the model, which can
+/// correct itself on the next turn.
+pub fn resolve_in_workspace(input: &str, workspace_root: &Path) -> Result<Resolved, String> {
+    if input.is_empty() {
+        return Err("path is empty".into());
+    }
+    if input.contains('\0') {
+        return Err("path contains a null byte".into());
+    }
+
+    let root = workspace_root
+        .canonicalize()
+        .map_err(|e| format!("cannot open workspace: {e}"))?;
+    // `join` with an absolute input discards `root`; containment catches that.
+    let absolute = resolve_links(&normalize(&root.join(input)))?;
+
+    let Ok(relative) = absolute.strip_prefix(&root) else {
+        return Err(format!(
+            "path escapes the workspace: {input} resolves outside {}",
+            root.display()
+        ));
+    };
+    let relative = if relative.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        relative.to_path_buf()
+    };
+    Ok(Resolved { absolute, relative })
+}

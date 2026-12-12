@@ -2,7 +2,7 @@
 
 Project instructions for any AI agent working in this repository.
 
-> **This file is also a test fixture.** `docs/ARCHITECTURE.md` §14 specifies that the harness we are building discovers and loads `<repo>/AGENTS.md` as project instructions. Once Milestone C lands, forge-agent will read *this file*. Keep it well-formed — it is both documentation and the first real input to our own context builder.
+> **This file is also a test fixture.** `docs/ARCHITECTURE.md` §14 specifies that the harness we are building discovers and loads `<repo>/AGENTS.md` as project instructions. Once Milestone D lands, forge-agent will read *this file*. Keep it well-formed — it is both documentation and the first real input to our own context builder.
 
 ---
 
@@ -12,7 +12,7 @@ Project instructions for any AI agent working in this repository.
 
 The deliverable is *understanding how production agents actually work* — the loop, the tool layer, the permission boundary, the session model, the context budget. Working code is how we prove the understanding is real, not the point in itself.
 
-We are **not** inventing a new agent architecture. We are studying open-source agent harnesses, research papers, and vendor docs, then rebuilding those ideas from scratch in TypeScript so the mechanics stop being magic. Novel ideas are welcome *later*, once we can explain why the existing designs are the way they are. Replicate first, innovate second.
+We are **not** inventing a new agent architecture. We are studying open-source agent harnesses, research papers, and vendor docs, then rebuilding those ideas from scratch in Rust so the mechanics stop being magic. Novel ideas are welcome *later*, once we can explain why the existing designs are the way they are. Replicate first, innovate second.
 
 Concretely: if a design decision in this repo cannot be traced to (a) `docs/ARCHITECTURE.md`, (b) how a real system solves it, or (c) an explicit "we're deliberately doing the naive version first" note — it needs justification.
 
@@ -40,9 +40,7 @@ Concretely: if a design decision in this repo cannot be traced to (a) `docs/ARCH
 
 Project and package: **`forge-agent`**. CLI binary: **`forge`**. User config `~/.forge-agent/config.json`, project config `.forge-agent/config.json`.
 
-`docs/ARCHITECTURE.md` has been updated to match, and is the single authoritative spec. The only surviving `aiv-agent` mention is the rename note in its header, which is deliberate.
-
-A `.docx` export of the same document was removed in commit `bd49496` — verified to contain no unique content — and is recoverable from `0839044` if ever needed.
+`docs/ARCHITECTURE.md` is the single authoritative spec.
 
 ---
 
@@ -54,7 +52,7 @@ The system is one loop — **build context → call model → execute approved t
 
 1. **The CLI is not the agent** (§15, §16). The runtime emits semantic `AgentEvent`s; the CLI only renders them. No provider calls or tool logic in command handlers.
 2. **The runtime is provider-agnostic** (§7). Provider-specific code lives only in adapters. Adding a provider must not touch the runtime.
-3. **The model never executes anything directly** (§8.2, §11). Registry lookup → validation → normalization → permission decision → execute → truncate → record. Permissions are enforced in code; a system prompt is not a security boundary.
+3. **The model never executes anything directly** (§8.2, §11). Registry lookup → validation → permission decision → execute → truncate → record. Permissions are enforced in code; a system prompt is not a security boundary.
 4. **Sessions are events, not messages** (§12). JSONL, one event per line. This is what makes resume, replay, compaction, and cost accounting possible later.
 
 ---
@@ -64,9 +62,9 @@ The system is one loop — **build context → call model → execute approved t
 Before building a component, look at how **at least two** real systems solve it. Write up what you find in `docs/notes/<topic>.md` — comparison first, then what we're picking and why.
 
 **Coding-agent CLIs** — closest to what we're building; steal loop design, permission UX, session handling.
-- **`pi`** — reportedly the whole terminal agent in under ~2,000 lines of readable TypeScript, and the one open-source agent readable in a single pass. If that holds, it is the highest-value read in this corpus: same stack, small enough to hold entirely in your head. *Unverified — confirm early.* Note it ships without sub-agent orchestration yet benchmarks comparably to harnesses that have it.
-- Gemini CLI (open source, TypeScript + Node — same stack as us)
-- OpenAI Codex CLI (open source; note the TS → Rust rewrite and *why*)
+- **`pi`** — reportedly the whole terminal agent in under ~2,000 lines of readable TypeScript (the parts read so far are larger than that suggests), and the one open-source agent readable in a single pass. If that holds, it is the highest-value read in this corpus: small enough to hold entirely in your head. *Unverified — confirm early.* Note it ships without sub-agent orchestration yet benchmarks comparably to harnesses that have it.
+- Gemini CLI (open source, TypeScript)
+- OpenAI Codex CLI (open source, Rust: the closest to our stack; note its TS to Rust rewrite and *why*)
 - opencode / Crush and similar open harnesses
 - Claude Code — closed source, but its docs and observable behavior are a strong reference for permission modes, hooks, and session/compaction UX
 
@@ -93,33 +91,34 @@ Before building a component, look at how **at least two** real systems solve it.
 
 ## 6. Milestones
 
-Per `docs/ARCHITECTURE.md` §22. Each milestone has a success command that must actually run.
+Defined in `docs/ARCHITECTURE.md` §22, not repeated here: **A** read-only agent, **B** coding agent with permissions, **C** background sessions, **D** daily-use CLI.
 
-- **A — read-only agent.** CLI, provider interface + one adapter, agent loop, `read_file` / `list_directory` / `grep` / `find_files`, session events.
-  → `forge "read package.json and explain what this project does"`
-- **B — coding agent.** `edit_file`, `write_file`, `bash`, permission layer, approval flow.
-  → `forge "find the failing test, fix the problem, and run the relevant tests"`
-- **C — usable daily CLI.** Streaming, resume, compaction, `AGENTS.md` loading, model switching, diffs, cancellation, usage reporting.
+**After D:** `docs/notes/roadmap.md`: benchmark harness, crash durability, compaction, observability, model router. Backlog only. Nothing there starts before A ships.
 
-**After C:** `docs/notes/roadmap.md` — benchmark harness, crash durability, compaction, observability, model router. Backlog only. Nothing there starts before A ships; every item on it is more interesting than Milestone A, which is precisely the trap.
-
-Current status: **pre-Milestone A.** Git initialized (branch `master`), docs and agent instructions in place. No source tree, no `package.json`, no test runner yet — the first scaffold is Milestone A.
+Current status: **Milestone A in progress.** The core loop, one tool, the fake provider and the JSONL store are built and tested. There is no real provider yet, so `forge` cannot run a task.
 
 ---
 
 ## 7. Repository conventions
 
 ```
-docs/ARCHITECTURE.md   # the v0.1 spec — authoritative
-docs/notes/            # study notes: how real systems solve X, what we picked
-docs/notes/stack.md        # tooling decisions + rejected alternatives
-docs/notes/roadmap.md      # post-v0.1 backlog (deliberately outside the spec)
-docs/notes/source-video.md # source material the roadmap derives from
-src/                   # target layout in ARCHITECTURE.md §21
+docs/ARCHITECTURE.md     # the v0.1 spec, authoritative
+docs/notes/              # study notes: how real systems solve X, what we picked
+docs/notes/stack.md      # tooling decisions + rejected alternatives
+docs/notes/roadmap.md    # post-v0.1 backlog
+docs/superpowers/        # designs and implementation plans
+src/                     # layout in ARCHITECTURE.md §21
 tests/
 ```
 
-**Commands:** none exist yet — nothing is scaffolded. Stack is TypeScript on **Node 24** with **pnpm**; full reasoning and rejected alternatives in `docs/notes/stack.md`. Node 24 strips types natively, so there is no build step: `.ts` files run directly and `tsc --noEmit` is a separate check. Verify against the real `package.json` once it exists rather than assuming.
+**Commands** (Rust is pinned by `mise.toml`; prefix with `mise exec --` if `cargo` is not on `PATH`):
+
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+cargo run -- "a prompt"
+```
 
 **Testing** (§20): the valuable tests are not UI tests. Drive the loop with a **fake provider** returning predetermined tool calls, then assert event order and resulting file state — deterministic, no model spend. Unit-test the safety-carrying boundaries: path restrictions, permission decisions, schema validation, provider normalization, config precedence, session serialization.
 

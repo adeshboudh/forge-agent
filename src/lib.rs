@@ -1,0 +1,7 @@
+//! forge: a coding-agent harness. See `docs/ARCHITECTURE.md`.
+
+pub mod agent;
+pub mod providers;
+pub mod security;
+pub mod session;
+pub mod tools;

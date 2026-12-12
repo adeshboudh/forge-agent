@@ -1,10 +1,10 @@
 # forge-agent — Architecture v0.1
 
 **Status:** Starting architecture  
-**Renamed:** formerly "AIV Agent Harness" / `aiv-agent`. Package is now `forge-agent`, CLI binary `forge`. The sibling `.docx` export predates the rename and is no longer maintained.  
 **Audience:** Engineering team  
-**Primary implementation:** TypeScript + Node.js  
+**Primary implementation:** Rust, on `tokio`. Linux and macOS  
 **Initial product:** CLI-based autonomous coding agent harness  
+**Signature add-on:** background sessions with visible state (§12.1)  
 
 ---
 
@@ -36,6 +36,8 @@ This document defines the boundaries for **v0.1**. It is intended to guide imple
 6. Stream agent activity to the CLI without coupling the runtime to terminal rendering.
 7. Load project-level instructions such as `AGENTS.md`.
 8. Fail safely and provide enough diagnostics for development.
+9. Use near-zero CPU while idle and bounded memory in long sessions.
+10. Run sessions in the background and report their state (after the core loop).
 
 ### Non-goals for v0.1
 
@@ -44,6 +46,7 @@ Do **not** block the first release on:
 - multi-agent orchestration
 - graphical UI
 - polished full-screen TUI
+- a background daemon
 - browser automation
 - remote distributed execution
 - long-term semantic memory
@@ -147,7 +150,7 @@ The central design is a loop: **build context → call model → execute approve
 | Permission Layer | Decide allow / ask / deny | Tool business logic |
 | Tool Executor | Execute validated tool calls in a controlled context | LLM calls |
 | Session Store | Persist events and metadata | Agent decision-making |
-| Event Bus | Stream runtime activity to consumers | Persistent business state |
+| Event channel | Carry runtime activity to the renderer | Persistent business state |
 | Config Loader | Merge defaults, user config, environment, project config | Runtime orchestration |
 
 ---
@@ -156,86 +159,73 @@ The central design is a loop: **build context → call model → execute approve
 
 ### 6.1 Runtime contract
 
-The runtime receives a user turn and owns the model/tool loop until one of the stopping conditions is reached.
+The runtime receives a user turn and owns the model/tool loop until a stopping condition is reached.
 
-Conceptual interface:
-
-```ts
-export interface AgentRuntime {
-  run(input: AgentInput, session: AgentSession): AsyncIterable<AgentEvent>;
-}
+```rust
+pub async fn run<L: EventLog>(
+    &self,
+    input: &str,
+    log: &mut L,
+    render: mpsc::Sender<Event>,
+    cancel: CancellationToken,
+) -> Result<StopReason, SessionError>;
 ```
+
+`Err` means the log itself failed. Every other problem is recorded as events and ends with a reason.
 
 ### 6.2 Core loop
 
-```ts
-while (!done) {
-  const context = await contextBuilder.build(session);
-
-  const response = await provider.generate({
-    messages: context.messages,
-    tools: toolRegistry.schemas(),
-  });
-
-  session.append(response.events);
-
-  if (!response.toolCalls.length) {
-    done = true;
-    break;
-  }
-
-  for (const call of response.toolCalls) {
-    const result = await toolDispatcher.execute(call, executionContext);
-    session.append(result.event);
-  }
-}
+```text
+record run.start, user.message
+loop:
+    stop if cancelled or out of turns
+    messages = build_messages(log)          # the log is the only history
+    response = provider.generate(messages, tool schemas, cancel)
+    if no tool calls: record the final answer, stop
+    for each call:
+        record tool.call
+        dispatch: lookup, validate, permit, execute, truncate
+        record tool.result                  # even when refused or cancelled
+record run.end
 ```
 
-The real implementation should also handle streaming, cancellation, retries, maximum turns, token limits, malformed tool calls, and provider errors.
+A reply cut off by the output limit is never executed: with tool calls, each gets a failed result and the loop continues; without any, the run ends as an error.
 
 ### 6.3 Stopping conditions
 
-The loop must stop when any of the following occurs:
-
 - the model returns a final response with no tool calls
 - the user cancels the run
-- maximum agent turns are reached
-- maximum tool calls are reached
-- token/cost/runtime budget is reached
+- maximum agent turns are reached (default 30)
+- maximum tool calls are reached (default 100)
+- token/cost/runtime budget is reached (not built yet)
 - an unrecoverable provider or harness error occurs
 - policy explicitly blocks continuation
 
 Never allow an accidental infinite tool loop.
 
+### 6.4 Runtime and resource rules
+
+- A current-thread `tokio` runtime. No polling loops: waiting is always an await on a channel, socket, child process or file notification.
+- Cancellation is a `CancellationToken`, observed with `select!`, including while the provider or a tool is busy.
+- Channels are bounded. An event is written to the log before it is offered to the renderer. A full channel makes the loop wait; cancellation ends the wait.
+- Blocking or CPU-heavy work (file scans, search) runs in `spawn_blocking`.
+- Tool output and scrollback are capped. Large files are streamed, not loaded.
+
 ---
 
 ## 7. Provider abstraction
 
-The internal runtime should speak one normalized protocol.
+The runtime speaks one normalized protocol.
 
-```ts
-export interface LLMProvider {
-  id: string;
-
-  generate(request: ModelRequest): Promise<ModelResponse>;
-
-  stream?(request: ModelRequest): AsyncIterable<ModelStreamEvent>;
-
-  capabilities(): ProviderCapabilities;
+```rust
+pub trait LlmProvider: Send + Sync {
+    fn id(&self) -> &str;
+    fn capabilities(&self) -> ProviderCapabilities;
+    fn generate(&self, request: ModelRequest, cancel: CancellationToken) -> GenerateFuture<'_>;
 }
 ```
 
-Suggested normalized capabilities:
-
-```ts
-interface ProviderCapabilities {
-  toolCalling: boolean;
-  streaming: boolean;
-  reasoning: boolean;
-  vision: boolean;
-  maxContextTokens?: number;
-}
-```
+Capabilities: tool calling, streaming, reasoning, vision, maximum context tokens. Streaming gets its own method when the CLI can render it.
 
 Provider adapters are responsible for:
 
@@ -246,14 +236,13 @@ Provider adapters are responsible for:
 - tool-call normalization
 - streaming normalization
 - usage/token extraction
-- provider-specific errors
+- mapping vendor errors onto `ProviderError`
 
-Initial adapters can be implemented in this order:
+Order of adapters:
 
-1. DeepSeek or OpenAI-compatible provider
-2. OpenAI
-3. Ollama / local OpenAI-compatible endpoint
-4. Additional providers as needed
+1. A scripted fake, for tests (built)
+2. OpenAI-compatible HTTP (covers DeepSeek, Ollama, vLLM)
+3. Additional providers as needed
 
 The agent runtime should not change when a new provider is added.
 
@@ -263,20 +252,26 @@ The agent runtime should not change when a new provider is added.
 
 ### 8.1 Tool contract
 
-```ts
-export interface Tool<TArgs = unknown> {
-  name: string;
-  description: string;
-  schema: JsonSchema;
-  risk: ToolRisk;
+A tool author implements a typed trait; every such tool is automatically usable as an untyped one.
 
-  execute(args: TArgs, ctx: ToolContext): Promise<ToolResult>;
+```rust
+pub trait TypedTool: Send + Sync + 'static {
+    type Args: DeserializeOwned + JsonSchema + Send + 'static;
+    fn name(&self) -> &'static str;
+    fn description(&self) -> &'static str;
+    fn risk(&self) -> ToolRisk;
+    fn validate(&self, args: &Self::Args) -> Result<(), String>;
+    fn run(&self, args: Self::Args, ctx: ToolContext) -> impl Future<Output = ToolOutcome> + Send;
 }
 ```
 
+The registry holds the object-safe `Tool` trait, which splits `prepare` (parse and validate, runs nothing) from `Invocation::execute`. The permission decision happens between them.
+
+One `Args` type yields both the schema sent to the model and the parser. A schema range only describes a limit; `validate` or the type must enforce it.
+
 Recommended first tools:
 
-- `read_file`
+- `read_file` (built)
 - `write_file`
 - `edit_file`
 - `list_directory`
@@ -293,10 +288,7 @@ LLM tool call
 Tool Registry lookup
    |
    v
-Argument validation
-   |
-   v
-Path / command normalization
+Argument validation (prepare)
    |
    v
 Permission evaluation
@@ -307,7 +299,7 @@ Permission evaluation
    |
    +---- ALLOW
    v
-Execute
+Execute (path and command normalization happen here or in prepare)
    |
    v
 Normalize/truncate result
@@ -319,20 +311,20 @@ Record event
 Return result to model
 ```
 
+Path-taking tools must resolve paths through `security::paths`, which follows symlinks one component at a time.
+
 ### 8.3 Tool result format
 
-Tool results should be structured even when the provider eventually receives text.
-
-```ts
-interface ToolResult {
-  ok: boolean;
-  output?: string;
-  error?: string;
-  metadata?: Record<string, unknown>;
+```rust
+pub struct ToolOutcome {
+    pub ok: bool,
+    pub output: Option<String>,
+    pub error: Option<String>,
+    pub metadata: Option<Value>,
 }
 ```
 
-Do not expose unlimited stdout or enormous files to the model. Add truncation and size limits early.
+Do not expose unlimited output to the model. Tools bound themselves, the dispatcher has a backstop, and truncation is always stated in the text.
 
 ---
 
@@ -404,38 +396,26 @@ Permissions must be enforced by the harness, never only described in the system 
 
 A session represents one continuous agent workspace conversation.
 
-Recommended metadata:
+One event per line, in `~/.forge-agent/sessions/<id>.jsonl`. Each carries `seq`, `ts` and `turn`; `cwd`, provider and model are recorded in `run.start`. Files are readable by the owner only.
 
-```ts
-interface Session {
-  id: string;
-  createdAt: string;
-  updatedAt: string;
-  cwd: string;
-  provider: string;
-  model: string;
-  events: AgentEvent[];
-}
-```
-
-Store sessions as JSONL initially. One event per line keeps append operations simple and makes debugging easy.
+A newline commits a line. Reopening cuts an unfinished tail; a finished line that does not parse is an error. Transient events (streaming deltas, live tool output) are never written and do not use up a `seq`. Nothing calls `fsync` yet.
 
 Example:
 
 ```json
-{"type":"session.start","sessionId":"abc123","cwd":"/repo"}
+{"type":"run.start","input":"fix the auth test","cwd":"/repo","provider":"fake","model":"fake-1"}
 {"type":"user.message","text":"fix the auth test"}
-{"type":"assistant.text","text":"I will inspect the authentication code."}
+{"type":"assistant.message","text":"I will inspect the authentication code."}
 {"type":"tool.call","id":"t1","tool":"grep","args":{"pattern":"authenticate"}}
 {"type":"tool.result","id":"t1","ok":true,"output":"..."}
-{"type":"assistant.final","text":"Fixed the timeout and tests pass."}
+{"type":"run.end","reason":"final_response"}
 ```
 
 ### Why events instead of only messages?
 
 Events let us later implement:
 
-- resume
+- resume and crash recovery
 - replay
 - debugging
 - analytics
@@ -443,6 +423,22 @@ Events let us later implement:
 - context compaction
 - branching
 - alternate UIs
+
+### 12.1 Session state and background sessions
+
+State is computed from the log and an exclusive lock on `<id>.lock`, never stored. It describes the latest run.
+
+| State | Condition |
+|---|---|
+| `running` | lock held, no unanswered `approval.required` |
+| `waiting_approval` | lock held, unanswered `approval.required` |
+| `completed` | `run.end` with `final_response` |
+| `cancelled` | `run.end` with `cancelled` |
+| `failed` | `run.end` with any other reason |
+| `interrupted` | no `run.end` and lock free |
+
+Planned: one detached process per session, `forge ps` reading these files on demand, `forge attach` following the log through file notifications, and a per-session Unix socket for approvals and cancellation. There is no daemon. Rejected: a supervising daemon (its own lifecycle, shared failure) and tmux as the substrate (external dependency, and the log is needed anyway). `portable-pty` is only needed if `bash` must give a child a terminal.
+
 
 ---
 
@@ -494,33 +490,19 @@ v0.1 should keep discovery simple. Later versions can support hierarchical instr
 
 ## 15. Event stream and presentation
 
-The agent runtime should emit semantic events rather than printing directly.
+The runtime emits semantic events and never prints.
 
-```ts
-type AgentEvent =
-  | { type: "run.start" }
-  | { type: "assistant.delta"; text: string }
-  | { type: "tool.start"; id: string; tool: string; args: unknown }
-  | { type: "tool.output"; id: string; output: string }
-  | { type: "tool.end"; id: string; ok: boolean }
-  | { type: "approval.required"; request: ApprovalRequest }
-  | { type: "usage"; inputTokens: number; outputTokens: number }
-  | { type: "error"; message: string }
-  | { type: "run.end" };
+```rust
+enum EventPayload {
+    RunStart, RunEnd,
+    UserMessage, AssistantDelta, AssistantMessage,
+    ToolCall, ToolOutput, ToolResult,
+    ApprovalRequired, ApprovalDecision,
+    Usage, Error,
+}
 ```
 
-The CLI subscribes to these events and decides how they look on screen.
-
-This is what later allows the same core runtime to power:
-
-```text
-CLI
-TUI
-VS Code extension
-Web UI
-RPC/headless server
-Tests
-```
+Each variant has fields and is tagged `type` on the wire (`run.start`, `tool.call`, ...). The CLI decides how they look. The same stream can power a TUI, an editor extension, a web UI, a headless server and tests.
 
 ---
 
@@ -544,6 +526,9 @@ forge "explain this repository"
 forge -p "fix the failing test"
 forge --model deepseek/<model>
 forge --resume <session-id>
+forge --detach "fix the failing test"
+forge ps
+forge attach <session-id>
 ```
 
 Suggested interactive commands:
@@ -644,7 +629,7 @@ v0.1 should collect enough information to debug agent behavior:
 
 Do not log secrets or unrestricted file contents by default.
 
-A `--debug` mode can expose more diagnostics during development.
+Diagnostics go through `tracing` to stderr. A `--debug` mode can expose more during development.
 
 ---
 
@@ -686,132 +671,65 @@ Run against a small fixture repository and optionally a real provider behind an 
 
 ---
 
-## 21. Recommended repository structure
+## 21. Repository structure
 
 ```text
 forge-agent/
 ├── AGENTS.md
-├── ARCHITECTURE.md
 ├── README.md
-├── package.json
-├── tsconfig.json
-│
+├── Cargo.toml
+├── mise.toml
+├── docs/            # this file, study notes, designs and plans
 ├── src/
-│   ├── agent/
-│   │   ├── runtime.ts
-│   │   ├── context-builder.ts
-│   │   ├── events.ts
-│   │   └── types.ts
-│   │
-│   ├── providers/
-│   │   ├── provider.ts
-│   │   ├── registry.ts
-│   │   └── deepseek.ts
-│   │
-│   ├── tools/
-│   │   ├── tool.ts
-│   │   ├── registry.ts
-│   │   ├── dispatcher.ts
-│   │   ├── read-file.ts
-│   │   ├── write-file.ts
-│   │   ├── edit-file.ts
-│   │   ├── grep.ts
-│   │   ├── find-files.ts
-│   │   └── bash.ts
-│   │
-│   ├── security/
-│   │   ├── permissions.ts
-│   │   ├── command-policy.ts
-│   │   └── paths.ts
-│   │
-│   ├── session/
-│   │   ├── session.ts
-│   │   ├── jsonl-store.ts
-│   │   └── compaction.ts
-│   │
-│   ├── config/
-│   │   ├── config.ts
-│   │   └── loader.ts
-│   │
-│   ├── cli/
-│   │   ├── main.ts
-│   │   ├── repl.ts
-│   │   ├── renderer.ts
-│   │   └── commands.ts
-│   │
-│   └── index.ts
-│
+│   ├── lib.rs
+│   ├── main.rs      # argument parsing and rendering only
+│   ├── agent/       # events, runtime, context
+│   ├── providers/   # provider, fake
+│   ├── tools/       # tool, registry, dispatcher, read_file
+│   ├── security/    # permissions, paths
+│   └── session/     # event log, store, state
 └── tests/
-    ├── agent/
-    ├── tools/
-    ├── security/
-    └── fixtures/
 ```
 
-This is a suggested starting layout, not a permanent API commitment.
+One package: a library and the `forge` binary. A workspace split is mechanical if it becomes useful.
 
 ---
 
-## 22. First implementation slice
+## 22. Milestones
 
-The first vertical slice should be intentionally narrow.
+### Milestone A: read-only agent
 
-### Milestone A — read-only agent
-
-Implement:
-
-```text
-CLI
-Provider interface
-one provider adapter
-Agent loop
-read_file
-list_directory
-grep
-find_files
-session events
-```
-
-Success condition:
+| Part | Status |
+|---|---|
+| Events, tool contract, registry, `read_file`, path containment | built |
+| Provider contract, fake provider | built |
+| Permissions (read-only), dispatcher, agent loop | built |
+| JSONL session store, session state | built |
+| OpenAI-compatible adapter | next |
+| `list_directory`, `grep`, `find_files` | next |
+| CLI rendering | next |
 
 ```bash
 forge "inspect this repository and explain where authentication is implemented"
 ```
 
-### Milestone B — coding agent
+### Milestone B: coding agent
 
-Add:
-
-```text
-edit_file
-write_file
-bash
-permission layer
-approval flow
-```
-
-Success condition:
+`edit_file`, `write_file`, `bash`, permission modes, approval flow.
 
 ```bash
 forge "find the failing test, fix the problem, and run the relevant tests"
 ```
 
-### Milestone C — usable daily CLI
+### Milestone C: background sessions
 
-Add:
+`--detach`, `forge ps`, `forge attach`, approvals over the session socket (§12.1). Comes after B because `waiting_approval` needs approvals to exist.
 
-```text
-streaming
-resume
-context compaction
-AGENTS.md loading
-model switching
-better diffs
-cancellation
-usage reporting
-```
+### Milestone D: usable daily CLI
 
-Only after these milestones should the project invest heavily in a full-screen TUI, plugins/MCP, subagents, or advanced sandboxing.
+Streaming, resume, context compaction, `AGENTS.md` loading, model switching, diffs, cancellation from the keyboard, usage reporting, fleet view (`ratatui`).
+
+Provider switching, persistent memory and stricter sandboxing or worktrees stay separate modules and block nothing above.
 
 ---
 
@@ -819,12 +737,12 @@ Only after these milestones should the project invest heavily in a full-screen T
 
 | Decision | v0.1 choice | Reason |
 |---|---|---|
-| Language | TypeScript | Fast iteration and strong ecosystem for CLI/provider integrations |
-| Runtime | Node.js | Portable and simple development workflow |
+| Language | Rust | Single binary, low idle footprint, suited to long-running background sessions |
+| Async runtime | `tokio`, current-thread | Event-driven waiting and cancellation |
 | Session format | JSONL | Append-friendly, inspectable, easy to debug |
 | UI | Standard CLI/REPL | Avoid TUI complexity before runtime is stable |
-| Provider design | Adapter interface | Enables model/provider replacement |
-| Tool validation | JSON Schema-compatible validation | Same schemas can be exposed to models |
+| Provider design | Adapter trait, raw HTTP | Enables model/provider replacement |
+| Tool validation | `serde` types plus `schemars` schemas | One declaration validates and describes |
 | Editing | Dedicated edit/write tools | Safer and more observable than shell-only editing |
 | Permissions | Central allow/ask/deny engine | Keeps security separate from prompting |
 | Runtime output | Event stream | Decouples agent core from UI |
@@ -836,9 +754,9 @@ Only after these milestones should the project invest heavily in a full-screen T
 These do not need to be answered before Milestone A, but should be tracked:
 
 1. Which provider/model is the default for local development?
-2. Do we use a provider SDK or raw HTTP adapters?
+2. ~~SDK or raw HTTP?~~ Raw HTTP (`docs/notes/stack.md`).
 3. What patch format should `edit_file` support first?
-4. How should shell command classification work across Windows/Linux/macOS?
+4. How should shell command classification work across Linux and macOS, and is Windows in scope?
 5. What is the default tool-output truncation policy?
 6. How should context compaction summarize old tool results?
 7. Should Git checkpoints be automatic before a mutation run?
@@ -880,28 +798,8 @@ If this works without the CLI containing agent logic, without the model directly
 
 ## 26. Next action
 
-Implement **Milestone A** before adding more architecture.
-
-Recommended first files:
-
-```text
-src/agent/events.ts
-src/agent/types.ts
-src/providers/provider.ts
-src/tools/tool.ts
-src/tools/registry.ts
-src/tools/read-file.ts
-src/tools/list-directory.ts
-src/agent/context-builder.ts
-src/agent/runtime.ts
-src/session/jsonl-store.ts
-src/cli/main.ts
-```
-
-The first end-to-end target is:
+Finish Milestone A: the OpenAI-compatible adapter, `list_directory`, `grep`, `find_files`, and a CLI that renders events. The first end-to-end target is:
 
 ```bash
-forge "read package.json and explain what this project does"
+forge "read Cargo.toml and explain what this project does"
 ```
-
-Once that works through the complete CLI → runtime → provider → tool → session-event path, continue to Milestone B.

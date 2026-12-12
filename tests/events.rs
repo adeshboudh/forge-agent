@@ -1,0 +1,132 @@
+use forge::agent::events::{Event, EventPayload, StopReason};
+use serde_json::json;
+
+fn ev(seq: u64, payload: EventPayload) -> Event {
+    Event {
+        seq,
+        ts: "2026-08-16T00:00:00.000Z".into(),
+        turn: 0,
+        payload,
+    }
+}
+
+fn message(text: &str) -> EventPayload {
+    EventPayload::AssistantMessage {
+        text: text.into(),
+        is_final: true,
+    }
+}
+
+#[test]
+fn streaming_deltas_are_not_persisted() {
+    assert!(!EventPayload::AssistantDelta { text: "hel".into() }.is_durable());
+    assert!(
+        !EventPayload::ToolOutput {
+            id: "t1".into(),
+            chunk: "...".into()
+        }
+        .is_durable()
+    );
+}
+
+#[test]
+fn messages_and_results_are_persisted() {
+    assert!(message("hello").is_durable());
+    let result = EventPayload::ToolResult {
+        id: "t1".into(),
+        ok: true,
+        output: None,
+        error: None,
+        duration_ms: 3,
+        truncated: false,
+    };
+    assert!(result.is_durable());
+}
+
+#[test]
+fn streamed_turn_collapses_to_durable_events() {
+    let stream = [
+        ev(
+            0,
+            EventPayload::RunStart {
+                input: "hi".into(),
+                cwd: "/repo".into(),
+                provider: "fake".into(),
+                model: "fake-1".into(),
+            },
+        ),
+        ev(1, EventPayload::AssistantDelta { text: "he".into() }),
+        ev(2, EventPayload::AssistantDelta { text: "llo".into() }),
+        ev(3, message("hello")),
+        ev(
+            4,
+            EventPayload::RunEnd {
+                reason: StopReason::FinalResponse,
+            },
+        ),
+    ];
+
+    let persisted: Vec<String> = stream
+        .iter()
+        .filter(|e| e.payload.is_durable())
+        .map(|e| {
+            serde_json::to_value(e).unwrap()["type"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+
+    assert_eq!(persisted, ["run.start", "assistant.message", "run.end"]);
+}
+
+#[test]
+fn wire_format_is_stable() {
+    let cases = [
+        (
+            message("hi"),
+            json!({"type": "assistant.message", "text": "hi", "final": true}),
+        ),
+        (
+            EventPayload::ToolResult {
+                id: "t1".into(),
+                ok: false,
+                output: None,
+                error: Some("nope".into()),
+                duration_ms: 7,
+                truncated: false,
+            },
+            json!({"type": "tool.result", "id": "t1", "ok": false, "error": "nope",
+                   "durationMs": 7, "truncated": false}),
+        ),
+        (
+            EventPayload::Usage {
+                input_tokens: 10,
+                output_tokens: 2,
+                cost_usd: None,
+            },
+            json!({"type": "usage", "inputTokens": 10, "outputTokens": 2}),
+        ),
+        (
+            EventPayload::RunEnd {
+                reason: StopReason::MaxTurns,
+            },
+            json!({"type": "run.end", "reason": "max_turns"}),
+        ),
+    ];
+
+    for (payload, mut expected) in cases {
+        expected["seq"] = json!(4);
+        expected["ts"] = json!("2026-08-16T00:00:00.000Z");
+        expected["turn"] = json!(0);
+        let event = ev(4, payload);
+        assert_eq!(serde_json::to_value(&event).unwrap(), expected);
+        assert_eq!(serde_json::from_value::<Event>(expected).unwrap(), event);
+    }
+}
+
+#[test]
+fn unknown_event_type_is_rejected() {
+    let bogus = json!({"type": "not.a.real.event", "seq": 0, "ts": "x", "turn": 0});
+    assert!(serde_json::from_value::<Event>(bogus).is_err());
+}

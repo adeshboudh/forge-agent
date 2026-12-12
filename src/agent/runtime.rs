@@ -1,0 +1,259 @@
+//! The agent loop (ARCHITECTURE.md section 6): build context, call the model,
+//! run the approved tools, append results, repeat.
+//!
+//! The loop knows no vendor and prints nothing. It writes each event to the
+//! log first and only then offers it to whoever is rendering.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio_util::sync::CancellationToken;
+
+use super::context::build_messages;
+use super::events::{ErrorCategory, Event, EventPayload, StopReason};
+use crate::providers::provider::{
+    LlmProvider, ModelRequest, ModelResponse, ModelStopReason, ModelToolCall, ProviderError,
+};
+use crate::session::{EventLog, SessionError};
+use crate::tools::dispatcher::dispatch;
+use crate::tools::registry::ToolRegistry;
+use crate::tools::tool::{ToolContext, ToolOutcome};
+
+#[derive(Debug, Clone)]
+pub struct RunConfig {
+    pub model: String,
+    pub workspace_root: PathBuf,
+    /// Hard caps: an accidental endless tool loop must be impossible.
+    /// NAIVE: no token or cost budget yet.
+    pub max_turns: u32,
+    pub max_tool_calls: u32,
+    pub max_output_bytes: usize,
+}
+
+impl RunConfig {
+    pub fn new(model: impl Into<String>, workspace_root: PathBuf) -> Self {
+        Self {
+            model: model.into(),
+            workspace_root,
+            max_turns: 30,
+            max_tool_calls: 100,
+            max_output_bytes: 20_000,
+        }
+    }
+}
+
+pub struct Runtime {
+    provider: Arc<dyn LlmProvider>,
+    registry: Arc<ToolRegistry>,
+    pub config: RunConfig,
+}
+
+/// Records an event, then passes it to the renderer.
+struct Emitter<'a, L: EventLog> {
+    log: &'a mut L,
+    render: mpsc::Sender<Event>,
+    cancel: CancellationToken,
+}
+
+impl<L: EventLog> Emitter<'_, L> {
+    async fn emit(&mut self, turn: u32, payload: EventPayload) -> Result<(), SessionError> {
+        let event = self.log.append(turn, payload)?;
+        // A full channel makes the loop wait, so the renderer misses nothing.
+        // Cancellation ends the wait, and the log still has the event. A closed
+        // channel means nobody is watching, which is fine.
+        if let Err(TrySendError::Full(event)) = self.render.try_send(event) {
+            tokio::select! {
+                biased;
+                _ = self.render.send(event) => {}
+                () = self.cancel.cancelled() => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Runtime {
+    pub fn new(
+        provider: Arc<dyn LlmProvider>,
+        registry: Arc<ToolRegistry>,
+        config: RunConfig,
+    ) -> Self {
+        Self {
+            provider,
+            registry,
+            config,
+        }
+    }
+
+    /// Run one user turn to a stopping condition. `Err` only when the log
+    /// itself fails; every other problem is recorded and ends in a reason.
+    pub async fn run<L: EventLog>(
+        &self,
+        input: &str,
+        log: &mut L,
+        render: mpsc::Sender<Event>,
+        cancel: CancellationToken,
+    ) -> Result<StopReason, SessionError> {
+        let mut out = Emitter {
+            log,
+            render,
+            cancel: cancel.clone(),
+        };
+        let start = EventPayload::RunStart {
+            input: input.into(),
+            cwd: self.config.workspace_root.display().to_string(),
+            provider: self.provider.id().into(),
+            model: self.config.model.clone(),
+        };
+        out.emit(0, start).await?;
+        out.emit(0, EventPayload::UserMessage { text: input.into() })
+            .await?;
+
+        let mut turn = 0;
+        let mut calls_made = 0;
+        let reason = loop {
+            if cancel.is_cancelled() {
+                break StopReason::Cancelled;
+            }
+            if turn >= self.config.max_turns {
+                break StopReason::MaxTurns;
+            }
+            turn += 1;
+
+            let response = match self.ask_model(out.log.events(), &cancel).await {
+                Ok(response) => response,
+                Err(ProviderError::Cancelled) => break StopReason::Cancelled,
+                Err(error) => {
+                    let category = match error {
+                        ProviderError::Auth(_) => ErrorCategory::ProviderAuth,
+                        ProviderError::Transient(_) => ErrorCategory::ProviderTransient,
+                        ProviderError::Cancelled | ProviderError::Other(_) => {
+                            ErrorCategory::Internal
+                        }
+                    };
+                    out.emit(turn, failure(error.to_string(), category)).await?;
+                    break StopReason::Error;
+                }
+            };
+            if let Some(usage) = response.usage {
+                let usage = EventPayload::Usage {
+                    input_tokens: usage.input_tokens,
+                    output_tokens: usage.output_tokens,
+                    cost_usd: None,
+                };
+                out.emit(turn, usage).await?;
+            }
+
+            // A reply cut off mid-way may carry half-written arguments.
+            let cut_off = response.stop_reason == ModelStopReason::MaxTokens;
+            let unusable = matches!(
+                response.stop_reason,
+                ModelStopReason::ContentFilter | ModelStopReason::Error
+            ) || (cut_off && response.tool_calls.is_empty());
+            let done = response.tool_calls.is_empty() && !unusable;
+
+            if done || !response.text.is_empty() {
+                let message = EventPayload::AssistantMessage {
+                    text: response.text,
+                    is_final: done,
+                };
+                out.emit(turn, message).await?;
+            }
+            if done {
+                break StopReason::FinalResponse;
+            }
+            if unusable {
+                let message = format!("unusable model reply: {:?}", response.stop_reason);
+                out.emit(turn, failure(message, ErrorCategory::Internal))
+                    .await?;
+                break StopReason::Error;
+            }
+
+            let mut over_limit = false;
+            for call in response.tool_calls {
+                let requested = EventPayload::ToolCall {
+                    id: call.id.clone(),
+                    tool: call.name.clone(),
+                    args: call.args.clone(),
+                };
+                out.emit(turn, requested).await?;
+
+                // Refused calls still get a result, so none is left unanswered.
+                let started = Instant::now();
+                let outcome = if cut_off {
+                    ToolOutcome::fail("not run: the reply was cut off, so send the call again")
+                } else if calls_made >= self.config.max_tool_calls {
+                    over_limit = true;
+                    ToolOutcome::fail("not run: tool call limit reached")
+                } else {
+                    calls_made += 1;
+                    self.execute(&call, &cancel).await
+                };
+                out.emit(turn, result(call.id, outcome, started)).await?;
+            }
+            if cancel.is_cancelled() {
+                break StopReason::Cancelled;
+            }
+            if over_limit {
+                break StopReason::MaxToolCalls;
+            }
+        };
+
+        out.emit(turn, EventPayload::RunEnd { reason }).await?;
+        Ok(reason)
+    }
+
+    async fn ask_model(
+        &self,
+        history: &[Event],
+        cancel: &CancellationToken,
+    ) -> Result<ModelResponse, ProviderError> {
+        let request = ModelRequest {
+            messages: build_messages(history),
+            tools: self.registry.schemas(),
+            model: self.config.model.clone(),
+            max_tokens: None,
+        };
+        // Cancel even if an adapter ignores its token.
+        tokio::select! {
+            biased;
+            response = self.provider.generate(request, cancel.clone()) => response,
+            () = cancel.cancelled() => Err(ProviderError::Cancelled),
+        }
+    }
+
+    async fn execute(&self, call: &ModelToolCall, cancel: &CancellationToken) -> ToolOutcome {
+        let ctx = ToolContext {
+            cwd: self.config.workspace_root.clone(),
+            workspace_root: self.config.workspace_root.clone(),
+            cancel: cancel.clone(),
+            max_output_bytes: self.config.max_output_bytes,
+        };
+        dispatch(&self.registry, call, ctx).await
+    }
+}
+
+fn failure(message: String, category: ErrorCategory) -> EventPayload {
+    EventPayload::Error {
+        message,
+        category,
+        recoverable: false,
+    }
+}
+
+fn result(id: String, outcome: ToolOutcome, started: Instant) -> EventPayload {
+    let truncated = outcome
+        .metadata
+        .as_ref()
+        .is_some_and(|m| m["truncated"] == true);
+    EventPayload::ToolResult {
+        id,
+        ok: outcome.ok,
+        output: outcome.output,
+        error: outcome.error,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        truncated,
+    }
+}

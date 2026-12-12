@@ -1,0 +1,174 @@
+//! The event stream.
+//!
+//! Everything the runtime does becomes an event. The CLI renders events, the
+//! session store appends them to JSONL, and tests assert on them. Nothing else
+//! prints or persists (ARCHITECTURE.md sections 15 and 16).
+//!
+//! Prior art: Codex CLI's `EventMsg` (`codex-rs/protocol/src/protocol.rs`) is
+//! the same shape, a serde enum tagged on `type`. See `docs/notes/events.md`.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// One line of the session log.
+///
+/// `seq`, `ts` and `turn` exist for readers of the log rather than of live
+/// state: after a crash `seq` says what had already happened, and `ts` with
+/// `turn` say where time and tokens went. Cheap now, impossible to backfill.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    /// Monotonic within a session, from 0. A gap means data loss.
+    pub seq: u64,
+    /// RFC 3339 wall clock at emit time.
+    pub ts: String,
+    /// Agent loop iteration. 0 for events before the loop.
+    pub turn: u32,
+    /// `flatten` puts the payload's fields beside `seq`, not in a nested object.
+    #[serde(flatten)]
+    pub payload: EventPayload,
+}
+
+/// Why a run stopped (section 6.3). Every exit from the loop must name one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    /// The model returned no tool calls: the good ending.
+    FinalResponse,
+    Cancelled,
+    MaxTurns,
+    MaxToolCalls,
+    BudgetExhausted,
+    PolicyBlocked,
+    Error,
+}
+
+/// Error categories from section 18.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCategory {
+    ProviderAuth,
+    ProviderTransient,
+    MalformedToolCall,
+    Validation,
+    PermissionDenied,
+    ToolExecution,
+    Filesystem,
+    Cancelled,
+    Internal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalChoice {
+    Allow,
+    Deny,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum EventPayload {
+    #[serde(rename = "run.start")]
+    RunStart {
+        input: String,
+        cwd: String,
+        /// Per run, not per session: the model may change mid-session.
+        provider: String,
+        model: String,
+    },
+    #[serde(rename = "run.end")]
+    RunEnd { reason: StopReason },
+
+    #[serde(rename = "user.message")]
+    UserMessage { text: String },
+    /// One streamed chunk. Live rendering only.
+    #[serde(rename = "assistant.delta")]
+    AssistantDelta { text: String },
+    #[serde(rename = "assistant.message")]
+    AssistantMessage {
+        text: String,
+        /// `final` is a reserved word in Rust, hence the rename.
+        #[serde(rename = "final")]
+        is_final: bool,
+    },
+
+    /// The model *asked* for a tool. Nothing has run (section 3.3), which is
+    /// why this is not called `tool.start`.
+    #[serde(rename = "tool.call")]
+    ToolCall {
+        id: String,
+        tool: String,
+        /// Untrusted model output. Deliberately left as raw JSON.
+        args: Value,
+    },
+    /// One chunk of live output from a long-running tool.
+    #[serde(rename = "tool.output")]
+    ToolOutput { id: String, chunk: String },
+    #[serde(rename = "tool.result")]
+    ToolResult {
+        id: String,
+        ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(rename = "durationMs")]
+        duration_ms: u64,
+        /// Output hit the size limit and was cut.
+        truncated: bool,
+    },
+
+    #[serde(rename = "approval.required")]
+    ApprovalRequired {
+        id: String,
+        tool: String,
+        args: Value,
+        reason: String,
+    },
+    #[serde(rename = "approval.decision")]
+    ApprovalDecision {
+        id: String,
+        decision: ApprovalChoice,
+        /// The user chose "always allow" and policy was widened.
+        remembered: bool,
+    },
+
+    #[serde(rename = "usage", rename_all = "camelCase")]
+    Usage {
+        input_tokens: u64,
+        output_tokens: u64,
+        /// Absent when the provider reports too little to compute it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<f64>,
+    },
+    /// `recoverable` matters: a failing test command is data for the model,
+    /// not a crash.
+    #[serde(rename = "error")]
+    Error {
+        message: String,
+        category: ErrorCategory,
+        recoverable: bool,
+    },
+}
+
+impl EventPayload {
+    /// Whether the session store writes this event.
+    ///
+    /// No `_` arm on purpose: adding a variant stops the build until someone
+    /// decides whether it survives a restart. Deltas are dropped because the
+    /// assembled message already carries their text.
+    pub fn is_durable(&self) -> bool {
+        match self {
+            Self::AssistantDelta { .. } | Self::ToolOutput { .. } => false,
+            Self::RunStart { .. }
+            | Self::RunEnd { .. }
+            | Self::UserMessage { .. }
+            | Self::AssistantMessage { .. }
+            | Self::ToolCall { .. }
+            | Self::ToolResult { .. }
+            | Self::ApprovalRequired { .. }
+            | Self::ApprovalDecision { .. }
+            | Self::Usage { .. }
+            | Self::Error { .. } => true,
+        }
+    }
+}

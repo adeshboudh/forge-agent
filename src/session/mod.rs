@@ -1,0 +1,58 @@
+//! Where events are recorded (ARCHITECTURE.md section 12).
+
+pub mod state;
+pub mod store;
+
+use std::fmt;
+
+use crate::agent::events::{Event, EventPayload};
+
+/// The log could not be written or read. Fatal: a run that cannot record what
+/// it did must not keep doing things.
+#[derive(Debug)]
+pub struct SessionError(pub String);
+
+impl fmt::Display for SessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "session log: {}", self.0)
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+pub trait EventLog {
+    /// Stamp a payload with `seq` and time and return the event. Durable events
+    /// are stored. Transient ones are not, and leave `seq` where it was, so a
+    /// gap in the log always means loss.
+    fn append(&mut self, turn: u32, payload: EventPayload) -> Result<Event, SessionError>;
+    fn events(&self) -> &[Event];
+}
+
+fn stamp(seq: usize, turn: u32, payload: EventPayload) -> Event {
+    Event {
+        seq: seq as u64,
+        ts: jiff::Timestamp::now().to_string(),
+        turn,
+        payload,
+    }
+}
+
+/// Keeps events in memory, for tests.
+#[derive(Default)]
+pub struct MemoryLog {
+    events: Vec<Event>,
+}
+
+impl EventLog for MemoryLog {
+    fn append(&mut self, turn: u32, payload: EventPayload) -> Result<Event, SessionError> {
+        let event = stamp(self.events.len(), turn, payload);
+        if event.payload.is_durable() {
+            self.events.push(event.clone());
+        }
+        Ok(event)
+    }
+
+    fn events(&self) -> &[Event] {
+        &self.events
+    }
+}
