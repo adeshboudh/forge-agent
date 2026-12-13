@@ -24,3 +24,13 @@ so after byte truncation the model was told to skip lines it had never seen.
 
 Not handled: the race between checking and opening (`openat2` with `RESOLVE_BENEATH` would close
 it on Linux), and paging inside one oversized line.
+
+## Listing a directory (read 2026-12-12)
+
+- pi (`core/tools/ls.ts`): one directory, case-insensitive sort, `/` on directories, dotfiles
+  included, 500 entries or a byte cap, with a `limit` argument.
+- Gemini CLI (`tools/ls.ts`): directories first, `[DIR]` prefix, honours `.gitignore` and
+  `.geminiignore` and reports how many entries it hid.
+
+We follow pi, with no `limit` argument yet. Ignore files wait for `grep`.
+

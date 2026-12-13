@@ -274,7 +274,7 @@ Recommended first tools:
 - `read_file` (built)
 - `write_file`
 - `edit_file`
-- `list_directory`
+- `list_directory` (built)
 - `grep`
 - `find_files`
 - `bash`
@@ -706,7 +706,8 @@ One package: a library and the `forge` binary. A workspace split is mechanical i
 | Permissions (read-only), dispatcher, agent loop | built |
 | JSONL session store, session state | built |
 | OpenAI-compatible adapter (Meta) | built |
-| `list_directory`, `grep`, `find_files` | next |
+| `list_directory` | built |
+| `grep`, `find_files` | next |
 | CLI rendering | built |
 
 ```bash
@@ -798,7 +799,7 @@ If this works without the CLI containing agent logic, without the model directly
 
 ## 26. Next action
 
-Finish Milestone A: add `list_directory`, `grep` and `find_files`. The first end-to-end target is:
+Finish Milestone A: add `grep` and `find_files`. The first end-to-end target is:
 
 ```bash
 forge "read Cargo.toml and explain what this project does"

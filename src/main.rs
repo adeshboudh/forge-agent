@@ -13,6 +13,7 @@ use forge::agent::events::StopReason;
 use forge::agent::runtime::{RunConfig, Runtime};
 use forge::providers::openai_compatible::{META_DEFAULT_MODEL, OpenAiCompatible};
 use forge::session::store::JsonlSession;
+use forge::tools::list_directory::ListDirectory;
 use forge::tools::read_file::ReadFile;
 use forge::tools::registry::ToolRegistry;
 use tokio::sync::mpsc;
@@ -75,6 +76,7 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
     }
     let mut registry = ToolRegistry::default();
     registry.register(Arc::new(ReadFile))?;
+    registry.register(Arc::new(ListDirectory))?;
 
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
     // NAIVE: unique enough for one user. Resume will need ids worth typing.
