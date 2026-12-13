@@ -44,3 +44,20 @@ We follow pi, with no `limit` argument yet. Ignore files wait for `grep`.
 We link ripgrep's walker (`ignore`) instead of running `fd`, so there is no binary to find or
 download. Sorted by path, 500 results. Recency ordering is worth revisiting.
 
+## Searching contents (read 2026-12-13)
+
+- pi (`core/tools/grep.ts`): runs ripgrep; literal or regex, context lines, 100 matches by default,
+  long lines clipped.
+- Gemini CLI (`tools/grep.ts`): `git grep`, then system `grep`, then its own fallback, with total
+  and per-file match caps and a timeout.
+
+We search in process with the `regex` crate: no binary to find, and every file passes the secret
+check first. Slower than ripgrep, with no context lines.
+
+## Project instructions
+
+Codex (`codex-rs/core/src/agents_md.rs`) concatenates every `AGENTS.md` from the project root down
+to the current directory, within a byte budget, and loads none for untrusted projects. We read the
+workspace root only, keep the 32 KiB budget, and have no trust check: a cloned repository's
+`AGENTS.md` reaches the model. It cannot change permissions, but it can steer what the model reads.
+

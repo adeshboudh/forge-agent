@@ -45,14 +45,19 @@ impl ToolRegistry {
         self.tools.iter().map(|t| t.name()).collect()
     }
 
+    /// Sorted by name, so the prompt prefix is the same bytes on every request
+    /// and the provider's cache can reuse it.
     pub fn schemas(&self) -> Vec<ToolSchema> {
-        self.tools
+        let mut schemas: Vec<ToolSchema> = self
+            .tools
             .iter()
             .map(|t| ToolSchema {
                 name: t.name().to_owned(),
                 description: t.description().to_owned(),
                 parameters: t.parameters(),
             })
-            .collect()
+            .collect();
+        schemas.sort_by(|a, b| a.name.cmp(&b.name));
+        schemas
     }
 }

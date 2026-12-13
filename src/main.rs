@@ -10,10 +10,12 @@ use std::sync::Arc;
 
 use clap::Parser;
 use forge::agent::events::StopReason;
+use forge::agent::instructions;
 use forge::agent::runtime::{RunConfig, Runtime};
 use forge::providers::openai_compatible::{META_DEFAULT_MODEL, OpenAiCompatible};
 use forge::session::store::JsonlSession;
 use forge::tools::find_files::FindFiles;
+use forge::tools::grep::Grep;
 use forge::tools::list_directory::ListDirectory;
 use forge::tools::read_file::ReadFile;
 use forge::tools::registry::ToolRegistry;
@@ -79,6 +81,7 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
     registry.register(Arc::new(ReadFile))?;
     registry.register(Arc::new(ListDirectory))?;
     registry.register(Arc::new(FindFiles))?;
+    registry.register(Arc::new(Grep))?;
 
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
     // NAIVE: unique enough for one user. Resume will need ids worth typing.
@@ -89,11 +92,10 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
     );
     let mut session = JsonlSession::create(&home.join(".forge-agent/sessions"), &id)?;
 
-    let runtime = Runtime::new(
-        Arc::new(provider),
-        Arc::new(registry),
-        RunConfig::new(model, workspace),
-    );
+    let instructions = instructions::load(&workspace);
+    let mut config = RunConfig::new(model, workspace);
+    config.instructions = instructions;
+    let runtime = Runtime::new(Arc::new(provider), Arc::new(registry), config);
     let cancel = CancellationToken::new();
     let interrupt = cancel.clone();
     tokio::spawn(async move {

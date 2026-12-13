@@ -11,14 +11,14 @@
 use std::path::Path;
 
 use globset::{GlobBuilder, GlobMatcher};
-use ignore::WalkBuilder;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 
 use super::listing::{Listing, escape};
 use super::tool::{ToolContext, ToolOutcome, ToolRisk, TypedTool};
-use crate::security::paths::{Resolved, is_private_dir, resolve_in_workspace};
+use super::walk::walk;
+use crate::security::paths::{Resolved, resolve_in_workspace};
 
 #[derive(Deserialize, JsonSchema)]
 pub struct FindFilesArgs {
@@ -96,21 +96,8 @@ fn find(args: &FindFilesArgs, ctx: &ToolContext) -> ToolOutcome {
         relative.as_path()
     };
 
-    let walker = WalkBuilder::new(&absolute)
-        // Dotfiles such as `.github/` matter.
-        .hidden(false)
-        .require_git(false)
-        // The same result on every machine.
-        .git_global(false)
-        .follow_links(false)
-        .filter_entry(|entry| {
-            let name = entry.file_name().to_string_lossy();
-            entry.depth() == 0 || (name != ".git" && !is_private_dir(&name))
-        })
-        .build();
-
     let mut listing = Listing::default();
-    for entry in walker {
+    for entry in walk(&absolute) {
         if ctx.cancel.is_cancelled() {
             return ToolOutcome::fail("cancelled");
         }

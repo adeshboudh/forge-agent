@@ -78,6 +78,11 @@ pub enum EventPayload {
     #[serde(rename = "run.end")]
     RunEnd { reason: StopReason },
 
+    /// Project instructions as read at the start of the session. Recorded so
+    /// that replay and resume send the same bytes even if the file changed.
+    #[serde(rename = "context.instructions")]
+    ProjectInstructions { paths: Vec<String>, text: String },
+
     #[serde(rename = "user.message")]
     UserMessage { text: String },
     /// One streamed chunk. Live rendering only.
@@ -161,6 +166,7 @@ impl EventPayload {
             Self::AssistantDelta { .. } | Self::ToolOutput { .. } => false,
             Self::RunStart { .. }
             | Self::RunEnd { .. }
+            | Self::ProjectInstructions { .. }
             | Self::UserMessage { .. }
             | Self::AssistantMessage { .. }
             | Self::ToolCall { .. }

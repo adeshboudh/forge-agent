@@ -272,7 +272,7 @@ Recommended first tools:
 - `write_file`
 - `edit_file`
 - `list_directory` (built)
-- `grep`
+- `grep` (built)
 - `find_files` (built)
 - `bash`
 
@@ -480,7 +480,7 @@ The builder decides what the model sees on each iteration, in strict order of st
 - Project instructions are read once at session start and recorded, so editing the file mid-session does not change the prefix.
 - The provider adapter does not decide context policy.
 
-Built today: the base rules and history. Tools are sent in registration order and project instructions are not loaded yet.
+Built today: the base rules, sorted tool schemas, project instructions (at most 32 KiB, recorded as `context.instructions`) and history.
 
 ### 13.1 Late reminders
 
@@ -533,6 +533,7 @@ The runtime emits semantic events and never prints.
 ```rust
 enum EventPayload {
     RunStart, RunEnd,
+    ProjectInstructions,
     UserMessage, AssistantDelta, AssistantMessage,
     ToolCall, ToolOutput, ToolResult,
     ApprovalRequired, ApprovalDecision,
@@ -746,9 +747,9 @@ Names in parentheses do not exist yet. One package: a library and the `forge` bi
 | JSONL store, session state | built |
 | `read_file`, `list_directory`, CLI rendering | built |
 | `find_files` | built |
-| `grep` | next |
-| Tool schemas sorted by name | next |
-| `AGENTS.md` in the immutable prefix | next |
+| `grep` | built |
+| Tool schemas sorted by name | built |
+| `AGENTS.md` in the immutable prefix | built |
 
 ```bash
 forge "inspect this repository and explain where authentication is implemented"
@@ -843,5 +844,5 @@ If this works without the CLI containing agent logic, without the model directly
 
 ## 26. Next action
 
-Finish checkpoint 1: `grep`, sorted tool schemas and `AGENTS.md` loading.
+Checkpoint 2, starting with `edit_file` and the permission modes, since `bash` depends on the approval flow.
 

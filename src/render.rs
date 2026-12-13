@@ -21,6 +21,9 @@ pub fn render(event: &Event) {
                 eprintln!("{}", clean(text));
             }
         }
+        EventPayload::ProjectInstructions { paths, .. } => {
+            eprintln!("using {}", clean(&paths.join(", ")));
+        }
         EventPayload::ToolCall { tool, args, .. } => {
             let args: String = args.to_string().chars().take(200).collect();
             eprintln!("> {} {}", clean(tool), clean(&args));

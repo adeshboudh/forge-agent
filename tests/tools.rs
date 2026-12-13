@@ -146,3 +146,15 @@ fn registry_keeps_order_and_rejects_duplicates() {
     // No vendor-shaped `function` wrapper: that belongs to the adapter.
     assert_eq!(keys, ["description", "name", "parameters"]);
 }
+
+/// A stable order keeps the prompt prefix identical whatever order the program
+/// registers tools in.
+#[test]
+fn schemas_are_sorted_by_name() {
+    let mut registry = ToolRegistry::default();
+    for name in ["gamma", "alpha", "beta"] {
+        registry.register(Arc::new(Echo(name))).unwrap();
+    }
+    let names: Vec<String> = registry.schemas().into_iter().map(|s| s.name).collect();
+    assert_eq!(names, ["alpha", "beta", "gamma"]);
+}

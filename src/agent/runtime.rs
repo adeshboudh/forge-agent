@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::context::build_messages;
 use super::events::{ErrorCategory, Event, EventPayload, StopReason};
+use super::instructions::Instructions;
 use crate::providers::provider::{
     LlmProvider, ModelRequest, ModelResponse, ModelStopReason, ModelToolCall, ProviderError,
 };
@@ -30,6 +31,8 @@ pub struct RunConfig {
     pub max_turns: u32,
     pub max_tool_calls: u32,
     pub max_output_bytes: usize,
+    /// Loaded by whoever starts the session. Only the session's first is used.
+    pub instructions: Option<Instructions>,
 }
 
 impl RunConfig {
@@ -40,6 +43,7 @@ impl RunConfig {
             max_turns: 30,
             max_tool_calls: 100,
             max_output_bytes: 20_000,
+            instructions: None,
         }
     }
 }
@@ -108,6 +112,20 @@ impl Runtime {
             model: self.config.model.clone(),
         };
         out.emit(0, start).await?;
+        let recorded = out
+            .log
+            .events()
+            .iter()
+            .any(|e| matches!(e.payload, EventPayload::ProjectInstructions { .. }));
+        if let Some(found) = self.config.instructions.clone()
+            && !recorded
+        {
+            let event = EventPayload::ProjectInstructions {
+                paths: found.paths,
+                text: found.text,
+            };
+            out.emit(0, event).await?;
+        }
         out.emit(0, EventPayload::UserMessage { text: input.into() })
             .await?;
 
