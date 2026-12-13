@@ -71,3 +71,14 @@ We take one exact, unique replacement per call: the simplest thing that fails lo
 `.forge-agent` cannot be written, because a planted hook would run without any approval. Files are
 replaced by writing beside them and renaming.
 
+## Running commands (read 2026-12-14)
+
+- pi (`core/tools/bash.ts`): detached process group, killed as a tree on abort or timeout; no default
+  timeout; output accumulated and spilled to a temp file.
+- Codex (`protocol/src/shell_environment.rs`): builds the child environment from a policy that can
+  exclude names matching `*KEY*`, `*SECRET*`, `*TOKEN*`, and runs commands inside an OS sandbox.
+
+We take the process group and spill file from pi and the name filter from Codex, with a 120 s default
+timeout. We have no sandbox, so approval is the only control. Removing variables is not enough on its
+own: a child can read `/proc/<parent>/environ`, so `forge` marks itself non-dumpable.
+

@@ -28,6 +28,8 @@ async fn call(tool: Arc<dyn Tool>, dir: &TempDir, args: Value, cancel: bool) -> 
         workspace_root: dir.path().into(),
         cancel: token,
         max_output_bytes: 20_000,
+        call_id: "t".into(),
+        artifacts_dir: None,
     };
     match tool.prepare(args) {
         Ok(invocation) => invocation.execute(ctx).await,

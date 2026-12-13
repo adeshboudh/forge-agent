@@ -29,6 +29,8 @@ async fn read_with(dir: &TempDir, args: Value, max_output_bytes: usize) -> ToolO
         workspace_root: dir.path().into(),
         cancel: CancellationToken::new(),
         max_output_bytes,
+        call_id: "t".into(),
+        artifacts_dir: None,
     };
     match tool.prepare(args) {
         Ok(invocation) => invocation.execute(ctx).await,

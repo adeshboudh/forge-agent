@@ -37,6 +37,8 @@ pub struct RunConfig {
     /// Loaded by whoever starts the session. Only the session's first is used.
     pub instructions: Option<Instructions>,
     pub mode: PermissionMode,
+    /// Where full command output is saved. Without it the cut part is lost.
+    pub artifacts_dir: Option<PathBuf>,
 }
 
 impl RunConfig {
@@ -49,6 +51,7 @@ impl RunConfig {
             max_output_bytes: 20_000,
             instructions: None,
             mode: PermissionMode::default(),
+            artifacts_dir: None,
         }
     }
 }
@@ -311,6 +314,8 @@ impl Runtime {
             workspace_root: self.config.workspace_root.clone(),
             cancel: cancel.clone(),
             max_output_bytes: self.config.max_output_bytes,
+            call_id: call.id.clone(),
+            artifacts_dir: self.config.artifacts_dir.clone(),
         };
         Ok(execute(checked, ctx).await)
     }

@@ -1,4 +1,5 @@
 mod atomic;
+pub mod bash;
 pub mod dispatcher;
 pub mod edit_file;
 pub mod find_files;

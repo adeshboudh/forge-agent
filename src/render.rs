@@ -72,7 +72,9 @@ pub fn render(event: &Event) {
         }
         EventPayload::ToolResult { ok, error, .. } => {
             if !ok {
-                eprintln!("  failed: {}", clean(error.as_deref().unwrap_or("")));
+                // Command output can be long; the model gets all of it.
+                let start: Vec<&str> = error.as_deref().unwrap_or("").lines().take(5).collect();
+                eprintln!("  failed: {}", clean(&start.join("\n  ")));
             }
         }
         EventPayload::Error { message, .. } => eprintln!("error: {}", clean(message)),

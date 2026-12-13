@@ -269,12 +269,12 @@ One `Args` type yields both the schema sent to the model and the parser. A schem
 Recommended first tools:
 
 - `read_file` (built)
-- `write_file`
-- `edit_file`
+- `write_file` (built)
+- `edit_file` (built)
 - `list_directory` (built)
 - `grep` (built)
 - `find_files` (built)
-- `bash`
+- `bash` (built)
 
 ### 8.2 Tool execution flow
 
@@ -323,13 +323,13 @@ pub struct ToolOutcome {
 
 Do not expose unlimited output to the model. Tools bound themselves, the dispatcher has a backstop, and truncation is always stated in the text.
 
-### 8.4 Output shaping (planned)
+### 8.4 Output shaping
 
 Command output can fill the context in one call.
 
-- **Inline budget:** command results return at most 6,000 characters to the model. `read_file` and `list_directory` page themselves and keep their own limit.
+- **Inline budget:** command results return about 6,000 bytes to the model, half from each end. `read_file` and `list_directory` page themselves and keep their own limit.
 - **Spillover:** the full stdout and stderr go to `~/.forge-agent/sessions/<session_id>/artifacts/<tool_call_id>.log`, owner-only. The call id comes from the provider, so it is sanitized before it becomes a file name.
-- **Summary:** exit code, duration, line count, first and last lines, and the artifact path.
+- **Summary:** exit code, byte and line counts, first and last part, and the artifact path (at most 50 MB is saved). Duration is on the `tool.result` event.
 - **Reading it back:** `read_file` and `grep` may read the current session's artifacts, and nothing else outside the workspace. The access is read-only.
 
 Artifacts stay outside the workspace because raw output can contain secrets that must not land in a repository.
@@ -844,5 +844,5 @@ If this works without the CLI containing agent logic, without the model directly
 
 ## 26. Next action
 
-Checkpoint 2: `bash`, then output artifacts and streaming. `edit_file`, `write_file` and the permission modes are built.
+Checkpoint 2: streaming. `edit_file`, `write_file`, `bash`, output artifacts and the permission modes are built.
 

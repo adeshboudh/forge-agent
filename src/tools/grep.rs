@@ -23,7 +23,7 @@ use serde_json::json;
 use super::listing::escape;
 use super::tool::{ToolContext, ToolOutcome, ToolRisk, TypedTool};
 use super::walk::walk;
-use crate::security::paths::{Resolved, is_secret, resolve_in_workspace};
+use crate::security::paths::{Resolved, is_secret, resolve_for_read};
 
 const MAX_MATCHES: usize = 100;
 const MAX_LINE_CHARS: usize = 500;
@@ -144,10 +144,11 @@ fn search(args: &GrepArgs, ctx: &ToolContext) -> ToolOutcome {
         .as_deref()
         .filter(|p| !p.is_empty())
         .unwrap_or(".");
-    let Resolved { absolute, relative } = match resolve_in_workspace(path, &ctx.workspace_root) {
-        Ok(resolved) => resolved,
-        Err(reason) => return ToolOutcome::fail(reason),
-    };
+    let Resolved { absolute, relative } =
+        match resolve_for_read(path, &ctx.workspace_root, ctx.artifacts_dir.as_deref()) {
+            Ok(resolved) => resolved,
+            Err(reason) => return ToolOutcome::fail(reason),
+        };
     // Opening a FIFO would block, so only directories and regular files.
     if !absolute.is_dir() && !absolute.is_file() {
         return ToolOutcome::fail(format!("Path not found: {path}"));

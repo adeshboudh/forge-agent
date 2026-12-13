@@ -1,0 +1,356 @@
+//! `bash`: run a command (ARCHITECTURE.md sections 8.4 and 10).
+//!
+//! What protects you here is the approval question, and nothing else yet. There
+//! is no sandbox: an approved command can read any file you can, including
+//! `.env`, and use the network. Removing credential variables from its
+//! environment only stops accidents such as a stray `env` in a build script.
+//!
+//! NAIVE: no sandbox (checkpoint 5), output is not streamed while the command
+//! runs, and if forge itself is killed the command is left running.
+
+use std::collections::VecDeque;
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use rustix::process::{Pid, Signal, kill_process_group};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::json;
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tokio::time::{Instant, sleep_until};
+
+use super::tool::{ToolContext, ToolOutcome, ToolRisk, TypedTool};
+
+const DEFAULT_TIMEOUT: u64 = 120;
+const MAX_TIMEOUT: u64 = 600;
+/// Kept from each end of the output, so at most twice this reaches the model.
+const HALF: usize = 3000;
+/// A runaway command must not fill the disk.
+const MAX_ARTIFACT: usize = 50 * 1024 * 1024;
+/// How long to wait for the last output once the process group is dead.
+const DRAIN: Duration = Duration::from_secs(1);
+
+#[derive(Deserialize, JsonSchema)]
+pub struct BashArgs {
+    /// Command line, run by `bash -c` in the workspace root.
+    command: String,
+    /// Seconds before the command is killed. Defaults to 120, at most 600.
+    #[schemars(range(min = 1, max = 600))]
+    timeout_seconds: Option<u64>,
+}
+
+pub struct Bash;
+
+impl TypedTool for Bash {
+    type Args = BashArgs;
+
+    fn name(&self) -> &'static str {
+        "bash"
+    }
+
+    fn description(&self) -> &'static str {
+        "Run a shell command in the workspace. No stdin, no state between calls, \
+         and background processes are killed when the command ends. Long output \
+         is cut in the middle and saved to a file you can read or grep."
+    }
+
+    fn risk(&self) -> ToolRisk {
+        ToolRisk::ExternalEffect
+    }
+
+    fn validate(&self, args: &BashArgs) -> Result<(), String> {
+        if args.command.trim().is_empty() {
+            return Err("command: must not be empty".into());
+        }
+        match args.timeout_seconds {
+            Some(0) => Err("timeout_seconds: must be at least 1".into()),
+            Some(t) if t > MAX_TIMEOUT => {
+                Err(format!("timeout_seconds: must be at most {MAX_TIMEOUT}"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    async fn run(&self, args: BashArgs, ctx: ToolContext) -> ToolOutcome {
+        run(args, ctx)
+            .await
+            .unwrap_or_else(|e| ToolOutcome::fail(format!("Cannot run the command: {e}")))
+    }
+}
+
+/// Matched by name, so a secret under an innocent name gets through.
+fn is_credential(name: &OsStr) -> bool {
+    let name = name.to_string_lossy().to_ascii_uppercase();
+    ["KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL"]
+        .iter()
+        .any(|word| name.contains(word))
+}
+
+/// Kills the command and everything it started. Killing only `bash` would leave
+/// its children running and holding the output pipe open.
+struct Group(Option<Pid>);
+
+impl Group {
+    fn kill(&self) {
+        if let Some(pid) = self.0 {
+            // An error means the group is already gone.
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// The first and last bytes in memory, and the whole output on disk once it no
+/// longer fits.
+struct Capture {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    total: usize,
+    newlines: usize,
+    target: Option<(PathBuf, String)>,
+    file: Option<(File, PathBuf)>,
+}
+
+impl Capture {
+    fn new(ctx: &ToolContext) -> Self {
+        Self {
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            total: 0,
+            newlines: 0,
+            target: ctx
+                .artifacts_dir
+                .clone()
+                .map(|dir| (dir, ctx.call_id.clone())),
+            file: None,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        // Until this point head and tail together hold every byte, so the file
+        // can still be written from the start.
+        if self.total + chunk.len() > 2 * HALF
+            && let Some((dir, id)) = self.target.take()
+        {
+            match create_artifact(&dir, &id) {
+                Ok((mut file, path)) => {
+                    let (a, b) = self.tail.as_slices();
+                    if [&self.head, a, b].iter().all(|p| file.write_all(p).is_ok()) {
+                        self.file = Some((file, path));
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "cannot save command output"),
+            }
+        }
+        if let Some((file, _)) = &mut self.file {
+            let room = MAX_ARTIFACT.saturating_sub(self.total);
+            if file.write_all(&chunk[..chunk.len().min(room)]).is_err() {
+                self.file = None;
+            }
+        }
+        self.total += chunk.len();
+        self.newlines += chunk.iter().filter(|&&b| b == b'\n').count();
+        let to_head = chunk.len().min(HALF - self.head.len());
+        self.head.extend_from_slice(&chunk[..to_head]);
+        self.tail.extend(&chunk[to_head..]);
+        let excess = self.tail.len().saturating_sub(HALF);
+        self.tail.drain(..excess);
+    }
+
+    fn render(mut self) -> String {
+        let omitted = self.total - self.head.len() - self.tail.len();
+        let tail = self.tail.make_contiguous();
+        if omitted == 0 {
+            return String::from_utf8_lossy(&[&self.head[..], tail].concat()).into_owned();
+        }
+        let saved = match &self.file {
+            Some((_, path)) => format!(
+                "Full output{}: {} (use grep or read_file on it)",
+                if self.total > MAX_ARTIFACT {
+                    ", first 50 MB"
+                } else {
+                    ""
+                },
+                path.display()
+            ),
+            None => "The rest was not saved".into(),
+        };
+        format!(
+            "{}\n\n[... {omitted} of {} bytes omitted, {} lines in total. {saved} ...]\n\n{}",
+            String::from_utf8_lossy(&self.head),
+            self.total,
+            self.newlines,
+            String::from_utf8_lossy(tail)
+        )
+    }
+}
+
+/// An owner-only file that did not exist before. The call id comes from the
+/// provider, so only harmless characters of it become part of the name.
+fn create_artifact(dir: &Path, call_id: &str) -> std::io::Result<(File, PathBuf)> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let mut name: String = call_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(60)
+        .collect();
+    if name.is_empty() {
+        name.push_str("call");
+    }
+    // Some providers reuse ids between turns.
+    for attempt in 1..1000 {
+        let path = match attempt {
+            1 => dir.join(format!("{name}.log")),
+            n => dir.join(format!("{name}-{n}.log")),
+        };
+        let opened = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path);
+        match opened {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            other => return other.map(|file| (file, path)),
+        }
+    }
+    Err(ErrorKind::AlreadyExists.into())
+}
+
+enum Stopped {
+    TimedOut,
+    Cancelled,
+}
+
+async fn run(args: BashArgs, ctx: ToolContext) -> std::io::Result<ToolOutcome> {
+    // One pipe for both streams keeps errors next to the output around them.
+    let (mut reader, writer) = std::io::pipe()?;
+    let mut command = Command::new("bash");
+    command
+        .arg("-c")
+        .arg(&args.command)
+        .current_dir(&ctx.workspace_root)
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(name, _)| !is_credential(name)))
+        .stdin(Stdio::null())
+        .stdout(writer.try_clone()?)
+        .stderr(writer)
+        .process_group(0);
+    let mut child = command.spawn()?;
+    // The command object still holds the write end; the read would never end.
+    drop(command);
+    let group = Group(
+        child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(Pid::from_raw),
+    );
+
+    let (sender, mut chunks) = mpsc::channel::<Vec<u8>>(16);
+    // A plain thread: a process that escaped the group can hold the pipe open
+    // for ever, and nothing should wait for this read.
+    std::thread::spawn(move || {
+        let mut buffer = [0; 8192];
+        while let Ok(n @ 1..) = reader.read(&mut buffer) {
+            if sender.blocking_send(buffer[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+
+    let seconds = args.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT);
+    let deadline = sleep_until(Instant::now() + Duration::from_secs(seconds));
+    tokio::pin!(deadline);
+    let mut capture = Capture::new(&ctx);
+    let mut status = None;
+    let mut stopped = None;
+    loop {
+        tokio::select! {
+            chunk = chunks.recv() => match chunk {
+                Some(chunk) => capture.push(&chunk),
+                None => break,
+            },
+            exited = child.wait(), if status.is_none() => {
+                status = Some(exited?);
+                group.kill();
+                deadline.as_mut().reset(Instant::now() + DRAIN);
+            }
+            () = &mut deadline => {
+                if status.is_some() {
+                    break;
+                }
+                stopped.get_or_insert(Stopped::TimedOut);
+                group.kill();
+                deadline.as_mut().reset(Instant::now() + DRAIN);
+            }
+            () = ctx.cancel.cancelled(), if stopped.is_none() && status.is_none() => {
+                stopped = Some(Stopped::Cancelled);
+                group.kill();
+                deadline.as_mut().reset(Instant::now() + DRAIN);
+            }
+        }
+    }
+    let status = match status {
+        Some(status) => status,
+        None => child.wait().await?,
+    };
+
+    let ending = match (&stopped, status.code()) {
+        (Some(Stopped::TimedOut), _) => format!("timed out after {seconds}s and was killed"),
+        (Some(Stopped::Cancelled), _) => "cancelled and killed".into(),
+        (None, Some(code)) => format!("exit code {code}"),
+        (None, None) => "killed by a signal".into(),
+    };
+    let ok = stopped.is_none() && status.success();
+    let path = capture.file.as_ref().map(|(_, p)| p.clone());
+    let total = capture.total;
+    let text = format!("{ending}\n{}", capture.render());
+    let outcome = if ok {
+        ToolOutcome::success(text)
+    } else {
+        ToolOutcome::fail(text)
+    };
+    Ok(ToolOutcome {
+        metadata: Some(json!({
+            "exitCode": status.code(),
+            "totalBytes": total,
+            "artifact": path,
+        })),
+        ..outcome
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_credential;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn credential_variables_are_recognised_by_name() {
+        for name in [
+            "MODEL_API_KEY",
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "PGPASSWORD",
+            "google_application_credentials",
+        ] {
+            assert!(is_credential(OsStr::new(name)), "{name}");
+        }
+        for name in ["PATH", "HOME", "LANG", "TERM"] {
+            assert!(!is_credential(OsStr::new(name)), "{name}");
+        }
+    }
+}

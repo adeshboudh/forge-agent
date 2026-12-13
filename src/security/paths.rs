@@ -79,6 +79,29 @@ pub fn is_secret(relative: &Path) -> bool {
             .any(|end| name.ends_with(end))
 }
 
+/// Resolve a path that is about to be read. Besides the workspace, this
+/// session's own saved command output is readable.
+pub fn resolve_for_read(
+    input: &str,
+    workspace_root: &Path,
+    artifacts_dir: Option<&Path>,
+) -> Result<Resolved, String> {
+    let requested = Path::new(input);
+    // Both sides are canonical, so `..` and symlinks cannot lead back out.
+    if requested.is_absolute()
+        && let Some(Ok(dir)) = artifacts_dir.map(Path::canonicalize)
+        && let Ok(file) = requested.canonicalize()
+        && file.starts_with(&dir)
+        && file.is_file()
+    {
+        return Ok(Resolved {
+            absolute: file.clone(),
+            relative: file,
+        });
+    }
+    resolve_in_workspace(input, workspace_root)
+}
+
 /// Resolve a path that is about to be changed.
 ///
 /// On top of the read rules, `.git` and `.forge-agent` are off limits. A file

@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::tool::{ToolContext, ToolOutcome, ToolRisk, TypedTool, truncation_notice};
-use crate::security::paths::{Resolved, resolve_in_workspace};
+use crate::security::paths::{Resolved, resolve_for_read};
 
 const DEFAULT_LIMIT: u32 = 500;
 const MAX_LIMIT: u32 = 5000;
@@ -206,10 +206,11 @@ fn render(window: &Window, start: u64, max_bytes: usize) -> (String, u64, bool) 
 
 fn read(args: &ReadFileArgs, ctx: &ToolContext) -> ToolOutcome {
     let path = &args.path;
-    let Resolved { absolute, relative } = match resolve_in_workspace(path, &ctx.workspace_root) {
-        Ok(found) => found,
-        Err(reason) => return ToolOutcome::fail(reason),
-    };
+    let Resolved { absolute, relative } =
+        match resolve_for_read(path, &ctx.workspace_root, ctx.artifacts_dir.as_deref()) {
+            Ok(found) => found,
+            Err(reason) => return ToolOutcome::fail(reason),
+        };
     let io_failure = |e: std::io::Error| match e.kind() {
         ErrorKind::NotFound => ToolOutcome::fail(format!("File not found: {path}")),
         ErrorKind::PermissionDenied => ToolOutcome::fail(format!("Permission denied: {path}")),

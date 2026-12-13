@@ -14,6 +14,8 @@ fn ctx(cancel: CancellationToken) -> ToolContext {
         workspace_root: PathBuf::from("/repo"),
         cancel,
         max_output_bytes: 1024,
+        call_id: "t".into(),
+        artifacts_dir: None,
     }
 }
 

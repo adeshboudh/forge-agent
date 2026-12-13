@@ -66,6 +66,10 @@ pub struct ToolContext {
     pub cancel: CancellationToken,
     /// Never hand the model unbounded output (section 8.3).
     pub max_output_bytes: usize,
+    /// The provider's id for this call. Untrusted text.
+    pub call_id: String,
+    /// Where this session keeps full command output.
+    pub artifacts_dir: Option<PathBuf>,
 }
 
 /// Cut `text` to the limit and say so. The model must know the view is partial.

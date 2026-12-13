@@ -16,6 +16,7 @@ use forge::agent::runtime::{RunConfig, Runtime};
 use forge::providers::openai_compatible::{META_DEFAULT_MODEL, OpenAiCompatible};
 use forge::security::permissions::PermissionMode;
 use forge::session::store::JsonlSession;
+use forge::tools::bash::Bash;
 use forge::tools::edit_file::EditFile;
 use forge::tools::find_files::FindFiles;
 use forge::tools::grep::Grep;
@@ -61,6 +62,16 @@ async fn main() -> ExitCode {
         .init();
     let cli = Cli::parse();
 
+    // Commands run as the same user, and would otherwise read the API key from
+    // /proc/<forge>/environ. A non-dumpable process hides it and refuses
+    // debuggers.
+    #[cfg(target_os = "linux")]
+    if let Err(error) =
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+    {
+        tracing::warn!(%error, "cannot hide this process from the commands it runs");
+    }
+
     let Ok(api_key) = env::var("MODEL_API_KEY") else {
         eprintln!("forge: set MODEL_API_KEY to your Meta Model API key.");
         return ExitCode::from(USAGE);
@@ -101,6 +112,7 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
     registry.register(Arc::new(Grep))?;
     registry.register(Arc::new(EditFile))?;
     registry.register(Arc::new(WriteFile))?;
+    registry.register(Arc::new(Bash))?;
 
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
     // NAIVE: unique enough for one user. Resume will need ids worth typing.
@@ -109,11 +121,13 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
         jiff::Timestamp::now().as_millisecond(),
         std::process::id()
     );
-    let mut session = JsonlSession::create(&home.join(".forge-agent/sessions"), &id)?;
+    let sessions = home.join(".forge-agent/sessions");
+    let mut session = JsonlSession::create(&sessions, &id)?;
 
     let instructions = instructions::load(&workspace);
     let mut config = RunConfig::new(model, workspace);
     config.instructions = instructions;
+    config.artifacts_dir = Some(sessions.join(&id).join("artifacts"));
     config.mode = match cli.mode {
         Mode::Plan => PermissionMode::Plan,
         Mode::Work => PermissionMode::Work,
