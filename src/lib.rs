@@ -4,4 +4,5 @@ pub mod agent;
 pub mod providers;
 pub mod security;
 pub mod session;
+pub mod skills;
 pub mod tools;

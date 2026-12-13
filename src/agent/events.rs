@@ -83,6 +83,14 @@ pub enum EventPayload {
     #[serde(rename = "context.instructions")]
     ProjectInstructions { paths: Vec<String>, text: String },
 
+    /// One line per available skill, as found when the session started.
+    #[serde(rename = "context.skills")]
+    SkillManifest { manifest: String },
+    /// A late reminder, sent with one request and left out of later ones. It is
+    /// recorded so a replay shows exactly what the model saw.
+    #[serde(rename = "context.reminder")]
+    ContextReminder { text: String },
+
     #[serde(rename = "user.message")]
     UserMessage { text: String },
     /// One streamed chunk. Live rendering only.
@@ -167,6 +175,8 @@ impl EventPayload {
             Self::RunStart { .. }
             | Self::RunEnd { .. }
             | Self::ProjectInstructions { .. }
+            | Self::SkillManifest { .. }
+            | Self::ContextReminder { .. }
             | Self::UserMessage { .. }
             | Self::AssistantMessage { .. }
             | Self::ToolCall { .. }

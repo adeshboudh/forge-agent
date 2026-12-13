@@ -480,21 +480,21 @@ The builder decides what the model sees on each iteration, in strict order of st
 - Project instructions are read once at session start and recorded, so editing the file mid-session does not change the prefix.
 - The provider adapter does not decide context policy.
 
-Built today: the base rules, sorted tool schemas, project instructions (at most 32 KiB, recorded as `context.instructions`) and history.
+Built today: all five layers. The skill manifest is recorded as `context.skills`, project instructions (at most 32 KiB) as `context.instructions`.
 
 ### 13.1 Late reminders
 
 A `<system-reminder>` block at the end of the message list carries the permission mode, the TODO checklist, turn or token budget warnings, and workspace changes made outside the session.
 
-Each reminder is logged as an event, so a replay shows exactly what the model saw, and is left out of later history.
+Each reminder is logged as `context.reminder`, so a replay shows exactly what the model saw, and is left out of later requests. It is sent only when there is something to say: PLAN mode, an unfinished TODO list, 5 or fewer turns or 10 or fewer tool calls left. Outside changes to the workspace are not detected yet.
 
 ### 13.2 TODO and plan state
 
-A `todo_write` tool maintains items of `id`, `content` and `status` (`pending`, `in_progress`, `completed`). The list is derived from the log like any other session state and surfaced through the late reminder, so it survives compaction.
+A `todo_write` tool (built) maintains items of `id`, `content` and `status` (`pending`, `in_progress`, `completed`). The list is derived from the log like any other session state and surfaced through the late reminder, so it survives compaction.
 
 ### 13.3 Skills
 
-The prefix holds only a manifest: each skill's name and a one-line trigger. `load_skill(name)` reads `.forge-agent/skills/<name>/SKILL.md`, or the user-level one, into the conversation when needed. Skills from a project are untrusted text and cannot change permissions.
+Built. The prefix holds only a manifest: each skill's name and a one-line trigger. `load_skill(name)` reads `.forge-agent/skills/<name>/SKILL.md`, or the user-level one, into the conversation when needed. Skills from a project are untrusted text and cannot change permissions.
 
 ### 13.4 Priority
 
@@ -534,6 +534,7 @@ The runtime emits semantic events and never prints.
 enum EventPayload {
     RunStart, RunEnd,
     ProjectInstructions,
+    SkillManifest, ContextReminder,
     UserMessage, AssistantDelta, AssistantMessage,
     ToolCall, ToolOutput, ToolResult,
     ApprovalRequired, ApprovalDecision,
@@ -844,5 +845,5 @@ If this works without the CLI containing agent logic, without the model directly
 
 ## 26. Next action
 
-Checkpoint 3, execution control.
+Checkpoint 4: compaction, resume and background sessions.
 

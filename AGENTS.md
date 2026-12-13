@@ -95,7 +95,7 @@ Five checkpoints, defined in `docs/ARCHITECTURE.md` §22 and not repeated here: 
 
 **Beyond those:** `docs/notes/roadmap.md`: benchmark harness, crash durability, observability, model router. Backlog only.
 
-Current status: **checkpoint 2 complete.** Next is checkpoint 3.
+Current status: **checkpoint 3 complete.** Next is checkpoint 4.
 
 ---
 

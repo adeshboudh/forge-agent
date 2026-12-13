@@ -16,13 +16,16 @@ use forge::agent::runtime::{RunConfig, Runtime};
 use forge::providers::openai_compatible::{META_DEFAULT_MODEL, OpenAiCompatible};
 use forge::security::permissions::PermissionMode;
 use forge::session::store::JsonlSession;
+use forge::skills;
 use forge::tools::bash::Bash;
 use forge::tools::edit_file::EditFile;
 use forge::tools::find_files::FindFiles;
 use forge::tools::grep::Grep;
 use forge::tools::list_directory::ListDirectory;
+use forge::tools::load_skill::LoadSkill;
 use forge::tools::read_file::ReadFile;
 use forge::tools::registry::ToolRegistry;
+use forge::tools::todo_write::TodoWrite;
 use forge::tools::write_file::WriteFile;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -113,6 +116,7 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
     registry.register(Arc::new(EditFile))?;
     registry.register(Arc::new(WriteFile))?;
     registry.register(Arc::new(Bash))?;
+    registry.register(Arc::new(TodoWrite))?;
 
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
     // NAIVE: unique enough for one user. Resume will need ids worth typing.
@@ -121,12 +125,20 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
         jiff::Timestamp::now().as_millisecond(),
         std::process::id()
     );
+    let skills = skills::discover(&workspace, Some(&home));
+    let skill_manifest = skills::manifest(&skills);
+    // A tool that could load nothing would only cost tokens.
+    if !skills.is_empty() {
+        registry.register(Arc::new(LoadSkill::new(skills)))?;
+    }
+
     let sessions = home.join(".forge-agent/sessions");
     let mut session = JsonlSession::create(&sessions, &id)?;
 
     let instructions = instructions::load(&workspace);
     let mut config = RunConfig::new(model, workspace);
     config.instructions = instructions;
+    config.skill_manifest = skill_manifest;
     config.artifacts_dir = Some(sessions.join(&id).join("artifacts"));
     config.mode = match cli.mode {
         Mode::Plan => PermissionMode::Plan,

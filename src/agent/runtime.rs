@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::context::build_messages;
 use super::events::{ApprovalChoice, ErrorCategory, Event, EventPayload, StopReason};
 use super::instructions::Instructions;
+use super::reminders::{Budget, reminder};
 use crate::providers::provider::{
     LlmProvider, ModelRequest, ModelResponse, ModelStopReason, ModelToolCall, ProviderError,
 };
@@ -36,6 +37,8 @@ pub struct RunConfig {
     pub max_output_bytes: usize,
     /// Loaded by whoever starts the session. Only the session's first is used.
     pub instructions: Option<Instructions>,
+    /// One line per skill, for the system prompt. Only the first is used.
+    pub skill_manifest: Option<String>,
     pub mode: PermissionMode,
     /// Where full command output is saved. Without it the cut part is lost.
     pub artifacts_dir: Option<PathBuf>,
@@ -50,6 +53,7 @@ impl RunConfig {
             max_tool_calls: 100,
             max_output_bytes: 20_000,
             instructions: None,
+            skill_manifest: None,
             mode: PermissionMode::default(),
             artifacts_dir: None,
         }
@@ -142,6 +146,17 @@ impl Runtime {
             };
             out.emit(0, event).await?;
         }
+        let recorded = out
+            .log
+            .events()
+            .iter()
+            .any(|e| matches!(e.payload, EventPayload::SkillManifest { .. }));
+        if let Some(manifest) = self.config.skill_manifest.clone()
+            && !recorded
+        {
+            out.emit(0, EventPayload::SkillManifest { manifest })
+                .await?;
+        }
         out.emit(0, EventPayload::UserMessage { text: input.into() })
             .await?;
 
@@ -155,6 +170,15 @@ impl Runtime {
                 break StopReason::MaxTurns;
             }
             turn += 1;
+
+            let budget = Budget {
+                turns_left: self.config.max_turns - turn + 1,
+                calls_left: self.config.max_tool_calls.saturating_sub(calls_made),
+            };
+            if let Some(text) = reminder(out.log.events(), self.config.mode, &budget) {
+                out.emit(turn, EventPayload::ContextReminder { text })
+                    .await?;
+            }
 
             let response = match self.ask_model(turn, &mut out, &cancel).await? {
                 Ok(response) => response,

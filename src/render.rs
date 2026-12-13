@@ -5,6 +5,7 @@
 use std::io::{IsTerminal, Stdout, Write, stdout};
 
 use forge::agent::events::{Event, EventPayload, StopReason};
+use forge::tools::todo_write::{self, TodoItem};
 use serde_json::Value;
 
 /// Model and file text can contain terminal escape sequences that rewrite the
@@ -124,6 +125,14 @@ fn show(payload: &EventPayload) {
         EventPayload::ProjectInstructions { paths, .. } => {
             eprintln!("using {}", clean(&paths.join(", ")));
         }
+        // The checklist is for the user as much as for the model.
+        EventPayload::ToolCall { tool, args, .. }
+            if tool == "todo_write"
+                && let Ok(items) =
+                    serde_json::from_value::<Vec<TodoItem>>(args["items"].clone()) =>
+        {
+            eprintln!("{}", clean(&todo_write::render(&items)));
+        }
         EventPayload::ToolCall { tool, args, .. } => {
             let args: String = args.to_string().chars().take(200).collect();
             eprintln!("> {} {}", clean(tool), clean(&args));
@@ -142,6 +151,8 @@ fn show(payload: &EventPayload) {
             }
         }
         EventPayload::RunStart { .. }
+        | EventPayload::SkillManifest { .. }
+        | EventPayload::ContextReminder { .. }
         | EventPayload::UserMessage { .. }
         | EventPayload::AssistantDelta { .. }
         | EventPayload::ToolOutput { .. }
