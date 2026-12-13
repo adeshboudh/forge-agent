@@ -34,3 +34,13 @@ it on Linux), and paging inside one oversized line.
 
 We follow pi, with no `limit` argument yet. Ignore files wait for `grep`.
 
+## Finding files (read 2026-12-13)
+
+- pi (`core/tools/find.ts`): runs the `fd` binary, downloading it if missing. Honours `.gitignore`,
+  includes hidden files, 1000 results by default.
+- Gemini CLI (`tools/glob.ts`): a JavaScript glob library with ignore filtering, recently modified
+  files first and the rest alphabetical.
+
+We link ripgrep's walker (`ignore`) instead of running `fd`, so there is no binary to find or
+download. Sorted by path, 500 results. Recency ordering is worth revisiting.
+

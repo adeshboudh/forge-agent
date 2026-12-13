@@ -4,10 +4,9 @@
 //! refused). Symlinks are marked and not followed, which reveals nothing about
 //! what lies beyond them.
 //!
-//! NAIVE: no `.gitignore` support, so `target/` shows up. Gemini CLI filters
-//! it. That arrives with `grep`, where it matters far more.
+//! NAIVE: `.gitignore` is not applied here, so `target/` shows up. It is one
+//! line, and hiding it could confuse a model looking for build output.
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 
@@ -15,10 +14,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 
+use super::listing::{Listing, escape};
 use super::tool::{ToolContext, ToolOutcome, ToolRisk, TypedTool};
 use crate::security::paths::{Resolved, resolve_in_workspace};
-
-const MAX_ENTRIES: usize = 500;
 
 #[derive(Deserialize, JsonSchema)]
 pub struct ListDirectoryArgs {
@@ -73,62 +71,30 @@ fn list(path: &str, ctx: &ToolContext) -> ToolOutcome {
         }
     };
 
-    // Only the first names in order are kept, however large the directory is.
-    let mut first: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut total = 0usize;
+    let mut listing = Listing::default();
     for entry in entries {
         if ctx.cancel.is_cancelled() {
             return ToolOutcome::fail("cancelled");
         }
         let Ok(entry) = entry else { continue };
-        // A newline in a file name must not look like a second entry.
-        let name: String = entry
-            .file_name()
-            .to_string_lossy()
-            .chars()
-            .map(|c| {
-                if c.is_control() {
-                    c.escape_default().to_string()
-                } else {
-                    c.to_string()
-                }
-            })
-            .collect();
+        let name = escape(&entry.file_name().to_string_lossy());
         let mark = match entry.file_type() {
             Ok(kind) if kind.is_dir() => "/",
             Ok(kind) if kind.is_symlink() => "@",
             _ => "",
         };
-        total += 1;
-        first.insert((name.to_lowercase(), format!("{name}{mark}")));
-        if first.len() > MAX_ENTRIES {
-            first.pop_last();
-        }
+        listing.add(&name, format!("{name}{mark}"));
     }
 
-    let mut output = String::new();
-    let mut shown = 0usize;
-    for (_, line) in &first {
-        if output.len() + line.len() + 1 > ctx.max_output_bytes {
-            break;
-        }
-        if shown > 0 {
-            output.push('\n');
-        }
-        output.push_str(line);
-        shown += 1;
-    }
-    let truncated = shown < total;
-    if total == 0 {
+    let (mut output, truncated) = listing.render(ctx.max_output_bytes, "entries");
+    if listing.total == 0 {
         output = "(empty directory)".into();
-    } else if truncated {
-        output.push_str(&format!("\n\n[showing {shown} of {total} entries]"));
     }
 
     ToolOutcome {
         metadata: Some(json!({
             "path": relative.to_string_lossy(),
-            "totalEntries": total,
+            "totalEntries": listing.total,
             "truncated": truncated,
         })),
         ..ToolOutcome::success(output)

@@ -30,6 +30,13 @@ pub fn is_inside(root: &Path, target: &Path) -> bool {
     target.starts_with(root)
 }
 
+/// A directory that holds only credentials. Walkers do not enter it.
+pub fn is_private_dir(name: &str) -> bool {
+    [".ssh", ".aws", ".gnupg"]
+        .iter()
+        .any(|private| name.eq_ignore_ascii_case(private))
+}
+
 /// Does this path name a file that usually holds credentials?
 ///
 /// Whatever a tool reads is sent to the model provider and written to the
@@ -39,7 +46,6 @@ pub fn is_inside(root: &Path, target: &Path) -> bool {
 /// to one of these, gets through. Production also scans content. Tools that
 /// walk directories (`grep`) must call this for every file they find.
 pub fn is_secret(relative: &Path) -> bool {
-    const PRIVATE_DIRS: [&str; 3] = [".ssh", ".aws", ".gnupg"];
     const NAMES: [&str; 9] = [
         ".netrc",
         ".npmrc",
@@ -57,10 +63,7 @@ pub fn is_secret(relative: &Path) -> bool {
         .components()
         .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
         .collect();
-    if lower
-        .iter()
-        .any(|part| PRIVATE_DIRS.contains(&part.as_str()))
-    {
+    if lower.iter().any(|part| is_private_dir(part)) {
         return true;
     }
     let Some(name) = lower.last().map(String::as_str) else {

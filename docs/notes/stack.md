@@ -14,6 +14,7 @@ What we picked, what we rejected, and why. Written for a Python developer.
 | `tokio` | `asyncio` | the runtime is a library you choose |
 | `spawn_blocking` | `asyncio.to_thread` | |
 | trait | `typing.Protocol` | implemented explicitly, not by shape |
+| `ignore`, `globset` | ripgrep's walker and glob matching: `.gitignore` rules are not a core concept worth rewriting |
 | `reqwest` | HTTPS to the model provider |
 | `clap` | `argparse` / Typer | |
 | `tracing` | `logging` / structlog | |

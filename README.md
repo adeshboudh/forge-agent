@@ -4,7 +4,7 @@ An educational reimplementation of a production coding-agent harness, in Rust. T
 
 ## Status
 
-Checkpoint 1 in progress. `forge` can answer a prompt by listing directories and reading files through Meta's Model API. It has two tools, `list_directory` and `read_file`. The adapter is tested against a local mock server and has been run once against the live API.
+Checkpoint 1 in progress. `forge` can answer a prompt by listing directories and reading files through Meta's Model API. It has three tools, `list_directory`, `find_files` and `read_file`. The adapter is tested against a local mock server and has been run once against the live API.
 
 ## Run
 

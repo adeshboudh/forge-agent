@@ -273,7 +273,7 @@ Recommended first tools:
 - `edit_file`
 - `list_directory` (built)
 - `grep`
-- `find_files`
+- `find_files` (built)
 - `bash`
 
 ### 8.2 Tool execution flow
@@ -745,7 +745,8 @@ Names in parentheses do not exist yet. One package: a library and the `forge` bi
 | Read-only permissions, secret-file refusal | built |
 | JSONL store, session state | built |
 | `read_file`, `list_directory`, CLI rendering | built |
-| `find_files`, `grep` | next |
+| `find_files` | built |
+| `grep` | next |
 | Tool schemas sorted by name | next |
 | `AGENTS.md` in the immutable prefix | next |
 
@@ -842,5 +843,5 @@ If this works without the CLI containing agent logic, without the model directly
 
 ## 26. Next action
 
-Finish checkpoint 1: `find_files`, `grep`, sorted tool schemas and `AGENTS.md` loading.
+Finish checkpoint 1: `grep`, sorted tool schemas and `AGENTS.md` loading.
 
