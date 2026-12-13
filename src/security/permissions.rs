@@ -1,10 +1,28 @@
 //! The permission decision (ARCHITECTURE.md sections 3.5 and 11). Enforced in
 //! code: a system prompt is not a security boundary.
 //!
-//! NAIVE: looks only at the tool's declared risk. Production also weighs the
-//! mode, the parsed arguments and the command line. That arrives with `bash`.
+//! NAIVE: looks only at the mode and the tool's declared risk. Production also
+//! weighs the parsed arguments and the command line, and can remember an
+//! approval. Every write asks again here.
 
+use std::future::Future;
+use std::pin::Pin;
+
+use serde_json::Value;
+
+use crate::agent::events::ApprovalChoice;
 use crate::tools::tool::ToolRisk;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PermissionMode {
+    /// Look, do not touch.
+    Plan,
+    /// Ask before anything that changes something.
+    #[default]
+    Work,
+    /// Edit the workspace freely. Commands still ask until there is a sandbox.
+    Full,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionDecision {
@@ -13,13 +31,47 @@ pub enum PermissionDecision {
     Deny { reason: String },
 }
 
-pub fn decide(risk: ToolRisk) -> PermissionDecision {
-    match risk {
-        ToolRisk::ReadOnly => PermissionDecision::Allow,
-        ToolRisk::WorkspaceWrite | ToolRisk::ExternalEffect | ToolRisk::Destructive => {
-            PermissionDecision::Deny {
-                reason: "only read-only tools are allowed".into(),
-            }
-        }
+pub fn decide(mode: PermissionMode, risk: ToolRisk) -> PermissionDecision {
+    use PermissionMode::{Full, Plan, Work};
+    use ToolRisk::{Destructive, ExternalEffect, ReadOnly, WorkspaceWrite};
+
+    let ask = |reason: &str| PermissionDecision::Ask {
+        reason: reason.into(),
+    };
+    let deny = |reason: &str| PermissionDecision::Deny {
+        reason: reason.into(),
+    };
+    // Every pair is written out, so a new mode or risk cannot slip through.
+    match (mode, risk) {
+        (_, ReadOnly) | (Full, WorkspaceWrite) => PermissionDecision::Allow,
+        (Plan, WorkspaceWrite | ExternalEffect | Destructive) => deny("plan mode is read-only"),
+        (Work, WorkspaceWrite) => ask("changes files in the workspace"),
+        (Work | Full, ExternalEffect) => ask("can do anything you can, including use the network"),
+        (Work, Destructive) => deny("destructive actions need full mode"),
+        (Full, Destructive) => ask("destructive"),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApprovalRequest {
+    pub id: String,
+    pub tool: String,
+    pub args: Value,
+    pub reason: String,
+}
+
+pub type ApprovalFuture<'a> = Pin<Box<dyn Future<Output = ApprovalChoice> + Send + 'a>>;
+
+/// Whoever can answer an `Ask`: a terminal, a socket, a test.
+pub trait Approver: Send + Sync {
+    fn ask(&self, request: ApprovalRequest) -> ApprovalFuture<'_>;
+}
+
+/// The default: with nobody to ask, the answer is no.
+pub struct DenyAll;
+
+impl Approver for DenyAll {
+    fn ask(&self, _: ApprovalRequest) -> ApprovalFuture<'_> {
+        Box::pin(async { ApprovalChoice::Deny })
     }
 }

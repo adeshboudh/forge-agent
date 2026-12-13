@@ -1,6 +1,7 @@
 //! The `forge` binary. It reads configuration, wires the parts together and
 //! renders events. No agent logic here (ARCHITECTURE.md section 16).
 
+mod approval;
 mod render;
 
 use std::env;
@@ -8,11 +9,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use forge::agent::events::StopReason;
 use forge::agent::instructions;
 use forge::agent::runtime::{RunConfig, Runtime};
 use forge::providers::openai_compatible::{META_DEFAULT_MODEL, OpenAiCompatible};
+use forge::security::permissions::PermissionMode;
 use forge::session::store::JsonlSession;
 use forge::tools::find_files::FindFiles;
 use forge::tools::grep::Grep;
@@ -31,6 +33,19 @@ struct Cli {
     /// Model to use [env: FORGE_MODEL]
     #[arg(long)]
     model: Option<String>,
+    /// What forge may do without asking.
+    #[arg(long, value_enum, default_value_t = Mode::Work)]
+    mode: Mode,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Mode {
+    /// Read only.
+    Plan,
+    /// Ask before changes.
+    Work,
+    /// Edit files without asking.
+    Full,
 }
 
 /// A problem with how forge was invoked, as opposed to a failed run.
@@ -95,7 +110,13 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
     let instructions = instructions::load(&workspace);
     let mut config = RunConfig::new(model, workspace);
     config.instructions = instructions;
-    let runtime = Runtime::new(Arc::new(provider), Arc::new(registry), config);
+    config.mode = match cli.mode {
+        Mode::Plan => PermissionMode::Plan,
+        Mode::Work => PermissionMode::Work,
+        Mode::Full => PermissionMode::Full,
+    };
+    let runtime = Runtime::new(Arc::new(provider), Arc::new(registry), config)
+        .with_approver(Arc::new(approval::Terminal));
     let cancel = CancellationToken::new();
     let interrupt = cancel.clone();
     tokio::spawn(async move {

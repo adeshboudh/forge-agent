@@ -1,52 +1,66 @@
-//! One tool call, in the order of ARCHITECTURE.md section 8.2:
-//! lookup, validate, permit, execute, truncate. The runtime records the result.
+//! One tool call, in the order of ARCHITECTURE.md section 8.2: lookup,
+//! validate, permit, execute, truncate.
 //!
-//! Every path out of here produces a `ToolOutcome`. Providers reject a history
-//! with an unanswered call, and the model learns from a failure it can read.
+//! It is two functions because approval sits between them: the runtime records
+//! the question, waits for the answer and only then calls `execute`.
+//!
+//! Every failure becomes a `ToolOutcome`. Providers reject a history with an
+//! unanswered call, and the model learns from a failure it can read.
 
 use super::registry::ToolRegistry;
-use super::tool::{ToolContext, ToolOutcome, truncate};
+use super::tool::{Invocation, ToolContext, ToolOutcome, ToolRisk, truncate};
 use crate::providers::provider::ModelToolCall;
-use crate::security::permissions::{PermissionDecision, decide};
+use crate::security::permissions::{PermissionDecision, PermissionMode, decide};
 
 /// Room above the limit for a tool's own notice and continuation hint.
 const NOTICE_ALLOWANCE: usize = 1024;
 
-pub async fn dispatch(
+/// A call that exists and has valid arguments. Nothing has run.
+pub struct Checked {
+    invocation: Box<dyn Invocation>,
+    risk: ToolRisk,
+    pub decision: PermissionDecision,
+}
+
+pub fn check(
     registry: &ToolRegistry,
+    mode: PermissionMode,
     call: &ModelToolCall,
-    ctx: ToolContext,
-) -> ToolOutcome {
-    if ctx.cancel.is_cancelled() {
-        return ToolOutcome::fail("cancelled before it ran");
-    }
+) -> Result<Checked, ToolOutcome> {
     let Some(tool) = registry.get(&call.name) else {
-        return ToolOutcome::fail(format!(
+        return Err(ToolOutcome::fail(format!(
             "Unknown tool \"{}\". Available tools: {}",
             call.name,
             registry.names().join(", ")
-        ));
+        )));
     };
     let risk = tool.risk();
-    let invocation = match tool.prepare(call.args.clone()) {
-        Ok(invocation) => invocation,
-        Err(error) => return ToolOutcome::fail(error),
-    };
-    match decide(risk) {
-        PermissionDecision::Allow => {}
-        // NAIVE: nobody can be asked yet, so asking means refusing.
-        PermissionDecision::Ask { reason } | PermissionDecision::Deny { reason } => {
-            return ToolOutcome::fail(format!("Permission denied: {reason}"));
-        }
-    }
+    let invocation = tool.prepare(call.args.clone()).map_err(ToolOutcome::fail)?;
+    Ok(Checked {
+        invocation,
+        risk,
+        decision: decide(mode, risk),
+    })
+}
 
+pub async fn execute(checked: Checked, ctx: ToolContext) -> ToolOutcome {
+    if ctx.cancel.is_cancelled() {
+        return ToolOutcome::fail("cancelled before it ran");
+    }
     let cancel = ctx.cancel.clone();
     let limit = ctx.max_output_bytes.saturating_add(NOTICE_ALLOWANCE);
-    let mut outcome = tokio::select! {
-        // Finished work wins over a cancellation that arrives with it.
-        biased;
-        outcome = invocation.execute(ctx) => outcome,
-        () = cancel.cancelled() => ToolOutcome::fail("cancelled while running"),
+    let running = checked.invocation.execute(ctx);
+    let mut outcome = if checked.risk == ToolRisk::ReadOnly {
+        tokio::select! {
+            // Finished work wins over a cancellation that arrives with it.
+            biased;
+            outcome = running => outcome,
+            () = cancel.cancelled() => ToolOutcome::fail("cancelled while running"),
+        }
+    } else {
+        // Abandoning a write would report "cancelled" while it still happened.
+        // These tools watch the token themselves and report what they did.
+        running.await
     };
 
     // Backstop for tools that forget to bound themselves.

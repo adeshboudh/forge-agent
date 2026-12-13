@@ -12,13 +12,16 @@ use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_util::sync::CancellationToken;
 
 use super::context::build_messages;
-use super::events::{ErrorCategory, Event, EventPayload, StopReason};
+use super::events::{ApprovalChoice, ErrorCategory, Event, EventPayload, StopReason};
 use super::instructions::Instructions;
 use crate::providers::provider::{
     LlmProvider, ModelRequest, ModelResponse, ModelStopReason, ModelToolCall, ProviderError,
 };
+use crate::security::permissions::{
+    ApprovalRequest, Approver, DenyAll, PermissionDecision, PermissionMode,
+};
 use crate::session::{EventLog, SessionError};
-use crate::tools::dispatcher::dispatch;
+use crate::tools::dispatcher::{Checked, check, execute};
 use crate::tools::registry::ToolRegistry;
 use crate::tools::tool::{ToolContext, ToolOutcome};
 
@@ -33,6 +36,7 @@ pub struct RunConfig {
     pub max_output_bytes: usize,
     /// Loaded by whoever starts the session. Only the session's first is used.
     pub instructions: Option<Instructions>,
+    pub mode: PermissionMode,
 }
 
 impl RunConfig {
@@ -44,6 +48,7 @@ impl RunConfig {
             max_tool_calls: 100,
             max_output_bytes: 20_000,
             instructions: None,
+            mode: PermissionMode::default(),
         }
     }
 }
@@ -51,6 +56,7 @@ impl RunConfig {
 pub struct Runtime {
     provider: Arc<dyn LlmProvider>,
     registry: Arc<ToolRegistry>,
+    approver: Arc<dyn Approver>,
     pub config: RunConfig,
 }
 
@@ -87,8 +93,15 @@ impl Runtime {
         Self {
             provider,
             registry,
+            approver: Arc::new(DenyAll),
             config,
         }
+    }
+
+    /// Without one, anything that needs approval is refused.
+    pub fn with_approver(mut self, approver: Arc<dyn Approver>) -> Self {
+        self.approver = approver;
+        self
     }
 
     /// Run one user turn to a stopping condition. `Err` only when the log
@@ -207,7 +220,10 @@ impl Runtime {
                     ToolOutcome::fail("not run: tool call limit reached")
                 } else {
                     calls_made += 1;
-                    self.execute(&call, &cancel).await
+                    match check(&self.registry, self.config.mode, &call) {
+                        Err(refused) => refused,
+                        Ok(checked) => self.permit(checked, &call, turn, &mut out, &cancel).await?,
+                    }
                 };
                 out.emit(turn, result(call.id, outcome, started)).await?;
             }
@@ -242,14 +258,61 @@ impl Runtime {
         }
     }
 
-    async fn execute(&self, call: &ModelToolCall, cancel: &CancellationToken) -> ToolOutcome {
+    /// Act on the permission decision for a checked call.
+    async fn permit<L: EventLog>(
+        &self,
+        checked: Checked,
+        call: &ModelToolCall,
+        turn: u32,
+        out: &mut Emitter<'_, L>,
+        cancel: &CancellationToken,
+    ) -> Result<ToolOutcome, SessionError> {
+        match &checked.decision {
+            PermissionDecision::Allow => {}
+            PermissionDecision::Deny { reason } => {
+                return Ok(ToolOutcome::fail(format!("Permission denied: {reason}")));
+            }
+            PermissionDecision::Ask { reason } => {
+                let request = ApprovalRequest {
+                    id: call.id.clone(),
+                    tool: call.name.clone(),
+                    args: call.args.clone(),
+                    reason: reason.clone(),
+                };
+                let required = EventPayload::ApprovalRequired {
+                    id: request.id.clone(),
+                    tool: request.tool.clone(),
+                    args: request.args.clone(),
+                    reason: request.reason.clone(),
+                };
+                out.emit(turn, required).await?;
+                let choice = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        return Ok(ToolOutcome::fail("cancelled while waiting for approval"));
+                    }
+                    choice = self.approver.ask(request) => choice,
+                };
+                let decided = EventPayload::ApprovalDecision {
+                    id: call.id.clone(),
+                    decision: choice,
+                    remembered: false,
+                };
+                out.emit(turn, decided).await?;
+                if choice == ApprovalChoice::Deny {
+                    return Ok(ToolOutcome::fail(
+                        "Permission denied: the user declined this call",
+                    ));
+                }
+            }
+        }
         let ctx = ToolContext {
             cwd: self.config.workspace_root.clone(),
             workspace_root: self.config.workspace_root.clone(),
             cancel: cancel.clone(),
             max_output_bytes: self.config.max_output_bytes,
         };
-        dispatch(&self.registry, call, ctx).await
+        Ok(execute(checked, ctx).await)
     }
 }
 
