@@ -1,6 +1,6 @@
-# Post-v0.1 Roadmap
+# Post-v0.2 Roadmap
 
-**Status:** backlog, not spec. `docs/ARCHITECTURE.md` defines v0.1 and stays authoritative. Nothing here starts before Milestone A ships.
+**Status:** backlog, not spec. `docs/ARCHITECTURE.md` defines v0.2 and stays authoritative. Nothing here starts before checkpoint 1 ships.
 
 **Source:** ["How I Interview AI Engineers (And the Projects That'd Impress Me)"](https://www.youtube.com/watch?v=XRQ6YTdU0fU) — Harkirat, ~July 2026. Structured summary at [`source-video.md`](./source-video.md). The video frames five interview questions asked of candidates at a coding-agent company, plus seven projects worth building.
 
@@ -14,9 +14,9 @@ forge-agent is that video's **project #1** — a terminal agent. His claim about
 
 He estimates a readable terminal agent at under 2,000 lines (citing `pi`). `docs/ARCHITECTURE.md` describes approximately that.
 
-**So the v0.1 spec gets us to the easy part.** That is fine and correct — you cannot measure an agent you have not built. But it means the spec is not the finish line, and everything on this list is downstream of Milestone A.
+**So the v0.2 spec gets us to the easy part.** That is fine and correct — you cannot measure an agent you have not built. But it means the spec is not the finish line, and everything on this list is downstream of checkpoint 1.
 
-The one rule: **ship a working agent before building anything here.** An eval harness with no agent to evaluate impresses nobody, and every item below is more interesting than Milestone A — which is exactly the trap.
+The one rule: **ship a working agent before building anything here.** An eval harness with no agent to evaluate impresses nobody, and every item below is more interesting than checkpoint 1 — which is exactly the trap.
 
 ---
 
@@ -35,7 +35,7 @@ Target **Terminal-Bench** specifically, not SWE-bench: we are a terminal agent, 
 - He notes `pi` lacks sub-agent orchestration yet scores comparably to harnesses that have it — a useful warning that feature count is not the lever.
 - Secondary payoff: because we are provider-agnostic (§7), the same suite runs across DeepSeek / GPT / local Ollama for free. That comparison table is a real artifact almost no side project has.
 
-**Touches:** §20 (testing — currently only harness correctness, nothing on agent quality). **Prereq:** Milestone A.
+**Touches:** §20 (testing — currently only harness correctness, nothing on agent quality). **Prereq:** checkpoint 1.
 
 **Warning on cost:** he describes a 3-hour session that failed to even get eval tests running locally for one real repo. Budget accordingly. Start with a handful of tasks against a fixture repo we control, not a public benchmark.
 
@@ -47,7 +47,7 @@ Target **Terminal-Bench** specifically, not SWE-bench: we are a terminal agent, 
 
 Coding agents run 30 minutes to 2 hours. Long-running tasks are unusual in normal full-stack work, so this is where the interview separates people.
 
-Our spec already has resume (§12, Milestone C) but frames it as a **UX convenience** — `forge --resume <session-id>` after the user quits. Durability is a different pressure: kill the process mid-tool-call, restart, continue from the last checkpoint without redoing work or corrupting state.
+Our spec already has resume (§12, checkpoint 4) but frames it as a **UX convenience** — `forge --resume <session-id>` after the user quits. Durability is a different pressure: kill the process mid-tool-call, restart, continue from the last checkpoint without redoing work or corrupting state.
 
 **The good news:** our event-sourced JSONL (§12) is already the right substrate. Every event appended to disk means the message history survives the process. We chose this correctly but never articulated *why* — the spec justifies events with "resume, replay, debugging, compaction, branching" and never mentions crash recovery.
 
@@ -55,7 +55,7 @@ Our spec already has resume (§12, Milestone C) but frames it as a **UX convenie
 - Test it properly: `SIGKILL` mid-run, restart, assert the run completes correctly.
 - Study **Temporal**'s durable-execution model for the concept vocabulary. He flags mentioning Temporal as a positive interview signal.
 
-**Touches:** §12, §18, Milestone C. **Prereq:** Milestone A.
+**Touches:** §12, §18, checkpoint 4. **Prereq:** checkpoint 1.
 
 ---
 
@@ -69,7 +69,7 @@ Concerns: context rot, summarization vs. compaction, cost growth, what to evict 
 
 Reference: the Manus writeup on context engineering, plus published Claude Code compaction behavior.
 
-**Touches:** §13 (context builder), Milestone C. **Prereq:** Milestone A + something long enough to overflow.
+**Touches:** §13 (context builder), checkpoint 4. **Prereq:** checkpoint 1 + something long enough to overflow.
 
 ---
 

@@ -2,7 +2,7 @@
 
 Project instructions for any AI agent working in this repository.
 
-> **This file is also a test fixture.** `docs/ARCHITECTURE.md` §14 specifies that the harness we are building discovers and loads `<repo>/AGENTS.md` as project instructions. Once Milestone D lands, forge-agent will read *this file*. Keep it well-formed — it is both documentation and the first real input to our own context builder.
+> **This file is also a test fixture.** `docs/ARCHITECTURE.md` §14 specifies that the harness we are building discovers and loads `<repo>/AGENTS.md` as project instructions. Once checkpoint 1 is complete, forge-agent will read *this file*. Keep it well-formed — it is both documentation and the first real input to our own context builder.
 
 ---
 
@@ -21,7 +21,7 @@ Concretely: if a design decision in this repo cannot be traced to (a) `docs/ARCH
 - Shipping a competitive product
 - Novelty for its own sake
 - Feature breadth (see the milestones — depth first, always)
-- Any of the v0.1 non-goals in `docs/ARCHITECTURE.md` §2
+- Any of the v0.2 non-goals in `docs/ARCHITECTURE.md` §2
 
 ---
 
@@ -85,27 +85,27 @@ Before building a component, look at how **at least two** real systems solve it.
 - MCP specification — tool/resource protocol design
 - Provider tool-calling docs (Anthropic, OpenAI) — the wire formats our adapters normalize
 
-**Deliberately deferred:** Aider (repo-map, diff formats, git checkpointing) and Cline/Continue (approval UX, MCP in practice). Pull these in when Milestone B's `edit_file` gets hard — Aider's diff-format work is the best public reference for that specific problem.
+**Deliberately deferred:** Aider (repo-map, diff formats, git checkpointing) and Cline/Continue (approval UX, MCP in practice). Pull these in when checkpoint 2's `edit_file` gets hard — Aider's diff-format work is the best public reference for that specific problem.
 
 ---
 
 ## 6. Milestones
 
-Defined in `docs/ARCHITECTURE.md` §22, not repeated here: **A** read-only agent, **B** coding agent with permissions, **C** background sessions, **D** daily-use CLI.
+Five checkpoints, defined in `docs/ARCHITECTURE.md` §22 and not repeated here: **1** read-only core, **2** mutations and permissions, **3** execution control, **4** compaction and background sessions, **5** subagents and isolation.
 
-**After D:** `docs/notes/roadmap.md`: benchmark harness, crash durability, compaction, observability, model router. Backlog only. Nothing there starts before A ships.
+**Beyond those:** `docs/notes/roadmap.md`: benchmark harness, crash durability, observability, model router. Backlog only.
 
-Current status: **Milestone A in progress.** The core loop, `read_file`, `list_directory`, the JSONL store and a Meta adapter are built and tested. Search and listing tools are next.
+Current status: **checkpoint 1 in progress.** `find_files`, `grep`, sorted tool schemas and `AGENTS.md` loading remain.
 
 ---
 
 ## 7. Repository conventions
 
 ```
-docs/ARCHITECTURE.md     # the v0.1 spec, authoritative
+docs/ARCHITECTURE.md     # the v0.2 spec, authoritative
 docs/notes/              # study notes: how real systems solve X, what we picked
 docs/notes/stack.md      # tooling decisions + rejected alternatives
-docs/notes/roadmap.md    # post-v0.1 backlog
+docs/notes/roadmap.md    # post-v0.2 backlog
 docs/superpowers/        # designs and implementation plans
 src/                     # layout in ARCHITECTURE.md §21
 tests/

@@ -1,10 +1,11 @@
-# forge-agent — Architecture v0.1
+# forge-agent — Architecture v0.2 (Rust + modular add-ons)
 
-**Status:** Starting architecture  
+**Status:** Active architecture  
 **Audience:** Engineering team  
 **Primary implementation:** Rust, on `tokio`. Linux and macOS  
 **Initial product:** CLI-based autonomous coding agent harness  
 **Signature add-on:** background sessions with visible state (§12.1)  
+**Context add-ons:** prefix-cache-first context, output spillover, planning, skills, compaction (§8.4, §12.2, §13)  
 
 ---
 
@@ -20,13 +21,13 @@ forge "find the failing authentication test, fix it, and run the test again"
 
 The harness should let the model inspect the repository, choose tools, edit files, execute permitted commands, observe results, continue reasoning, and finally return a concise result.
 
-This document defines the boundaries for **v0.1**. It is intended to guide implementation rather than describe a finished product.
+This document defines the boundaries for **v0.2**. It is intended to guide implementation rather than describe a finished product.
 
 ---
 
 ## 2. Goals
 
-### v0.1 goals
+### v0.2 goals
 
 1. Run an interactive or one-shot coding agent from the terminal.
 2. Support multiple model providers through one internal provider contract.
@@ -39,7 +40,7 @@ This document defines the boundaries for **v0.1**. It is intended to guide imple
 9. Use near-zero CPU while idle and bounded memory in long sessions.
 10. Run sessions in the background and report their state (after the core loop).
 
-### Non-goals for v0.1
+### Non-goals for v0.2
 
 Do **not** block the first release on:
 
@@ -86,55 +87,49 @@ The system stores structured events, not only the final assistant response. This
 
 ### 3.7 Prefer a small reliable core
 
-v0.1 should have fewer capabilities that work predictably rather than many partially reliable features.
+The harness should have fewer capabilities that work predictably rather than many partially reliable features.
+
+### 3.8 Waiting costs nothing
+
+Background sessions await async I/O, channels and process handles. Nothing busy-polls.
+
+### 3.9 The prompt prefix is stable
+
+System rules, tool schemas and project instructions do not change within a session, so provider caches hit across turns. History is only appended to, except at a compaction (§12.2).
+
+### 3.10 Add-ons layer on the core
+
+Background sessions (the signature add-on), context handling, and isolation (OS sandbox, worktrees, subagents) are separate modules over the same runtime. None of them may require a second loop or bypass the permission path.
 
 ---
 
 ## 4. System overview
 
 ```text
-User
-  |
-  v
-CLI / REPL
-  |
-  v
-Agent Session
-  |
-  v
-Agent Runtime / Loop
-  |
-  +---------------------> Context Builder
-  |                           |
-  |                           v
-  |                     Provider Adapter
-  |                           |
-  |                           v
-  |                          LLM
-  |                           |
-  |                    response/tool call
-  |                           |
-  v                           v
-Tool Dispatcher <------- Tool Request
-  |
-  v
-Schema Validation
-  |
-  v
-Permission / Approval
-  |
-  v
-Tool Executor
-  |
-  v
-Tool Result
-  |
-  +-------------------------> Agent Loop
-
-All meaningful activity -> Event Stream -> Session Store + CLI Renderer
+CLI / attach view (ratatui)
+       |
+       |  direct call, or the session's own socket when detached
+       v
+Agent runtime  (one process per session, no daemon)
+       |
+       +--> Context builder: [immutable prefix] + [history] + [late reminders]
+       |          |
+       |          v
+       |    Provider adapter --> LLM
+       |
+       v
+Tool dispatcher
+       |
+       +--> schema validation and path checks
+       +--> permission and sandbox policy (allow / ask / deny)
+       +--> executor (async, spawn_blocking, or a PTY)
+       +--> output shaper: inline summary + full log as an artifact
+       |
+       v
+Events --> JSONL session store + renderer
 ```
 
-The central design is a loop: **build context → call model → execute approved tools → append results → repeat**.
+The central design is a loop: **build context, call model, execute approved tools, append results, repeat**.
 
 ---
 
@@ -149,6 +144,8 @@ The central design is a loop: **build context → call model → execute approve
 | Tool Registry | Register tools, expose schemas, locate implementations | Permission policy |
 | Permission Layer | Decide allow / ask / deny | Tool business logic |
 | Tool Executor | Execute validated tool calls in a controlled context | LLM calls |
+| Output Shaper | Bound inline output and write the full log to an artifact | Prompting the model |
+| Sandbox | Confine child processes | Deciding what is allowed |
 | Session Store | Persist events and metadata | Agent decision-making |
 | Event channel | Carry runtime activity to the renderer | Persistent business state |
 | Config Loader | Merge defaults, user config, environment, project config | Runtime orchestration |
@@ -232,7 +229,7 @@ Provider adapters are responsible for:
 - authentication
 - endpoint configuration
 - message conversion
-- tool schema conversion
+- tool schema conversion (schemas arrive sorted by name)
 - tool-call normalization
 - streaming normalization
 - usage/token extraction
@@ -326,13 +323,24 @@ pub struct ToolOutcome {
 
 Do not expose unlimited output to the model. Tools bound themselves, the dispatcher has a backstop, and truncation is always stated in the text.
 
+### 8.4 Output shaping (planned)
+
+Command output can fill the context in one call.
+
+- **Inline budget:** command results return at most 6,000 characters to the model. `read_file` and `list_directory` page themselves and keep their own limit.
+- **Spillover:** the full stdout and stderr go to `~/.forge-agent/sessions/<session_id>/artifacts/<tool_call_id>.log`, owner-only. The call id comes from the provider, so it is sanitized before it becomes a file name.
+- **Summary:** exit code, duration, line count, first and last lines, and the artifact path.
+- **Reading it back:** `read_file` and `grep` may read the current session's artifacts, and nothing else outside the workspace. The access is read-only.
+
+Artifacts stay outside the workspace because raw output can contain secrets that must not land in a repository.
+
 ---
 
 ## 9. File editing strategy
 
 File modification is a high-value and high-risk part of a coding agent.
 
-For v0.1:
+For now:
 
 - `read_file` returns line-aware text with sensible size limits.
 - `write_file` creates or replaces a complete file only after path validation.
@@ -359,36 +367,40 @@ Example risk classification:
 
 The policy engine should evaluate the parsed command, working directory, environment, and current permission mode.
 
-v0.1 does not need a perfect command parser, but permission logic must be centralized so it can improve independently.
+The first version does not need a perfect command parser, but permission logic must be centralized so it can improve independently.
+
+### Until there is a sandbox
+
+Every `bash` command asks, in every mode that permits it. A "safe" build or test command runs arbitrary code from the repository, and that code can reach the network without any command that looks like an upload. Classification by command text is not a boundary on its own.
 
 ---
 
 ## 11. Permission model
 
-Start with three modes:
+Three modes:
 
-### PLAN
+| Mode | Allows |
+|---|---|
+| `PLAN` | Read, search, `load_skill`, `todo_write`. No repository changes and no shell side effects. |
+| `WORK` | Workspace reads and edits, and safe local build and test commands. Asks before external effects (`git push`, uploads, deploys). |
+| `FULL` | Broad autonomy inside the workspace. Hard-deny rules still apply. |
 
-Read/search only. No repository mutation or shell side effects.
+The `WORK` allowance for build and test commands takes effect only once the OS sandbox exists (§10).
 
-### WORK
-
-Allow normal workspace edits and safe development commands. Ask before operations classified as externally impactful or destructive.
-
-### FULL
-
-Broader execution privileges, but hard-deny rules may still apply.
-
-Conceptual decision:
-
-```ts
-type PermissionDecision =
-  | { type: "allow" }
-  | { type: "ask"; reason: string }
-  | { type: "deny"; reason: string };
+```rust
+pub enum PermissionDecision {
+    Allow,
+    Ask { reason: String },
+    Deny { reason: String },
+}
 ```
 
-Permissions must be enforced by the harness, never only described in the system prompt.
+Permissions are enforced by the harness, never only described in the system prompt.
+
+### 11.1 Defence in depth
+
+- **Policy layer:** paths resolved and confined to the workspace or worktree, and a decision before execution.
+- **OS sandbox (checkpoint 5):** `bash` children get a sanitized environment, a restricted working directory, network restriction, and OS confinement (Landlock or Bubblewrap on Linux, Seatbelt on macOS). The sanitized environment keeps provider keys away from commands.
 
 ---
 
@@ -437,40 +449,66 @@ State is computed from the log and an exclusive lock on `<id>.lock`, never store
 | `failed` | `run.end` with any other reason |
 | `interrupted` | no `run.end` and lock free |
 
-Planned: one detached process per session, `forge ps` reading these files on demand, `forge attach` following the log through file notifications, and a per-session Unix socket for approvals and cancellation. There is no daemon. Rejected: a supervising daemon (its own lifecycle, shared failure) and tmux as the substrate (external dependency, and the log is needed anyway). `portable-pty` is only needed if `bash` must give a child a terminal.
+There is no `queued` state: with no daemon, nothing schedules sessions.
 
+Planned: one detached process per session, `forge ps` reading these files on demand, `forge attach` following the log through file notifications, and a per-session Unix socket for approvals and cancellation. There is no daemon. Rejected: a supervising daemon (its own lifecycle, shared failure) and tmux as the substrate (external dependency, and the log is needed anyway). Interactive commands run in a PTY (`portable-pty`) owned by the session process, so attaching and detaching go through that session's socket. A PTY by itself does not keep a session alive.
+
+### 12.2 Compaction (planned)
+
+Triggered when the context passes a threshold (default 75% of the model's window). The log is never rewritten: each step appends an event, and the context builder reads it as an instruction about what to send.
+
+1. **Prune tool output, no model call.** Older bulky results become stubs naming the artifact. Call names, arguments and recent turns stay.
+2. **Summarize, only if still too large.** A checkpoint event records the goal, the TODO list, modified files, key decisions and unresolved errors.
+
+Both change the prompt's prefix, so the cache breaks once at the compaction and holds again afterwards. A pruned or summarized stretch is not re-decided on later turns.
 
 ---
 
 ## 13. Context builder
 
-The context builder determines what the model sees on each loop iteration.
-
-Inputs may include:
-
-1. base system instructions
-2. selected permission mode
-3. project instructions (`AGENTS.md`)
-4. relevant session history
-5. summarized/compacted older history
-6. registered tool schemas
-7. current workspace metadata
-
-The provider adapter should not decide application-level context policy.
-
-### Context priority
+The builder decides what the model sees on each iteration, in strict order of stability:
 
 ```text
-Harness safety/system rules
+1. Base system rules                      ┐
+2. Tool schemas, sorted, + skill manifest ├ immutable prefix (cacheable)
+3. Project instructions (AGENTS.md)       ┘
+4. Session history                          append-only
+5. Late reminders                           this request only
+```
+
+- Timestamps, git status, mode and TODO state never go in the prefix.
+- Project instructions are read once at session start and recorded, so editing the file mid-session does not change the prefix.
+- The provider adapter does not decide context policy.
+
+Built today: the base rules and history. Tools are sent in registration order and project instructions are not loaded yet.
+
+### 13.1 Late reminders
+
+A `<system-reminder>` block at the end of the message list carries the permission mode, the TODO checklist, turn or token budget warnings, and workspace changes made outside the session.
+
+Each reminder is logged as an event, so a replay shows exactly what the model saw, and is left out of later history.
+
+### 13.2 TODO and plan state
+
+A `todo_write` tool maintains items of `id`, `content` and `status` (`pending`, `in_progress`, `completed`). The list is derived from the log like any other session state and surfaced through the late reminder, so it survives compaction.
+
+### 13.3 Skills
+
+The prefix holds only a manifest: each skill's name and a one-line trigger. `load_skill(name)` reads `.forge-agent/skills/<name>/SKILL.md`, or the user-level one, into the conversation when needed. Skills from a project are untrusted text and cannot change permissions.
+
+### 13.4 Priority
+
+```text
+Harness safety and permission rules
         >
 Project instructions
         >
 Current user request
         >
-Session history/tool results
+Session history and tool results
 ```
 
-Project instructions cannot override hard harness safety or permission rules.
+Project instructions cannot override hard safety or permission rules.
 
 ---
 
@@ -484,7 +522,7 @@ At session start, look for project guidance in a deterministic order, for exampl
 <repo>/.agent/SYSTEM.md
 ```
 
-v0.1 should keep discovery simple. Later versions can support hierarchical instructions when working inside monorepos.
+Discovery stays simple for now. Later versions can support hierarchical instructions when working inside monorepos.
 
 ---
 
@@ -518,7 +556,7 @@ The CLI package is responsible for:
 - event rendering
 - selecting model/provider/session
 
-Suggested v0.1 commands:
+Suggested commands:
 
 ```bash
 forge
@@ -615,7 +653,7 @@ Internal invariants and corrupted session state should fail loudly.
 
 ## 19. Observability
 
-v0.1 should collect enough information to debug agent behavior:
+The harness should collect enough information to debug agent behavior:
 
 - session ID
 - provider/model
@@ -679,64 +717,69 @@ forge-agent/
 ├── README.md
 ├── Cargo.toml
 ├── mise.toml
-├── docs/            # this file, study notes, designs and plans
+├── docs/
 ├── src/
 │   ├── lib.rs
-│   ├── main.rs      # argument parsing and rendering only
-│   ├── agent/       # events, runtime, context
-│   ├── providers/   # provider, fake
-│   ├── tools/       # tool, registry, dispatcher, read_file
-│   ├── security/    # permissions, paths
-│   └── session/     # event log, store, state
+│   ├── main.rs, render.rs   # arguments and rendering only
+│   ├── agent/               # events, runtime, context, (compaction)
+│   ├── providers/           # provider, fake, openai_compatible
+│   ├── tools/               # one file per tool; registry, dispatcher, (output_shaper)
+│   ├── security/            # permissions, paths, (sandbox)
+│   ├── session/             # event log, store, state, (ipc for attach)
+│   └── (tui/)               # attach and fleet view
 └── tests/
 ```
 
-One package: a library and the `forge` binary. A workspace split is mechanical if it becomes useful.
+Names in parentheses do not exist yet. One package: a library and the `forge` binary.
 
 ---
 
-## 22. Milestones
+## 22. Implementation checkpoints
 
-### Milestone A: read-only agent
+### Checkpoint 1: cache-friendly read-only core
 
 | Part | Status |
 |---|---|
-| Events, tool contract, registry, `read_file`, path containment | built |
-| Provider contract, fake provider | built |
-| Permissions (read-only), dispatcher, agent loop | built |
-| JSONL session store, session state | built |
-| OpenAI-compatible adapter (Meta) | built |
-| `list_directory` | built |
-| `grep`, `find_files` | next |
-| CLI rendering | built |
+| Events, tool contract, registry, dispatcher, agent loop | built |
+| Provider contract, fake provider, Meta adapter | built |
+| Read-only permissions, secret-file refusal | built |
+| JSONL store, session state | built |
+| `read_file`, `list_directory`, CLI rendering | built |
+| `find_files`, `grep` | next |
+| Tool schemas sorted by name | next |
+| `AGENTS.md` in the immutable prefix | next |
 
 ```bash
 forge "inspect this repository and explain where authentication is implemented"
 ```
 
-### Milestone B: coding agent
+### Checkpoint 2: mutations, policy, output shaping
 
-`edit_file`, `write_file`, `bash`, permission modes, approval flow.
+`edit_file`, `write_file`, `bash` (asks every time), `PLAN`/`WORK`/`FULL`, approval flow, output shaping and artifacts, streaming.
 
 ```bash
 forge "find the failing test, fix the problem, and run the relevant tests"
 ```
 
-### Milestone C: background sessions
+### Checkpoint 3: execution control
 
-`--detach`, `forge ps`, `forge attach`, approvals over the session socket (§12.1). Comes after B because `waiting_approval` needs approvals to exist.
+`todo_write`, late reminders, `load_skill`.
 
-### Milestone D: usable daily CLI
+### Checkpoint 4: compaction and background sessions
 
-Streaming, resume, context compaction, `AGENTS.md` loading, model switching, diffs, cancellation from the keyboard, usage reporting, fleet view (`ratatui`).
+Two-tier compaction, resume, `--detach`, `forge ps`, `forge attach`, PTY, `ratatui` view.
 
-Provider switching, persistent memory and stricter sandboxing or worktrees stay separate modules and block nothing above.
+### Checkpoint 5: subagents and isolation
+
+OS sandbox, after which `WORK` may run build and test commands unasked. A git worktree per parallel session (`.wt/<session-id>`). `spawn_subagent` for bounded jobs (explore, run tests, review) with restricted tools and a fresh context, returning only a summary.
+
+Provider switching and persistent memory stay separate modules and block nothing above.
 
 ---
 
 ## 23. Initial technical decisions
 
-| Decision | v0.1 choice | Reason |
+| Decision | Choice | Reason |
 |---|---|---|
 | Language | Rust | Single binary, low idle footprint, suited to long-running background sessions |
 | Async runtime | `tokio`, current-thread | Event-driven waiting and cancellation |
@@ -752,7 +795,7 @@ Provider switching, persistent memory and stricter sandboxing or worktrees stay 
 
 ## 24. Open questions
 
-These do not need to be answered before Milestone A, but should be tracked:
+These do not need to be answered before checkpoint 1, but should be tracked:
 
 1. ~~Default provider and model?~~ Meta, `muse-spark-1.3-contributor` (its content may be used for training).
 2. ~~SDK or raw HTTP?~~ Raw HTTP (`docs/notes/stack.md`).
@@ -761,15 +804,15 @@ These do not need to be answered before Milestone A, but should be tracked:
 5. What is the default tool-output truncation policy?
 6. How should context compaction summarize old tool results?
 7. Should Git checkpoints be automatic before a mutation run?
-8. At what stage do we introduce OS-level sandboxing?
+8. ~~When to sandbox?~~ Checkpoint 5; until then every `bash` command asks (§10).
 9. Do extensions run in-process or through a separate protocol?
 10. Which public APIs should be considered stable for a future SDK?
 
 ---
 
-## 25. Definition of v0.1 success
+## 25. Definition of success
 
-v0.1 is successful when the following workflow works reliably in a small repository:
+The design is successful when the following workflow works reliably in a small repository:
 
 ```text
 User asks for a code change
@@ -799,8 +842,5 @@ If this works without the CLI containing agent logic, without the model directly
 
 ## 26. Next action
 
-Finish Milestone A: add `grep` and `find_files`. The first end-to-end target is:
+Finish checkpoint 1: `find_files`, `grep`, sorted tool schemas and `AGENTS.md` loading.
 
-```bash
-forge "read Cargo.toml and explain what this project does"
-```
