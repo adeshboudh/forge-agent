@@ -222,7 +222,7 @@ pub trait LlmProvider: Send + Sync {
 }
 ```
 
-Capabilities: tool calling, streaming, reasoning, vision, maximum context tokens. Streaming gets its own method when the CLI can render it.
+Capabilities: tool calling, streaming, reasoning, vision, maximum context tokens. `generate_streaming` also sends text as it arrives and still returns the whole reply, so the loop decides from that alone.
 
 Provider adapters are responsible for:
 
@@ -844,5 +844,5 @@ If this works without the CLI containing agent logic, without the model directly
 
 ## 26. Next action
 
-Checkpoint 2: streaming. `edit_file`, `write_file`, `bash`, output artifacts and the permission modes are built.
+Checkpoint 3, execution control.
 

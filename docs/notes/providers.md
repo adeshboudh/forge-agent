@@ -36,3 +36,12 @@ and [pricing](https://dev.meta.ai/docs/pricing-rate-limits).
   Standard models do not. Contributor limit: 150 requests a minute.
 - 429, 500 and 503 are retryable; a 504 should not simply be retried. We do not retry yet.
 
+## Streaming (built 2026-12-14)
+
+The request adds `stream: true` and `stream_options.include_usage`. The reply is server-sent events,
+one JSON chunk per `data:` line. Text comes in pieces; tool calls come as fragments keyed by `index`,
+with `id` and `name` first and `arguments` spread over later chunks.
+
+A dropped connection looks like a short reply, so a stream with no `finish_reason` is an error and
+none of its tool calls run. Deltas are for display only and are not written to the session log.
+

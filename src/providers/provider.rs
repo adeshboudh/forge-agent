@@ -8,6 +8,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use serde_json::Value;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::tools::registry::ToolSchema;
@@ -124,10 +125,24 @@ impl std::error::Error for ProviderError {}
 pub type GenerateFuture<'a> =
     Pin<Box<dyn Future<Output = Result<ModelResponse, ProviderError>> + Send + 'a>>;
 
-/// Streaming gets its own method when the CLI can render it.
 pub trait LlmProvider: Send + Sync {
     fn id(&self) -> &str;
     fn capabilities(&self) -> ProviderCapabilities;
     /// Must return `ProviderError::Cancelled` promptly once `cancel` fires.
     fn generate(&self, request: ModelRequest, cancel: CancellationToken) -> GenerateFuture<'_>;
+
+    /// Like `generate`, but also sends each piece of text as it arrives. The
+    /// returned response is still the whole reply, so the loop decides
+    /// everything from that and deltas are only for showing.
+    ///
+    /// The default suits an adapter that cannot stream: it sends nothing.
+    fn generate_streaming(
+        &self,
+        request: ModelRequest,
+        deltas: mpsc::Sender<String>,
+        cancel: CancellationToken,
+    ) -> GenerateFuture<'_> {
+        drop(deltas);
+        self.generate(request, cancel)
+    }
 }

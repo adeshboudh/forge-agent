@@ -156,7 +156,7 @@ impl Runtime {
             }
             turn += 1;
 
-            let response = match self.ask_model(out.log.events(), &cancel).await {
+            let response = match self.ask_model(turn, &mut out, &cancel).await? {
                 Ok(response) => response,
                 Err(ProviderError::Cancelled) => break StopReason::Cancelled,
                 Err(error) => {
@@ -242,23 +242,41 @@ impl Runtime {
         Ok(reason)
     }
 
-    async fn ask_model(
+    /// The outer `Result` is the log failing; the inner one is the provider.
+    async fn ask_model<L: EventLog>(
         &self,
-        history: &[Event],
+        turn: u32,
+        out: &mut Emitter<'_, L>,
         cancel: &CancellationToken,
-    ) -> Result<ModelResponse, ProviderError> {
+    ) -> Result<Result<ModelResponse, ProviderError>, SessionError> {
         let request = ModelRequest {
-            messages: build_messages(history),
+            messages: build_messages(out.log.events()),
             tools: self.registry.schemas(),
             model: self.config.model.clone(),
             max_tokens: None,
         };
-        // Cancel even if an adapter ignores its token.
-        tokio::select! {
-            biased;
-            response = self.provider.generate(request, cancel.clone()) => response,
-            () = cancel.cancelled() => Err(ProviderError::Cancelled),
+        let (sender, mut deltas) = mpsc::channel(64);
+        let mut reply = self
+            .provider
+            .generate_streaming(request, sender, cancel.clone());
+        // Forward text while the reply is still arriving. Both must be polled
+        // together, or a full channel would stall the provider for ever.
+        let response = loop {
+            tokio::select! {
+                biased;
+                // Cancel even if an adapter ignores its token.
+                () = cancel.cancelled() => break Err(ProviderError::Cancelled),
+                Some(text) = deltas.recv() => {
+                    out.emit(turn, EventPayload::AssistantDelta { text }).await?;
+                }
+                response = &mut reply => break response,
+            }
+        };
+        while let Ok(text) = deltas.try_recv() {
+            out.emit(turn, EventPayload::AssistantDelta { text })
+                .await?;
         }
+        Ok(response)
     }
 
     /// Act on the permission decision for a checked call.

@@ -2,6 +2,8 @@
 //!
 //! The answer goes to stdout and activity to stderr, so output can be piped.
 
+use std::io::{IsTerminal, Stdout, Write, stdout};
+
 use forge::agent::events::{Event, EventPayload, StopReason};
 use serde_json::Value;
 
@@ -47,15 +49,71 @@ fn preview(args: &Value) -> String {
     out.join("\n")
 }
 
-pub fn render(event: &Event) {
-    match &event.payload {
-        EventPayload::AssistantMessage { text, is_final } => {
-            if *is_final {
-                println!("{}", clean(text));
-            } else {
-                eprintln!("{}", clean(text));
+/// Streams to a person watching. Piped output gets only the final answer, so
+/// text is shown as it arrives only when stdout is a terminal.
+pub struct Renderer<W> {
+    out: W,
+    live: bool,
+    /// Whether the current message is already on screen.
+    streamed: bool,
+}
+
+impl Renderer<Stdout> {
+    pub fn stdout() -> Self {
+        let out = stdout();
+        let live = out.is_terminal();
+        Self::new(out, live)
+    }
+}
+
+impl<W: Write> Renderer<W> {
+    fn new(out: W, live: bool) -> Self {
+        Self {
+            out,
+            live,
+            streamed: false,
+        }
+    }
+
+    /// A closed pipe is not worth stopping the agent for, so write errors are
+    /// ignored.
+    pub fn render(&mut self, event: &Event) {
+        match &event.payload {
+            EventPayload::AssistantDelta { text } if self.live => {
+                let _ = write!(self.out, "{}", clean(text));
+                let _ = self.out.flush();
+                self.streamed = true;
+            }
+            // Arrives between the last delta and the whole message, and shows
+            // nothing, so it must not end the streamed line.
+            EventPayload::Usage { .. } => {}
+            EventPayload::AssistantMessage { .. } if self.streamed => {
+                let _ = writeln!(self.out);
+                self.streamed = false;
+            }
+            payload => {
+                // A reply that broke off still needs its line ended.
+                if std::mem::take(&mut self.streamed) {
+                    let _ = writeln!(self.out);
+                }
+                match payload {
+                    EventPayload::AssistantMessage {
+                        text,
+                        is_final: true,
+                    } => {
+                        let _ = writeln!(self.out, "{}", clean(text));
+                    }
+                    other => show(other),
+                }
             }
         }
+    }
+}
+
+fn show(payload: &EventPayload) {
+    match payload {
+        // Final answers go to stdout, in `Renderer::render`.
+        EventPayload::AssistantMessage { text, .. } => eprintln!("{}", clean(text)),
         EventPayload::ApprovalRequired {
             tool, args, reason, ..
         } => {
@@ -94,8 +152,43 @@ pub fn render(event: &Event) {
 
 #[cfg(test)]
 mod tests {
-    use super::preview;
+    use super::{Renderer, preview};
+    use forge::agent::events::{Event, EventPayload};
     use serde_json::json;
+
+    fn shown(live: bool) -> String {
+        let delta = |text: &str| EventPayload::AssistantDelta { text: text.into() };
+        // The order the loop really emits.
+        let payloads = [
+            delta("a"),
+            delta("b"),
+            EventPayload::Usage {
+                input_tokens: 1,
+                output_tokens: 1,
+                cost_usd: None,
+            },
+            EventPayload::AssistantMessage {
+                text: "ab".into(),
+                is_final: true,
+            },
+        ];
+        let mut renderer = Renderer::new(Vec::new(), live);
+        for (seq, payload) in payloads.into_iter().enumerate() {
+            renderer.render(&Event {
+                seq: seq as u64,
+                ts: String::new(),
+                turn: 1,
+                payload,
+            });
+        }
+        String::from_utf8(renderer.out).unwrap()
+    }
+
+    #[test]
+    fn a_streamed_answer_is_shown_once() {
+        assert_eq!(shown(true), "ab\n");
+        assert_eq!(shown(false), "ab\n");
+    }
 
     #[test]
     fn an_approval_preview_hides_nothing() {

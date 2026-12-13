@@ -145,8 +145,9 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
 
     let (sender, mut events) = mpsc::channel(64);
     let printer = tokio::spawn(async move {
+        let mut renderer = render::Renderer::stdout();
         while let Some(event) = events.recv().await {
-            render::render(&event);
+            renderer.render(&event);
         }
     });
     let reason = runtime

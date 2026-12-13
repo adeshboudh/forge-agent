@@ -1,15 +1,17 @@
 //! Adapter for OpenAI-compatible Chat Completions, configured for Meta's Model
 //! API. Every wire-format detail stays in this file (ARCHITECTURE.md section 7).
 //!
-//! NAIVE: no streaming, so a very long reply can hit the server's time limit,
-//! and no retries. Chat Completions also drops the model's reasoning between
+//! NAIVE: no retries, and one 600 s limit for a whole reply rather than a limit
+//! on silence. Chat Completions also drops the model's reasoning between
 //! turns; Meta's Responses API carries it and is the likely next adapter.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::provider::{
@@ -46,17 +48,38 @@ impl OpenAiCompatible {
         self
     }
 
-    async fn send(&self, request: ModelRequest) -> Result<ModelResponse, ProviderError> {
+    async fn send(
+        &self,
+        request: ModelRequest,
+        deltas: Option<mpsc::Sender<String>>,
+    ) -> Result<ModelResponse, ProviderError> {
+        let mut wire = encode(&request);
+        if deltas.is_some() {
+            wire["stream"] = true.into();
+            // Without this a streamed reply reports no token counts.
+            wire["stream_options"] = json!({"include_usage": true});
+        }
         let response = self
             .client
             .post(format!("{}/chat/completions", self.base_url))
             .bearer_auth(&self.api_key)
-            .json(&encode(&request))
+            .json(&wire)
             .send()
             .await
             .map_err(transport)?;
 
         let status = response.status();
+        // Some compatible servers ignore `stream` and answer with plain JSON.
+        let streamed = response
+            .headers()
+            .get("content-type")
+            .is_some_and(|kind| kind.as_bytes().starts_with(b"text/event-stream"));
+        if let Some(deltas) = deltas
+            && status.is_success()
+            && streamed
+        {
+            return read_stream(response, deltas).await;
+        }
         let body = response.bytes().await.map_err(transport)?;
         if !status.is_success() {
             return Err(failure(status, &body));
@@ -73,6 +96,7 @@ impl LlmProvider for OpenAiCompatible {
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             tool_calling: true,
+            streaming: true,
             max_context_tokens: Some(1_048_576),
             ..Default::default()
         }
@@ -84,7 +108,22 @@ impl LlmProvider for OpenAiCompatible {
                 biased;
                 // Dropping the request future closes the connection.
                 () = cancel.cancelled() => Err(ProviderError::Cancelled),
-                response = self.send(request) => response,
+                response = self.send(request, None) => response,
+            }
+        })
+    }
+
+    fn generate_streaming(
+        &self,
+        request: ModelRequest,
+        deltas: mpsc::Sender<String>,
+        cancel: CancellationToken,
+    ) -> GenerateFuture<'_> {
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(ProviderError::Cancelled),
+                response = self.send(request, Some(deltas)) => response,
             }
         })
     }
@@ -203,21 +242,34 @@ fn decode(body: &[u8]) -> Result<ModelResponse, ProviderError> {
         return Err(ProviderError::Other("response has no choices".into()));
     };
 
-    let tool_calls = choice
-        .message
-        .tool_calls
-        .unwrap_or_default()
-        .into_iter()
-        .map(|call| ModelToolCall {
-            id: call.id,
-            name: call.function.name,
+    let calls = choice.message.tool_calls.unwrap_or_default();
+    Ok(assemble(
+        choice.message.content.unwrap_or_default(),
+        calls
+            .into_iter()
+            .map(|c| (c.id, c.function.name, c.function.arguments)),
+        choice.finish_reason.as_deref(),
+        completion.usage,
+    ))
+}
+
+/// The one place wire values become our types, streamed or not.
+fn assemble(
+    text: String,
+    calls: impl Iterator<Item = (String, String, String)>,
+    finish_reason: Option<&str>,
+    usage: Option<Usage>,
+) -> ModelResponse {
+    let tool_calls = calls
+        .map(|(id, name, arguments)| ModelToolCall {
+            id,
+            name,
             // Bad JSON is the model's mistake, so keep it and let validation say so.
-            args: serde_json::from_str(&call.function.arguments)
-                .unwrap_or(Value::String(call.function.arguments)),
+            args: serde_json::from_str(&arguments).unwrap_or(Value::String(arguments)),
         })
         .collect();
 
-    let stop_reason = match choice.finish_reason.as_deref() {
+    let stop_reason = match finish_reason {
         Some("stop") => ModelStopReason::Stop,
         Some("tool_calls") => ModelStopReason::ToolCalls,
         Some("length") => ModelStopReason::MaxTokens,
@@ -225,16 +277,140 @@ fn decode(body: &[u8]) -> Result<ModelResponse, ProviderError> {
         _ => ModelStopReason::Error,
     };
 
-    Ok(ModelResponse {
-        text: choice.message.content.unwrap_or_default(),
+    ModelResponse {
+        text,
         tool_calls,
         stop_reason,
-        usage: completion.usage.map(|u| ModelUsage {
+        usage: usage.map(|u| ModelUsage {
             input_tokens: u.prompt_tokens,
             output_tokens: u.completion_tokens,
             cached_input_tokens: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
         }),
-    })
+    }
+}
+
+#[derive(Deserialize)]
+struct Chunk {
+    #[serde(default)]
+    choices: Vec<ChunkChoice>,
+    usage: Option<Usage>,
+    error: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct ChunkChoice {
+    #[serde(default)]
+    delta: Delta,
+    finish_reason: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct Delta {
+    content: Option<String>,
+    tool_calls: Option<Vec<CallDelta>>,
+}
+
+#[derive(Deserialize)]
+struct CallDelta {
+    index: u32,
+    id: Option<String>,
+    function: Option<FunctionDelta>,
+}
+
+#[derive(Deserialize)]
+struct FunctionDelta {
+    name: Option<String>,
+    arguments: Option<String>,
+}
+
+/// A reply being put back together.
+#[derive(Default)]
+struct Partial {
+    text: String,
+    /// By index: (id, name, arguments). Fragments of different calls interleave.
+    calls: BTreeMap<u32, (String, String, String)>,
+    finish_reason: Option<String>,
+    usage: Option<Usage>,
+}
+
+impl Partial {
+    /// Apply one `data:` payload, returning any new text.
+    fn apply(&mut self, data: &[u8]) -> Result<Option<String>, ProviderError> {
+        let chunk: Chunk = serde_json::from_slice(data)
+            .map_err(|e| ProviderError::Other(format!("unreadable stream: {e}")))?;
+        if let Some(error) = chunk.error {
+            let message = error["message"].as_str().unwrap_or("unknown error");
+            return Err(ProviderError::Transient(format!("stream error: {message}")));
+        }
+        self.usage = chunk.usage.or(self.usage.take());
+        let Some(choice) = chunk.choices.into_iter().next() else {
+            return Ok(None);
+        };
+        self.finish_reason = choice.finish_reason.or(self.finish_reason.take());
+        for fragment in choice.delta.tool_calls.unwrap_or_default() {
+            let index = fragment.index;
+            let (id, name, arguments) = self.calls.entry(index).or_default();
+            if let Some(new) = fragment.id {
+                *id = new;
+            }
+            if let Some(function) = fragment.function {
+                name.push_str(function.name.as_deref().unwrap_or(""));
+                arguments.push_str(function.arguments.as_deref().unwrap_or(""));
+            }
+        }
+        let text = choice.delta.content.filter(|t| !t.is_empty());
+        self.text.push_str(text.as_deref().unwrap_or(""));
+        Ok(text)
+    }
+
+    fn finish(self) -> Result<ModelResponse, ProviderError> {
+        // A connection that drops looks like a short reply. Only the finish
+        // reason says the model was done, so never act without it.
+        let Some(finish_reason) = self.finish_reason else {
+            return Err(ProviderError::Transient(
+                "the stream ended before the reply did".into(),
+            ));
+        };
+        let calls = self.calls.into_iter().map(|(index, (id, name, args))| {
+            let id = if id.is_empty() {
+                format!("call_{index}")
+            } else {
+                id
+            };
+            (id, name, args)
+        });
+        Ok(assemble(self.text, calls, Some(&finish_reason), self.usage))
+    }
+}
+
+/// Server-sent events: `data: <json>` lines, ending with `data: [DONE]`.
+/// Lines are split as bytes, so a character cut across two network chunks is
+/// whole again before it is decoded.
+async fn read_stream(
+    mut response: Response,
+    deltas: mpsc::Sender<String>,
+) -> Result<ModelResponse, ProviderError> {
+    let mut partial = Partial::default();
+    let mut buffer: Vec<u8> = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(transport)? {
+        buffer.extend_from_slice(&chunk);
+        while let Some(end) = buffer.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = buffer.drain(..=end).collect();
+            // Comments and blank lines keep the connection alive.
+            let Some(data) = line.trim_ascii().strip_prefix(b"data:") else {
+                continue;
+            };
+            let data = data.trim_ascii();
+            if data == b"[DONE]" {
+                return partial.finish();
+            }
+            if let Some(text) = partial.apply(data)? {
+                // Nobody listening is not a reason to fail the reply.
+                let _ = deltas.send(text).await;
+            }
+        }
+    }
+    partial.finish()
 }
 
 fn transport(error: reqwest::Error) -> ProviderError {

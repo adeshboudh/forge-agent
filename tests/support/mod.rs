@@ -51,8 +51,13 @@ pub async fn serve(responses: Vec<(u16, String)>) -> Mock {
                 head,
                 body: serde_json::from_slice(&data[start..]).unwrap_or(Value::Null),
             });
+            let kind = if body.starts_with("data:") || body.starts_with(':') {
+                "text/event-stream"
+            } else {
+                "application/json"
+            };
             let reply = format!(
-                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n\
+                "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\n\
                  content-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
