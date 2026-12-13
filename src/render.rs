@@ -13,6 +13,13 @@ fn clean(text: &str) -> String {
         .collect()
 }
 
+/// Unicode characters that are not "control" characters but still change what
+/// the reader sees: direction overrides reorder text ("Trojan Source") and
+/// zero-width characters vanish.
+fn reorders_or_hides(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+}
+
 /// Everything that will be acted on, in full: a person cannot approve what they
 /// cannot see. Control characters are shown escaped, not dropped, so nothing
 /// can hide.
@@ -21,7 +28,7 @@ fn preview(args: &Value) -> String {
         text.chars()
             .map(|c| match c {
                 '\n' | '\t' => c.to_string(),
-                c if c.is_control() => c.escape_default().to_string(),
+                c if c.is_control() || reorders_or_hides(c) => c.escape_default().to_string(),
                 c => c.to_string(),
             })
             .collect()
@@ -80,5 +87,21 @@ pub fn render(event: &Event) {
         | EventPayload::ToolOutput { .. }
         | EventPayload::ApprovalDecision { .. }
         | EventPayload::Usage { .. } => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview;
+    use serde_json::json;
+
+    #[test]
+    fn an_approval_preview_hides_nothing() {
+        let shown = preview(&json!({"content": "ok\u{1b}[2K\u{202e}txt\u{200b}\nlast"}));
+        for hidden in ['\u{1b}', '\u{202e}', '\u{200b}'] {
+            assert!(!shown.contains(hidden), "{shown:?}");
+        }
+        assert!(shown.contains("\\u{202e}"), "{shown}");
+        assert!(shown.ends_with("  | last"), "{shown}");
     }
 }

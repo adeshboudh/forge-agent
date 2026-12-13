@@ -16,11 +16,13 @@ use forge::agent::runtime::{RunConfig, Runtime};
 use forge::providers::openai_compatible::{META_DEFAULT_MODEL, OpenAiCompatible};
 use forge::security::permissions::PermissionMode;
 use forge::session::store::JsonlSession;
+use forge::tools::edit_file::EditFile;
 use forge::tools::find_files::FindFiles;
 use forge::tools::grep::Grep;
 use forge::tools::list_directory::ListDirectory;
 use forge::tools::read_file::ReadFile;
 use forge::tools::registry::ToolRegistry;
+use forge::tools::write_file::WriteFile;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -97,6 +99,8 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
     registry.register(Arc::new(ListDirectory))?;
     registry.register(Arc::new(FindFiles))?;
     registry.register(Arc::new(Grep))?;
+    registry.register(Arc::new(EditFile))?;
+    registry.register(Arc::new(WriteFile))?;
 
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
     // NAIVE: unique enough for one user. Resume will need ids worth typing.

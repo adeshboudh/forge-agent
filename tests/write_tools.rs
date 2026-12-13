@@ -1,0 +1,158 @@
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::sync::Arc;
+
+use forge::tools::edit_file::EditFile;
+use forge::tools::tool::{Tool, ToolContext, ToolOutcome, ToolRisk};
+use forge::tools::write_file::WriteFile;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+fn fixture() -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join(".git/hooks")).unwrap();
+    fs::create_dir_all(dir.path().join(".forge-agent")).unwrap();
+    fs::write(dir.path().join("a.txt"), "one\ntwo\ntwo\nthree\n").unwrap();
+    fs::write(dir.path().join(".env"), "KEY=1\n").unwrap();
+    dir
+}
+
+async fn call(tool: Arc<dyn Tool>, dir: &TempDir, args: Value, cancel: bool) -> ToolOutcome {
+    let token = CancellationToken::new();
+    if cancel {
+        token.cancel();
+    }
+    let ctx = ToolContext {
+        cwd: dir.path().into(),
+        workspace_root: dir.path().into(),
+        cancel: token,
+        max_output_bytes: 20_000,
+    };
+    match tool.prepare(args) {
+        Ok(invocation) => invocation.execute(ctx).await,
+        Err(error) => ToolOutcome::fail(error),
+    }
+}
+
+async fn edit(dir: &TempDir, path: &str, old: &str, new: &str) -> ToolOutcome {
+    let args = json!({"path": path, "old_text": old, "new_text": new});
+    call(Arc::new(EditFile), dir, args, false).await
+}
+
+async fn write(dir: &TempDir, path: &str, content: &str) -> ToolOutcome {
+    let args = json!({"path": path, "content": content});
+    call(Arc::new(WriteFile), dir, args, false).await
+}
+
+fn read(dir: &TempDir, path: &str) -> String {
+    fs::read_to_string(dir.path().join(path)).unwrap()
+}
+
+#[test]
+fn both_declare_that_they_write() {
+    let tools: [Arc<dyn Tool>; 2] = [Arc::new(EditFile), Arc::new(WriteFile)];
+    for tool in tools {
+        assert_eq!(tool.risk(), ToolRisk::WorkspaceWrite, "{}", tool.name());
+    }
+}
+
+#[tokio::test]
+async fn edit_replaces_a_unique_match() {
+    let dir = fixture();
+    let outcome = edit(&dir, "a.txt", "three", "3").await;
+    assert!(outcome.ok, "{:?}", outcome.error);
+    assert_eq!(read(&dir, "a.txt"), "one\ntwo\ntwo\n3\n");
+}
+
+#[tokio::test]
+async fn edit_refuses_anything_ambiguous_and_leaves_the_file_alone() {
+    let dir = fixture();
+    for (old, new, needle) in [
+        ("four", "4", "not found"),
+        ("two", "2", "2 times"),
+        ("", "x", "old_text"),
+        ("one", "one", "identical"),
+    ] {
+        let outcome = edit(&dir, "a.txt", old, new).await;
+        assert!(!outcome.ok, "{old:?}");
+        let error = outcome.error.unwrap();
+        assert!(error.contains(needle), "{old:?}: {error}");
+    }
+    assert_eq!(read(&dir, "a.txt"), "one\ntwo\ntwo\nthree\n");
+}
+
+#[tokio::test]
+async fn edit_never_rewrites_a_file_it_cannot_round_trip() {
+    let dir = fixture();
+    fs::write(dir.path().join("latin1"), [b'a', 0xe9, b'\n']).unwrap();
+    let outcome = edit(&dir, "latin1", "a", "b").await;
+    assert!(outcome.error.unwrap().contains("UTF-8"));
+    assert_eq!(
+        fs::read(dir.path().join("latin1")).unwrap(),
+        [b'a', 0xe9, b'\n']
+    );
+}
+
+#[tokio::test]
+async fn edit_explains_a_line_ending_mismatch() {
+    let dir = fixture();
+    fs::write(dir.path().join("dos.txt"), "a\r\nb\r\n").unwrap();
+    let outcome = edit(&dir, "dos.txt", "a\nb", "c").await;
+    assert!(outcome.error.unwrap().contains("CRLF"));
+}
+
+#[tokio::test]
+async fn write_creates_parents_and_replaces_keeping_permissions() {
+    let dir = fixture();
+    let created = write(&dir, "new/deep/file.sh", "echo 1\n").await;
+    assert!(created.output.unwrap().starts_with("Created"));
+
+    let path = dir.path().join("new/deep/file.sh");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let replaced = write(&dir, "new/deep/file.sh", "echo 2\n").await;
+    assert!(replaced.output.unwrap().starts_with("Overwrote"));
+    assert_eq!(read(&dir, "new/deep/file.sh"), "echo 2\n");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    // No temporary file is left behind.
+    assert_eq!(
+        fs::read_dir(dir.path().join("new/deep")).unwrap().count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn writes_cannot_reach_protected_places() {
+    let dir = fixture();
+    let outside = tempfile::tempdir().unwrap();
+    symlink(outside.path().join("planted"), dir.path().join("dangling")).unwrap();
+    symlink(".git/hooks", dir.path().join("hooks")).unwrap();
+
+    for path in [
+        ".git/hooks/pre-commit",
+        ".GIT/config",
+        "hooks/pre-commit",
+        ".forge-agent/config.json",
+        ".env",
+        "../escape",
+        "dangling",
+    ] {
+        let outcome = write(&dir, path, "x").await;
+        assert!(!outcome.ok, "{path} was written");
+    }
+    assert!(!dir.path().join(".git/hooks/pre-commit").exists());
+    assert_eq!(read(&dir, ".env"), "KEY=1\n");
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn a_cancelled_call_changes_nothing() {
+    let dir = fixture();
+    let args = json!({"path": "a.txt", "content": "gone"});
+    let outcome = call(Arc::new(WriteFile), &dir, args, true).await;
+    assert!(!outcome.ok);
+    assert_eq!(read(&dir, "a.txt"), "one\ntwo\ntwo\nthree\n");
+}

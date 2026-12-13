@@ -61,3 +61,13 @@ to the current directory, within a byte budget, and loads none for untrusted pro
 workspace root only, keep the 32 KiB budget, and have no trust check: a cloned repository's
 `AGENTS.md` reaches the model. It cannot change permissions, but it can steer what the model reads.
 
+## Editing files (read 2026-12-14)
+
+- pi (`core/tools/edit.ts`, `edit-diff.ts`): exact text replacement, several edits per call, each
+  unique and non-overlapping, with a fuzzy (normalised) match as fallback.
+- Codex: `apply_patch`, a patch format covering several files and hunks.
+
+We take one exact, unique replacement per call: the simplest thing that fails loudly. `.git` and
+`.forge-agent` cannot be written, because a planted hook would run without any approval. Files are
+replaced by writing beside them and renaming.
+

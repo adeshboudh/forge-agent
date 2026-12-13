@@ -79,6 +79,28 @@ pub fn is_secret(relative: &Path) -> bool {
             .any(|end| name.ends_with(end))
 }
 
+/// Resolve a path that is about to be changed.
+///
+/// On top of the read rules, `.git` and `.forge-agent` are off limits. A file
+/// written into `.git/hooks` runs on the next commit without any approval, and
+/// forge's own settings and skills must not be edited by the model they govern.
+pub fn resolve_for_write(input: &str, workspace_root: &Path) -> Result<Resolved, String> {
+    let found = resolve_in_workspace(input, workspace_root)?;
+    let requested = Path::new(input);
+    let protected = [found.relative.as_path(), requested].iter().any(|path| {
+        path.components().any(|c| {
+            let name = c.as_os_str();
+            name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".forge-agent")
+        })
+    });
+    if protected {
+        return Err(format!(
+            "{input} is inside a protected directory, so it is not written"
+        ));
+    }
+    Ok(found)
+}
+
 /// Fold `.` and `..` textually, without touching the disk.
 fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();

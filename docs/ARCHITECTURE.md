@@ -844,5 +844,5 @@ If this works without the CLI containing agent logic, without the model directly
 
 ## 26. Next action
 
-Checkpoint 2, starting with `edit_file` and the permission modes, since `bash` depends on the approval flow.
+Checkpoint 2: `bash`, then output artifacts and streaming. `edit_file`, `write_file` and the permission modes are built.
 

@@ -1,4 +1,6 @@
+mod atomic;
 pub mod dispatcher;
+pub mod edit_file;
 pub mod find_files;
 pub mod grep;
 pub mod list_directory;
@@ -7,3 +9,4 @@ pub mod read_file;
 pub mod registry;
 pub mod tool;
 mod walk;
+pub mod write_file;
