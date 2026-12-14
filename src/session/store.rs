@@ -40,7 +40,7 @@ pub(super) fn lock_path(dir: &Path, id: &str) -> PathBuf {
 
 /// The committed events and how many bytes they occupy. Anything after the last
 /// newline is a line that was never finished.
-fn parse(path: &Path, bytes: &[u8]) -> Result<(Vec<Event>, usize), SessionError> {
+pub(super) fn parse(path: &Path, bytes: &[u8]) -> Result<(Vec<Event>, usize), SessionError> {
     let committed = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     let events = bytes[..committed]
         .split_inclusive(|&b| b == b'\n')

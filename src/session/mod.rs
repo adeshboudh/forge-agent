@@ -1,6 +1,7 @@
 //! Where events are recorded (ARCHITECTURE.md section 12).
 
 pub mod control;
+pub mod follow;
 pub mod list;
 pub mod repair;
 pub mod state;
