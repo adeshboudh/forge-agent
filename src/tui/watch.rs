@@ -72,6 +72,12 @@ pub struct Watch {
     follower: Follower,
     first_poll: bool,
     rows: Vec<Row>,
+    /// How many of the newest rows are scrolled out of view; 0 follows the end.
+    /// Counted in rows, not screen lines, so that a row keeps its place when
+    /// the log grows. NAIVE: a row taller than the pane cannot be scrolled
+    /// inside, only its last lines show. Line-level scrolling needs the wrap
+    /// width at key time.
+    back: usize,
     /// Open questions. A question is state here, not an action: a decision
     /// later in the log removes it, so replaying an old, answered one leaves
     /// nothing open. (`forge attach` needs a memory of answered ids because it
@@ -95,6 +101,7 @@ impl Watch {
             follower: Follower::new(path),
             first_poll: true,
             rows: Vec::new(),
+            back: 0,
             asking: Vec::new(),
             ended: None,
             state: None,
@@ -161,7 +168,20 @@ impl Watch {
                 tone,
                 text: one_line(line, 4000),
             });
+            // Someone reading old rows must not have them move as new ones arrive.
+            if self.back > 0 {
+                self.back += 1;
+            }
         }
+    }
+
+    fn scroll(&mut self, up: bool, rows: usize) -> Action {
+        self.back = if up {
+            (self.back + rows).min(self.rows.len().saturating_sub(1))
+        } else {
+            self.back.saturating_sub(rows)
+        };
+        Action::None
     }
 
     /// The loop calls this once the answer is on its way, so the dialog closes
@@ -190,6 +210,14 @@ impl Watch {
             KeyCode::Char('q') | KeyCode::Esc => Action::Back,
             _ if ctrl_c => Action::Back,
             KeyCode::F(4) => Action::Cancel,
+            // Navigation keys only: the planned PTY pane will pass letters to
+            // the program, so scrolling cannot take any of them.
+            KeyCode::Up => self.scroll(true, 1),
+            KeyCode::Down => self.scroll(false, 1),
+            KeyCode::PageUp => self.scroll(true, page(screen)),
+            KeyCode::PageDown => self.scroll(false, page(screen)),
+            KeyCode::Home => self.scroll(true, usize::MAX / 2),
+            KeyCode::End => self.scroll(false, usize::MAX / 2),
             KeyCode::Char('y') if self.fits(screen) => Action::Answer {
                 id: self.asking[0].id.clone(),
                 allow: true,
@@ -202,6 +230,12 @@ impl Watch {
             _ => Action::None,
         }
     }
+}
+
+/// A page is half the screen's rows: a row is often more than one line, so
+/// this rarely skips past text that was never on screen.
+fn page(screen: Size) -> usize {
+    (screen.height as usize / 2).max(1)
 }
 
 /// Character chunks, not words, and by `char` count, not display width.
@@ -275,10 +309,15 @@ pub fn draw(frame: &mut Frame, area: Rect, watch: &Watch) {
     let [header, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
     draw_header(frame, header, watch);
 
-    let block = Block::bordered().title("Events");
+    let title = match watch.back {
+        0 => "Events".to_owned(),
+        n => format!("Events · {n} newer rows below · End follows"),
+    };
+    let block = Block::bordered().title(title);
     let inner = block.inner(body);
     frame.render_widget(block, body);
-    let lines = tail(&watch.rows, inner.width as usize, inner.height as usize);
+    let shown = &watch.rows[..watch.rows.len() - watch.back];
+    let lines = tail(shown, inner.width as usize, inner.height as usize);
     frame.render_widget(Paragraph::new(lines), inner);
 
     if let Some(question) = watch.asking.first() {
@@ -393,6 +432,7 @@ mod tests {
             follower: Follower::new("/nonexistent".into()),
             first_poll: false,
             rows: Vec::new(),
+            back: 0,
             asking: Vec::new(),
             ended: None,
             state: None,
@@ -572,6 +612,72 @@ mod tests {
             shown.contains("forge"),
             "the label is on the first row of a message"
         );
+    }
+
+    fn numbered(n: usize) -> Watch {
+        let mut w = watch();
+        for i in 0..n {
+            w.push(Tone::Tool, &format!("> call {i}"));
+        }
+        w
+    }
+
+    #[test]
+    fn scrolling_back_shows_older_rows_and_end_returns_to_the_tail() {
+        let mut w = numbered(30);
+        let screen_size = Size::new(60, 10);
+        w.on_key(press(KeyCode::Home), screen_size);
+        let top = screen(&w, 60, 10);
+        assert!(top.contains("> call 0"), "{top}");
+        assert!(top.contains("newer rows below"), "{top}");
+        assert!(!top.contains("> call 29"), "{top}");
+        w.on_key(press(KeyCode::End), screen_size);
+        let end = screen(&w, 60, 10);
+        assert!(
+            end.contains("> call 29") && !end.contains("newer rows"),
+            "{end}"
+        );
+    }
+
+    #[test]
+    fn scrolling_stops_at_both_ends() {
+        let mut w = numbered(5);
+        let size = Size::new(60, 10);
+        for _ in 0..20 {
+            w.on_key(press(KeyCode::Up), size);
+        }
+        assert_eq!(w.back, 4, "the oldest row stays in view");
+        for _ in 0..20 {
+            w.on_key(press(KeyCode::Down), size);
+        }
+        assert_eq!(w.back, 0);
+        w.on_key(press(KeyCode::PageUp), size);
+        assert_eq!(w.back, 4.min(page(size)));
+    }
+
+    #[test]
+    fn rows_that_arrive_while_scrolled_back_do_not_move_the_view() {
+        let mut w = numbered(30);
+        let size = Size::new(60, 10);
+        w.on_key(press(KeyCode::PageUp), size);
+        let before = screen(&w, 60, 10);
+        w.push(Tone::Tool, "> call 30");
+        w.push(Tone::Tool, "> call 31");
+        let body = |s: &str| {
+            s.lines().skip(1).collect::<Vec<_>>().join(
+                "
+",
+            )
+        };
+        // Only the title's count changes; the rows read are the same.
+        assert_eq!(
+            body(&screen(&w, 60, 10)).replace("7 newer", "5 newer"),
+            body(&before),
+        );
+        assert!(!screen(&w, 60, 10).contains("> call 31"));
+        // Followers see new rows: at the end, they do appear.
+        w.on_key(press(KeyCode::End), size);
+        assert!(screen(&w, 60, 10).contains("> call 31"));
     }
 
     #[test]

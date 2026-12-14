@@ -125,7 +125,12 @@ impl App {
             }
             Screen::Watch(watch) => {
                 watch::draw(frame, body, watch);
-                &[("y/n", "answer"), ("F4", "cancel session"), ("q", "back")]
+                &[
+                    ("y/n", "answer"),
+                    ("↑↓ PgUp PgDn", "scroll"),
+                    ("F4", "cancel session"),
+                    ("q", "back"),
+                ]
             }
         };
         status::draw(frame, bar, keys, &self.reading);

@@ -78,9 +78,18 @@ The same events `forge attach` shows, in a pane, with the approval as a dialog. 
 - **Latest** is the last events as `forge attach` words them (`render::describe`), taken from `Summary::recent`, the
   newest five events of each log.
 
+## Scrolling the transcript
+
+- Up/Down move one row, PgUp/PgDn half a screen of rows, Home the oldest, End back to following. Navigation keys
+  only, because the planned PTY pane will pass letters to the program.
+- **The offset counts rows from the end, not screen lines.** A row has an identity; a line number depends on the wrap
+  width. While scrolled back, each new row bumps the offset by one, so the text you are reading stays put (a test fails
+  without it). The title says how many rows are below.
+- NAIVE: a row taller than the pane cannot be scrolled inside; only its last lines show. Line-level scrolling needs the
+  wrap width at key time.
+
 ## Not built
 
-- A scrollable transcript (the watch pane always follows the end; there is no way to scroll back).
 - Typing a message into a running session, and the PTY pane. The Attach and PTY artboards show both.
 - Wrapping counts characters, not display width, so a double-width character (CJK, emoji) overruns its row by a cell.
 - Refresh is a one-second poll that reads every log in full. A session index or file watching replaces it.
