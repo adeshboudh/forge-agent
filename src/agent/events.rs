@@ -90,6 +90,15 @@ pub enum EventPayload {
     /// recorded so a replay shows exactly what the model saw.
     #[serde(rename = "context.reminder")]
     ContextReminder { text: String },
+    /// Compaction tier 1 (section 12.2): the results of these tool calls are
+    /// sent as a stub from now on. The log keeps the originals.
+    ///
+    /// Ids, not a cutoff: which results are safe to drop is a policy that will
+    /// change, and a rule applied at build time would then change what an old
+    /// session sends when resumed. Recording the decision pins it, the same
+    /// reason project instructions are recorded.
+    #[serde(rename = "context.pruned")]
+    ContextPruned { ids: Vec<String> },
 
     #[serde(rename = "user.message")]
     UserMessage { text: String },
@@ -177,6 +186,7 @@ impl EventPayload {
             | Self::ProjectInstructions { .. }
             | Self::SkillManifest { .. }
             | Self::ContextReminder { .. }
+            | Self::ContextPruned { .. }
             | Self::UserMessage { .. }
             | Self::AssistantMessage { .. }
             | Self::ToolCall { .. }

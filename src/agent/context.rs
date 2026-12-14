@@ -5,11 +5,21 @@
 //!
 //! NAIVE: sends everything. Compaction and token budgets come later.
 
+use std::collections::HashSet;
+
 use super::events::{Event, EventPayload};
 use crate::providers::provider::{ModelMessage, ModelToolCall};
 
 pub const SYSTEM_PROMPT: &str = "You are forge, a coding agent working inside the user's \
     repository. Use the tools to inspect it before answering. Answer concisely.";
+
+/// Sent in place of a pruned tool result. The call that produced it is still
+/// in the message above, so the model knows what to run again.
+///
+/// The text is fixed, not built from the call: the same bytes on every request
+/// keep the prefix cacheable once the prune has happened.
+pub const PRUNED_STUB: &str = "[output removed to save context. Run the same call again if \
+    you still need it.]";
 
 /// The stable start of every request: rules, skills, then project
 /// instructions. The first recorded copy of each wins, so it never changes
@@ -42,6 +52,16 @@ pub fn build_messages(history: &[Event]) -> Vec<ModelMessage> {
     }];
     // The assistant message of the turn being rebuilt, as (turn, index).
     let mut open: Option<(u32, usize)> = None;
+    // A prune event follows the results it covers, so collect before the loop.
+    let pruned: HashSet<&str> = history
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::ContextPruned { ids } => Some(ids),
+            _ => None,
+        })
+        .flatten()
+        .map(String::as_str)
+        .collect();
 
     for event in history {
         match &event.payload {
@@ -87,7 +107,11 @@ pub fn build_messages(history: &[Event]) -> Vec<ModelMessage> {
                 ..
             } => messages.push(ModelMessage::Tool {
                 tool_call_id: id.clone(),
-                content: output.clone().or_else(|| error.clone()).unwrap_or_default(),
+                content: if pruned.contains(id.as_str()) {
+                    PRUNED_STUB.to_owned()
+                } else {
+                    output.clone().or_else(|| error.clone()).unwrap_or_default()
+                },
                 ok: *ok,
             }),
             // A new run restarts turn numbers.
@@ -96,6 +120,7 @@ pub fn build_messages(history: &[Event]) -> Vec<ModelMessage> {
             | EventPayload::ProjectInstructions { .. }
             | EventPayload::SkillManifest { .. }
             | EventPayload::ContextReminder { .. }
+            | EventPayload::ContextPruned { .. }
             | EventPayload::AssistantDelta { .. }
             | EventPayload::ToolOutput { .. }
             | EventPayload::ApprovalRequired { .. }

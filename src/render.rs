@@ -144,6 +144,9 @@ fn show(payload: &EventPayload) {
                 eprintln!("  failed: {}", clean(&start.join("\n  ")));
             }
         }
+        EventPayload::ContextPruned { ids } => {
+            eprintln!("context: removed {} old tool results", ids.len());
+        }
         EventPayload::Error { message, .. } => eprintln!("error: {}", clean(message)),
         EventPayload::RunEnd { reason } => {
             if *reason != StopReason::FinalResponse {
