@@ -18,7 +18,7 @@ fn failed(what: &str, path: &Path, error: impl std::fmt::Display) -> SessionErro
 }
 
 /// An id becomes a file name, so it may not contain a path.
-pub(super) fn check_id(id: &str) -> Result<(), SessionError> {
+pub fn check_id(id: &str) -> Result<(), SessionError> {
     let safe = !id.is_empty()
         && id
             .chars()
@@ -30,7 +30,7 @@ pub(super) fn check_id(id: &str) -> Result<(), SessionError> {
     }
 }
 
-pub(super) fn log_path(dir: &Path, id: &str) -> PathBuf {
+pub fn log_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.jsonl"))
 }
 

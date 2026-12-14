@@ -37,4 +37,28 @@ source of truth. A corrupt log shows as an `unreadable` row and does not hide th
 directories come from old sessions, so they are stripped of control and direction-changing characters before
 printing.
 
+## Detached sessions, attach and cancel
+
+`forge --detach` starts a copy of itself, the worker, and exits after printing the session id. The worker
+calls `setsid()`, opens the session, serves `<id>.sock` and answers approvals from it, because it has no
+terminal. There is no daemon: `ps`, `attach` and `cancel` find a session by its files. The parent waits until
+the socket accepts a connection, which is what "started" means. A session can also finish before the parent
+first looks, so a worker that is already gone counts as started when it exited 0, or 1 with a log. The worker
+signals a real error by exit code 70, never by what it prints: its stderr, kept in `<id>.err`, also carries
+notices that look just like errors.
+
+The control socket (`session/control.rs`) takes one JSON line: approve a pending call by id, or cancel. An
+answer can arrive before the session starts waiting, since the question is logged first, so early answers
+are kept by call id. The socket is 0600 and removed when the session ends.
+
+`forge attach <id>` replays the latest run and follows the log until it ends, reading only new bytes
+(`session/follow.rs`). It remembers only where the last complete line ended: a version that held the unfinished
+fragment could be fed a rewritten line after a resume cut it off, glue the two, and return an event that parsed
+with the old line's timestamp. Attach answers approvals only when stdin is a terminal; a piped attach just
+watches. Closing it never stops the session. `forge cancel <id>` sends the cancel message.
+
+Not done, labeled: the log is polled every 100 ms rather than watched for changes; a PTY pane and keystrokes
+for it wait for the terminal view, which exists so far only as a design sample; `.err` files are never cleaned
+up; socket paths over about 100 bytes will not bind.
+
 Still missing: `fsync`, and a way to pick a session without copying its id (prefix match, or "the latest here").

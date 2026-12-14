@@ -2,6 +2,8 @@
 //! renders events. No agent logic here (ARCHITECTURE.md section 16).
 
 mod approval;
+mod attach;
+mod detach;
 mod render;
 
 use std::env;
@@ -16,7 +18,8 @@ use forge::agent::events::StopReason;
 use forge::agent::instructions;
 use forge::agent::runtime::{RunConfig, Runtime};
 use forge::providers::openai_compatible::{META_DEFAULT_MODEL, OpenAiCompatible};
-use forge::security::permissions::PermissionMode;
+use forge::security::permissions::{Approver, PermissionMode};
+use forge::session::control::{self, Request};
 use forge::session::list::list;
 use forge::session::store::JsonlSession;
 use forge::session::{EventLog, last_cwd};
@@ -31,6 +34,7 @@ use forge::tools::read_file::ReadFile;
 use forge::tools::registry::ToolRegistry;
 use forge::tools::todo_write::TodoWrite;
 use forge::tools::write_file::WriteFile;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -64,12 +68,29 @@ struct Cli {
     /// The prompt becomes the next message in that conversation.
     #[arg(long, value_name = "ID")]
     resume: Option<String>,
+    /// Run in the background and print the session id. Approvals wait until
+    /// `forge attach` answers them; `forge cancel` stops the session.
+    #[arg(long)]
+    detach: bool,
+    /// Internal: this process is the detached session with this id.
+    #[arg(long, hide = true, value_name = "ID")]
+    worker: Option<String>,
 }
 
 #[derive(Subcommand)]
 enum Command {
     /// List sessions and what each is doing.
     Ps,
+    /// Watch a session and answer its approvals. Closing this never stops it.
+    Attach {
+        /// The id `forge ps` shows.
+        id: String,
+    },
+    /// Stop a running session.
+    Cancel {
+        /// The id `forge ps` shows.
+        id: String,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -85,6 +106,12 @@ enum Mode {
 /// A problem with how forge was invoked, as opposed to a failed run.
 const USAGE: u8 = 2;
 
+/// How a detached worker says it hit an error, as opposed to a run that ended
+/// for a recorded reason (exit 1) or well (exit 0). The command that started
+/// it reads this, because its stderr text is not a protocol: it also carries
+/// notices that look just like errors.
+pub const WORKER_ERROR: u8 = 70;
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     // Diagnostics go to stderr so stdout stays clean for the answer.
@@ -93,9 +120,12 @@ async fn main() -> ExitCode {
         .init();
     let cli = Cli::parse();
 
-    // Listing sessions reads files only, so it needs no key and no model.
-    if let Some(Command::Ps) = cli.command {
-        return ps();
+    // None of these involve the model, so none needs a key.
+    match &cli.command {
+        Some(Command::Ps) => return ps(),
+        Some(Command::Attach { id }) => return attach(id).await,
+        Some(Command::Cancel { id }) => return cancel(id).await,
+        None => {}
     }
 
     // Commands run as the same user, and would otherwise read the API key from
@@ -112,7 +142,65 @@ async fn main() -> ExitCode {
         eprintln!("forge: set MODEL_API_KEY to your Meta Model API key.");
         return ExitCode::from(USAGE);
     };
-    match run(cli, api_key).await {
+    let worker = cli.worker.is_some();
+    // The worker is the detached copy; this is the command that started it.
+    let outcome = if cli.detach && !worker {
+        detach(&cli).await.map(|()| StopReason::FinalResponse)
+    } else {
+        run(cli, api_key).await
+    };
+    match outcome {
+        Ok(StopReason::FinalResponse) => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
+        Err(error) => {
+            eprintln!("forge: {error}");
+            ExitCode::from(if worker { WORKER_ERROR } else { 1 })
+        }
+    }
+}
+
+fn home_sessions() -> Result<PathBuf, String> {
+    let home = env::var_os("HOME").ok_or("HOME is not set")?;
+    Ok(sessions_dir(Path::new(&home)))
+}
+
+/// What the worker is run with: this command's own options, minus `--detach`.
+fn worker_args(cli: &Cli) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(model) = &cli.model {
+        args.extend(["--model".into(), model.clone()]);
+    }
+    if let Some(name) = cli.mode.to_possible_value() {
+        args.extend(["--mode".into(), name.get_name().to_owned()]);
+    }
+    if let Some(window) = cli.context_window {
+        args.extend(["--context-window".into(), window.to_string()]);
+    }
+    if let Some(id) = &cli.resume {
+        args.extend(["--resume".into(), id.clone()]);
+    }
+    args.extend(cli.prompt.clone());
+    args
+}
+
+async fn detach(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let sessions = home_sessions()?;
+    // A resumed session keeps its id; a new one gets a fresh one.
+    let id = cli.resume.clone().unwrap_or_else(new_session_id);
+    detach::start(&sessions, &id, &worker_args(cli)).await?;
+    println!("{id}");
+    eprintln!("forge: running in the background. Watch it with: forge attach {id}");
+    Ok(())
+}
+
+async fn attach(id: &str) -> ExitCode {
+    let result = match home_sessions() {
+        Ok(sessions) => attach::attach(&sessions, id)
+            .await
+            .map_err(|e| e.to_string()),
+        Err(error) => Err(error),
+    };
+    match result {
         Ok(StopReason::FinalResponse) => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
         Err(error) => {
@@ -120,6 +208,35 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+async fn cancel(id: &str) -> ExitCode {
+    let sent = match home_sessions() {
+        Ok(sessions) => control::send(&sessions, id, &Request::Cancel)
+            .await
+            .map_err(|e| e.to_string()),
+        Err(error) => Err(error),
+    };
+    match sent {
+        Ok(()) => {
+            eprintln!("forge: asked {id} to stop");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("forge: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// NAIVE: unique enough for one user, but a long number to copy. `forge ps`
+/// lists them, so nobody has to.
+fn new_session_id() -> String {
+    format!(
+        "{}-{}",
+        jiff::Timestamp::now().as_millisecond(),
+        std::process::id()
+    )
 }
 
 fn sessions_dir(home: &Path) -> PathBuf {
@@ -173,13 +290,16 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
     registry.register(Arc::new(TodoWrite))?;
 
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
-    // NAIVE: unique enough for one user, but a long number to copy for `--resume`.
-    // `forge ps` will list them.
-    let id = format!(
-        "{}-{}",
-        jiff::Timestamp::now().as_millisecond(),
-        std::process::id()
-    );
+    // The command that detached us chose the id, so it can print it.
+    let id = cli.worker.clone().unwrap_or_else(new_session_id);
+    let worker = cli.worker.is_some();
+    if worker {
+        // Leave the terminal's session, so closing the terminal does not hang
+        // this process up. A fresh child is never a group leader, so this holds.
+        if let Err(error) = rustix::process::setsid() {
+            tracing::warn!(%error, "cannot leave the terminal's session");
+        }
+    }
     let skills = skills::discover(&workspace, Some(&home));
     let skill_manifest = skills::manifest(&skills);
     // A tool that could load nothing would only cost tokens.
@@ -205,7 +325,9 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
         }
         None => (id.clone(), JsonlSession::create(&sessions, &id)?),
     };
-    eprintln!("session: {id}");
+    if !worker {
+        eprintln!("session: {id}");
+    }
 
     let instructions = instructions::load(&workspace);
     let mut config = RunConfig::new(model, workspace);
@@ -218,24 +340,53 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
         Mode::Work => PermissionMode::Work,
         Mode::Full => PermissionMode::Full,
     };
-    let runtime = Runtime::new(Arc::new(provider), Arc::new(registry), config)
-        .with_approver(Arc::new(approval::Terminal));
     let cancel = CancellationToken::new();
+    // A worker has no terminal, so approvals and cancellation arrive on its
+    // socket. The session's lock is held by now, which is what makes it safe
+    // to take over the socket path. The server must outlive the run.
+    let (approver, _control): (Arc<dyn Approver>, _) = if worker {
+        let (server, approver) = control::serve(&sessions, &id, cancel.clone())?;
+        (Arc::new(approver), Some(server))
+    } else {
+        (Arc::new(approval::Terminal), None)
+    };
+    let runtime =
+        Runtime::new(Arc::new(provider), Arc::new(registry), config).with_approver(approver);
+
     let interrupt = cancel.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
             interrupt.cancel();
         }
     });
+    if worker {
+        // `kill <pid>` should end the run properly, not leave it interrupted.
+        let terminate = cancel.clone();
+        tokio::spawn(async move {
+            if let Ok(mut signal) = signal(SignalKind::terminate()) {
+                signal.recv().await;
+                terminate.cancel();
+            }
+        });
+    }
 
     let (sender, mut events) = mpsc::channel(64);
-    let printer = tokio::spawn(async move {
-        let mut renderer = render::Renderer::stdout();
-        while let Some(event) = events.recv().await {
-            renderer.render(&event);
-        }
-    });
+    // The worker prints nothing: its events are in the log, for `attach`. A
+    // closed channel is how the runtime learns nobody is watching.
+    let printer = if worker {
+        drop(events);
+        None
+    } else {
+        Some(tokio::spawn(async move {
+            let mut renderer = render::Renderer::stdout();
+            while let Some(event) = events.recv().await {
+                renderer.render(&event);
+            }
+        }))
+    };
     let reason = runtime.run(&prompt, &mut session, sender, cancel).await?;
-    printer.await?;
+    if let Some(printer) = printer {
+        printer.await?;
+    }
     Ok(reason)
 }
