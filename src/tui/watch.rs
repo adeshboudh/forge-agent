@@ -64,8 +64,19 @@ pub enum Action {
     None,
     Back,
     Cancel,
-    Answer { id: String, allow: bool },
+    Answer {
+        id: String,
+        allow: bool,
+    },
+    /// Send this to the running session. The draft stays until `said`, so a
+    /// refused send is not lost.
+    Say {
+        text: String,
+    },
 }
+
+/// A message longer than this cannot be typed. The socket takes 64 KiB a request.
+const MAX_DRAFT: usize = 8000;
 
 pub struct Watch {
     pub id: String,
@@ -78,6 +89,14 @@ pub struct Watch {
     /// inside, only its last lines show. Line-level scrolling needs the wrap
     /// width at key time.
     back: usize,
+    /// What is being typed, and whether keys go into it. While composing, no
+    /// letter is a command, so typing "yes" cannot approve anything.
+    draft: String,
+    composing: bool,
+    /// Messages the session accepted that the log has not shown yet, oldest
+    /// first. They are queued, not seen by the model: it reads them when its
+    /// next turn starts.
+    queued: Vec<String>,
     /// Open questions. A question is state here, not an action: a decision
     /// later in the log removes it, so replaying an old, answered one leaves
     /// nothing open. (`forge attach` needs a memory of answered ids because it
@@ -102,6 +121,9 @@ impl Watch {
             first_poll: true,
             rows: Vec::new(),
             back: 0,
+            draft: String::new(),
+            composing: false,
+            queued: Vec::new(),
             asking: Vec::new(),
             ended: None,
             state: None,
@@ -122,7 +144,13 @@ impl Watch {
 
     fn apply(&mut self, payload: &EventPayload) {
         match payload {
-            EventPayload::UserMessage { text } => self.push(Tone::You, text),
+            EventPayload::UserMessage { text } => {
+                // The model has it now, so it is no longer waiting.
+                if let Some(i) = self.queued.iter().position(|q| q == text) {
+                    self.queued.remove(i);
+                }
+                self.push(Tone::You, text);
+            }
             EventPayload::AssistantMessage { text, .. } => self.push(Tone::Agent, text),
             EventPayload::ApprovalRequired {
                 id,
@@ -145,6 +173,8 @@ impl Watch {
             EventPayload::RunEnd { reason } => {
                 self.ended = Some(*reason);
                 self.asking.clear();
+                // Nothing will read them: the run is over.
+                self.queued.clear();
                 self.push(Tone::Note, &format!("run ended: {reason:?}"));
             }
             other => {
@@ -184,6 +214,21 @@ impl Watch {
         Action::None
     }
 
+    /// The loop calls this once the session has accepted the message.
+    pub fn said(&mut self, text: String) {
+        self.draft.clear();
+        self.queued.push(text);
+    }
+
+    pub fn composing(&self) -> bool {
+        self.composing
+    }
+
+    #[cfg(test)]
+    pub fn draft_text(&self) -> &str {
+        &self.draft
+    }
+
     /// The loop calls this once the answer is on its way, so the dialog closes
     /// now rather than when the log catches up.
     pub fn answered(&mut self, id: &str) {
@@ -205,6 +250,35 @@ impl Watch {
         let ctrl_c =
             key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
+            KeyCode::Esc if self.composing => {
+                self.composing = false;
+                Action::None
+            }
+            _ if ctrl_c => Action::Back,
+            KeyCode::Enter if self.composing && !self.draft.trim().is_empty() => Action::Say {
+                text: self.draft.clone(),
+            },
+            KeyCode::Backspace if self.composing => {
+                self.draft.pop();
+                Action::None
+            }
+            KeyCode::Char(c)
+                if self.composing
+                    && !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !c.is_control()
+                    && self.draft.chars().count() < MAX_DRAFT =>
+            {
+                self.draft.push(c);
+                Action::None
+            }
+            // Every other plain key is text while composing, not a command.
+            KeyCode::Char(_) | KeyCode::Enter | KeyCode::Backspace if self.composing => {
+                Action::None
+            }
+            KeyCode::Char('i') => {
+                self.composing = true;
+                Action::None
+            }
             // Leaving never stops the session, even with a question open: it
             // waits, and anyone can answer it later.
             KeyCode::Char('q') | KeyCode::Esc => Action::Back,
@@ -313,6 +387,8 @@ pub fn draw(frame: &mut Frame, area: Rect, watch: &Watch) {
         0 => "Events".to_owned(),
         n => format!("Events · {n} newer rows below · End follows"),
     };
+    let [body, input] = Layout::vertical([Constraint::Min(0), Constraint::Length(3)]).areas(body);
+    draw_input(frame, input, watch);
     let block = Block::bordered().title(title);
     let inner = block.inner(body);
     frame.render_widget(block, body);
@@ -323,6 +399,24 @@ pub fn draw(frame: &mut Frame, area: Rect, watch: &Watch) {
     if let Some(question) = watch.asking.first() {
         draw_dialog(frame, area, watch, question);
     }
+}
+
+fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch) {
+    let title = if watch.composing {
+        "Message · Enter sends · Esc stops typing"
+    } else {
+        "Message · i to type"
+    };
+    let block = Block::bordered().title(title);
+    let room = block.inner(area).width.saturating_sub(1) as usize;
+    // The end of the draft, which is where the cursor is.
+    let clean = one_line(&watch.draft, MAX_DRAFT);
+    let skip = clean.chars().count().saturating_sub(room);
+    let mut shown: String = clean.chars().skip(skip).collect();
+    if watch.composing {
+        shown.push('▏');
+    }
+    frame.render_widget(Paragraph::new(shown).block(block), area);
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, watch: &Watch) {
@@ -348,6 +442,13 @@ fn draw_header(frame: &mut Frame, area: Rect, watch: &Watch) {
         (None, None) => (String::new(), Color::Reset),
     };
     let mut right = vec![Span::styled(text, Style::new().fg(color))];
+    if !watch.queued.is_empty() {
+        right.push(Span::styled(" · ", dim));
+        right.push(Span::styled(
+            format!("{} queued", watch.queued.len()),
+            Style::new().fg(Color::Cyan),
+        ));
+    }
     if let Some(notice) = &watch.notice {
         right.push(Span::styled(" · ", dim));
         right.push(Span::styled(
@@ -433,6 +534,9 @@ mod tests {
             first_poll: false,
             rows: Vec::new(),
             back: 0,
+            draft: String::new(),
+            composing: false,
+            queued: Vec::new(),
             asking: Vec::new(),
             ended: None,
             state: None,
@@ -612,6 +716,95 @@ mod tests {
             shown.contains("forge"),
             "the label is on the first row of a message"
         );
+    }
+
+    const SCREEN: Size = Size::new(100, 30);
+
+    fn type_text(w: &mut Watch, text: &str) {
+        for c in text.chars() {
+            w.on_key(press(KeyCode::Char(c)), SCREEN);
+        }
+    }
+
+    #[test]
+    fn typing_never_answers_a_question_even_if_it_spells_one() {
+        let mut w = watch();
+        require(&mut w, "c1", json!({"command": "ls"}));
+        assert_eq!(w.on_key(press(KeyCode::Char('i')), SCREEN), Action::None);
+        assert!(w.composing());
+        // y, n and q are all letters here, not commands.
+        type_text(&mut w, "yes no quit");
+        assert_eq!(w.draft, "yes no quit");
+        assert_eq!(w.asking.len(), 1, "the question is still open");
+    }
+
+    #[test]
+    fn enter_sends_the_draft_and_it_stays_until_the_session_accepts_it() {
+        let mut w = watch();
+        w.on_key(press(KeyCode::Char('i')), SCREEN);
+        assert_eq!(
+            w.on_key(press(KeyCode::Enter), SCREEN),
+            Action::None,
+            "nothing typed, nothing sent"
+        );
+        type_text(&mut w, "use B");
+        let sent = w.on_key(press(KeyCode::Enter), SCREEN);
+        assert_eq!(
+            sent,
+            Action::Say {
+                text: "use B".into()
+            }
+        );
+        assert_eq!(w.draft, "use B", "a refused send is not lost");
+        w.said("use B".into());
+        assert!(w.draft.is_empty());
+        assert!(screen(&w, 80, 14).contains("1 queued"));
+    }
+
+    #[test]
+    fn a_queued_message_is_forgotten_when_the_log_shows_it_or_the_run_ends() {
+        let mut w = watch();
+        w.said("one".into());
+        w.said("two".into());
+        w.apply(&EventPayload::UserMessage { text: "one".into() });
+        assert_eq!(w.queued, ["two"]);
+        w.apply(&EventPayload::RunEnd {
+            reason: StopReason::FinalResponse,
+        });
+        assert!(w.queued.is_empty(), "nothing will read it now");
+    }
+
+    #[test]
+    fn esc_stops_typing_and_keeps_the_draft_and_the_commands_come_back() {
+        let mut w = watch();
+        require(&mut w, "c1", json!({"command": "ls"}));
+        w.on_key(press(KeyCode::Char('i')), SCREEN);
+        type_text(&mut w, "half");
+        w.on_key(press(KeyCode::Esc), SCREEN);
+        assert!(!w.composing());
+        assert_eq!(w.draft, "half");
+        assert!(matches!(
+            w.on_key(press(KeyCode::Char('n')), SCREEN),
+            Action::Answer { allow: false, .. }
+        ));
+    }
+
+    #[test]
+    fn control_keys_are_not_typed_and_ctrl_c_still_leaves() {
+        let mut w = watch();
+        w.on_key(press(KeyCode::Char('i')), SCREEN);
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        assert_eq!(w.on_key(ctrl('a'), SCREEN), Action::None);
+        assert!(w.draft.is_empty());
+        assert_eq!(w.on_key(ctrl('c'), SCREEN), Action::Back);
+    }
+
+    #[test]
+    fn model_text_cannot_inject_terminal_control_sequences_through_the_draft() {
+        let mut w = watch();
+        w.draft = "\u{1b}[2Jhi\u{202e}".into();
+        let shown = screen(&w, 60, 10);
+        assert!(!shown.contains('\u{1b}') && !shown.contains('\u{202e}'));
     }
 
     fn numbered(n: usize) -> Watch {

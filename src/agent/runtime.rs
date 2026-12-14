@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::compaction::{Compaction, CompactionConfig, plan_compaction};
 use super::context::build_messages;
 use super::events::{ApprovalChoice, ErrorCategory, Event, EventPayload, StopReason};
+use super::inbox::Inbox;
 use super::instructions::Instructions;
 use super::reminders::{Budget, reminder};
 use super::summary::write_checkpoint;
@@ -70,6 +71,7 @@ pub struct Runtime {
     provider: Arc<dyn LlmProvider>,
     registry: Arc<ToolRegistry>,
     approver: Arc<dyn Approver>,
+    inbox: Inbox,
     pub config: RunConfig,
 }
 
@@ -107,8 +109,16 @@ impl Runtime {
             provider,
             registry,
             approver: Arc::new(DenyAll),
+            inbox: Inbox::default(),
             config,
         }
+    }
+
+    /// Where messages sent to the running session wait for the loop. Without
+    /// one, nothing ever arrives.
+    pub fn with_inbox(mut self, inbox: Inbox) -> Self {
+        self.inbox = inbox;
+        self
     }
 
     /// Without one, anything that needs approval is refused.
@@ -232,6 +242,14 @@ impl Runtime {
                 }
             }
 
+            // After compaction (which measures the history as it stands) and
+            // before the reminder (the builder only sends a reminder that is the
+            // last event). Never inside a tool batch: every call must be answered
+            // before anything else follows it.
+            for text in self.inbox.drain() {
+                out.emit(turn, EventPayload::UserMessage { text }).await?;
+            }
+
             let budget = Budget {
                 turns_left: self.config.max_turns - turn + 1,
                 calls_left: self.config.max_tool_calls.saturating_sub(calls_made),
@@ -274,8 +292,13 @@ impl Runtime {
                 };
                 out.emit(turn, message).await?;
             }
-            if done {
+            // A message that arrived while the model was giving its answer would
+            // otherwise be lost; it starts another turn (pi and Codex do the same).
+            if done && self.inbox.is_empty() {
                 break StopReason::FinalResponse;
+            }
+            if done {
+                continue;
             }
             if unusable {
                 let message = format!("unusable model reply: {:?}", response.stop_reason);

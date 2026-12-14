@@ -90,7 +90,8 @@ The same events `forge attach` shows, in a pane, with the approval as a dialog. 
 
 ## Not built
 
-- Typing a message into a running session, and the PTY pane. The Attach and PTY artboards show both.
+- The PTY pane. The Attach and PTY artboards show it. (Typing a message into a running session is built; see
+  `steering.md`.)
 - Wrapping counts characters, not display width, so a double-width character (CJK, emoji) overruns its row by a cell.
 - Refresh is a one-second poll that reads every log in full. A session index or file watching replaces it.
 - Verified: unit tests on `TestBackend` (the screen as text); mutation checks on both the sanitizing and the "cannot

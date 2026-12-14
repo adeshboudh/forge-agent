@@ -395,14 +395,18 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
     // A worker has no terminal, so approvals and cancellation arrive on its
     // socket. The session's lock is held by now, which is what makes it safe
     // to take over the socket path. The server must outlive the run.
-    let (approver, _control): (Arc<dyn Approver>, _) = if worker {
+    let (approver, control): (Arc<dyn Approver>, _) = if worker {
         let (server, approver) = control::serve(&sessions, &id, cancel.clone())?;
         (Arc::new(approver), Some(server))
     } else {
         (Arc::new(approval::Terminal), None)
     };
-    let runtime =
+    let mut runtime =
         Runtime::new(Arc::new(provider), Arc::new(registry), config).with_approver(approver);
+    // Only a worker has a socket, so only a worker can be told things mid-run.
+    if let Some(server) = &control {
+        runtime = runtime.with_inbox(server.inbox());
+    }
 
     // Ctrl-C stops a one-shot run. In a chat it means different things at the
     // prompt and during a run, which only the loop knows, so it is just reported.

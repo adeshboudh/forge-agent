@@ -144,3 +144,41 @@ async fn into_a_pipe_it_refuses_with_a_usage_error() {
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("needs a terminal"));
 }
+
+#[tokio::test]
+async fn a_message_typed_in_the_watch_pane_reaches_the_running_session() {
+    let home = tempfile::tempdir().unwrap();
+    let sessions = sessions_dir(home.path());
+    waiting_session(&sessions, "s1");
+    let (server, _approver) = serve(&sessions, "s1", CancellationToken::new()).unwrap();
+    let inbox = server.inbox();
+
+    let mut tty = Tty::forge(home.path(), &[], &["tui"]);
+    tty.wait_for("build").await;
+    tty.send(b"\r");
+    tty.wait_for("wants").await;
+    // `i` starts typing; after that `y` and `q` are letters, not commands.
+    tty.send(b"i");
+    tty.send(b"yes quit\r");
+
+    let mut got = Vec::new();
+    for _ in 0..200 {
+        got = inbox.drain();
+        if !got.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(got, ["yes quit"]);
+    tty.wait_for("queued").await;
+
+    // Still running: neither letter did anything. Esc stops typing, `q` goes
+    // back, a second `q` leaves.
+    tty.send(b"\x1b");
+    // Esc and `q` in one write would arrive as the single key Alt-q; a person
+    // types them apart.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    tty.send(b"q");
+    tty.send(b"q");
+    assert_eq!(tty.exit_code().await, 0);
+}

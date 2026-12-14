@@ -125,12 +125,21 @@ impl App {
             }
             Screen::Watch(watch) => {
                 watch::draw(frame, body, watch);
-                &[
-                    ("y/n", "answer"),
-                    ("↑↓ PgUp PgDn", "scroll"),
-                    ("F4", "cancel session"),
-                    ("q", "back"),
-                ]
+                if watch.composing() {
+                    &[
+                        ("Enter", "send"),
+                        ("Esc", "stop typing"),
+                        ("F4", "cancel session"),
+                    ]
+                } else {
+                    &[
+                        ("y/n", "answer"),
+                        ("i", "type"),
+                        ("↑↓ PgUp PgDn", "scroll"),
+                        ("F4", "cancel session"),
+                        ("q", "back"),
+                    ]
+                }
             }
         };
         status::draw(frame, bar, keys, &self.reading);
@@ -151,6 +160,13 @@ impl App {
             Action::Cancel => {
                 let result = self.send(Request::Cancel);
                 self.note(result.map(|()| "cancel sent".to_owned()));
+            }
+            Action::Say { text } => {
+                let result = self.send(Request::Say { text: text.clone() });
+                if let (Ok(()), Screen::Watch(watch)) = (&result, &mut self.screen) {
+                    watch.said(text);
+                }
+                self.note(result.map(|()| String::new()));
             }
             Action::Answer { id, allow } => {
                 let result = self.send(Request::Approve {
@@ -403,6 +419,54 @@ mod tests {
             !render(&app).contains("deny (default)"),
             "the dialog closed"
         );
+    }
+
+    #[test]
+    fn a_typed_message_reaches_the_session_and_shows_as_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let (server, _approver) = rt
+            .block_on(async { serve(dir.path(), "s1", CancellationToken::new()) })
+            .unwrap();
+        let mut app = watching(dir.path(), &rt);
+        for key in "ihello".chars() {
+            app.on_key(press(KeyCode::Char(key)), SCREEN);
+        }
+        app.on_key(press(KeyCode::Enter), SCREEN);
+
+        let inbox = server.inbox();
+        let mut got = Vec::new();
+        for _ in 0..200 {
+            got = inbox.drain();
+            if !got.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(got, ["hello"]);
+        assert!(render(&app).contains("1 queued"), "{}", render(&app));
+    }
+
+    #[test]
+    fn a_message_the_session_refuses_stays_in_the_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        // No server: nobody is listening on the socket.
+        let mut app = watching(dir.path(), &rt);
+        for key in "ihello".chars() {
+            app.on_key(press(KeyCode::Char(key)), SCREEN);
+        }
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        let Screen::Watch(watch) = &app.screen else {
+            panic!("left the watch")
+        };
+        assert!(
+            watch
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("not running"))
+        );
+        assert_eq!(watch.draft_text(), "hello");
     }
 
     #[test]

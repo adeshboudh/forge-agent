@@ -5,7 +5,7 @@
 //! cancel` connect. A dead session refuses the connection, so "is it alive?"
 //! needs no pid file and no guessing.
 //!
-//! NAIVE: only approvals and cancellation travel here. Output comes from
+//! NAIVE: approvals, cancellation and messages travel here. Output comes from
 //! following the log, and keystrokes for a PTY wait for the terminal view.
 //! Socket paths are limited to about 100 bytes by the operating system, so a
 //! very long `HOME` fails to bind.
@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 use super::SessionError;
 use super::store::check_id;
 use crate::agent::events::ApprovalChoice;
+use crate::agent::inbox::Inbox;
 use crate::security::permissions::{ApprovalFuture, ApprovalRequest, Approver};
 
 /// A client sends one request and hangs up, so this bounds what a confused
@@ -38,8 +39,11 @@ const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 pub enum Request {
     /// Answer a pending `approval.required`, by the call's id.
     Approve { id: String, allow: bool },
-    /// Stop the session as Ctrl-C would.
+    /// Stop the session as Ctrl-C would. Messages still queued are dropped.
     Cancel,
+    /// Tell the running session something. The loop reads it at the start of
+    /// its next turn, after the current reply and tool batch finish.
+    Say { text: String },
 }
 
 pub fn socket_path(dir: &Path, id: &str) -> PathBuf {
@@ -107,6 +111,14 @@ impl Approver for SocketApprover {
 pub struct ControlServer {
     path: PathBuf,
     task: JoinHandle<()>,
+    inbox: Inbox,
+}
+
+impl ControlServer {
+    /// Hand this to the runtime so it reads what `Say` queues.
+    pub fn inbox(&self) -> Inbox {
+        self.inbox.clone()
+    }
 }
 
 impl Drop for ControlServer {
@@ -116,7 +128,12 @@ impl Drop for ControlServer {
     }
 }
 
-async fn handle(stream: UnixStream, pending: Arc<Pending>, cancel: CancellationToken) {
+async fn handle(
+    stream: UnixStream,
+    pending: Arc<Pending>,
+    inbox: Inbox,
+    cancel: CancellationToken,
+) {
     let mut lines = BufReader::new(stream.take(MAX_REQUEST_BYTES)).lines();
     // Bad UTF-8 ends the connection; a line that is not a request is skipped.
     while let Ok(Some(line)) = lines.next_line().await {
@@ -129,7 +146,11 @@ async fn handle(stream: UnixStream, pending: Arc<Pending>, cancel: CancellationT
                 };
                 pending.answer(&id, choice);
             }
-            Ok(Request::Cancel) => cancel.cancel(),
+            Ok(Request::Cancel) => {
+                inbox.clear();
+                cancel.cancel();
+            }
+            Ok(Request::Say { text }) => inbox.push(text),
             Err(error) => tracing::debug!(%error, "ignored a control request"),
         }
     }
@@ -156,11 +177,18 @@ pub fn serve(
 
     let pending = Arc::new(Pending::default());
     let accepting = pending.clone();
+    let inbox = Inbox::default();
+    let queue = inbox.clone();
     let task = tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
-                    tokio::spawn(handle(stream, accepting.clone(), cancel.clone()));
+                    tokio::spawn(handle(
+                        stream,
+                        accepting.clone(),
+                        queue.clone(),
+                        cancel.clone(),
+                    ));
                 }
                 Err(error) => {
                     tracing::warn!(%error, "control socket stopped accepting");
@@ -169,7 +197,10 @@ pub fn serve(
             }
         }
     });
-    Ok((ControlServer { path, task }, SocketApprover { pending }))
+    Ok((
+        ControlServer { path, task, inbox },
+        SocketApprover { pending },
+    ))
 }
 
 /// Send one request to a running session.

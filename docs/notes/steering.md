@@ -54,7 +54,7 @@ it is drained, not when it is typed.
 Split: (a) preempt the reply in flight (Codex) or wait for it (pi); (b) what a cancel does to the queue (Codex drops,
 pi keeps); (c) pi has a second, lower-priority queue for "after you are done".
 
-## Our choice (proposed, not built)
+## Our choice (built)
 
 - **Drain at the top of the turn, as pi does**, after compaction and before the reminder (the context builder only
   sends a reminder that is the last event, so a user message must be emitted before it).
@@ -69,6 +69,20 @@ pi keeps); (c) pi has a second, lower-priority queue for "after you are done".
 - **The socket gets `Request::Say { text }`.** One more op beside `approve` and `cancel`. A session that is not running
   refuses the connection, so the TUI knows the message was not taken.
 - Cancel clears the queue (Codex), because a message typed for a run that was just cancelled is more likely stale than wanted.
+
+## As built
+
+- `agent::inbox::Inbox`: a mutex-guarded list. The control socket pushes (`Request::Say { text }`), the loop drains.
+  The runtime knows the queue, not the socket (boundary 2).
+- The drain is at the top of every turn, after compaction and before the reminder. A final answer with a non-empty
+  queue does not end the run; the loop goes round again (`done && inbox.is_empty()`).
+- `Cancel` empties the queue before it cancels. Blank messages are dropped at the door.
+- Tests pin the *trace*: `call, result, user:use B instead, assistant:switched`, and the second request's roles
+  (`system, user, assistant, tool, user`). Two mutations each fail a test (final answer ignoring the queue; cancel keeping it).
+- In `forge tui`: `i` starts typing; while typing no letter is a command, so "yes" cannot approve a question (tested,
+  and a mutation of it fails three tests). Enter sends, Esc stops typing, the draft survives a refused send, and the
+  header shows `N queued` until the log shows the message (or the run ends).
+- Only a `--detach` worker has a socket, so only a worker can be steered; a foreground run or a chat cannot.
 
 ## What breaks next
 
