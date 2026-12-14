@@ -57,22 +57,51 @@ impl CompactionConfig {
     }
 }
 
-/// Ids to prune now, or empty. Call before each model request.
+/// Whether the last measurement is over the threshold.
 ///
 /// The provider reports the size of the request it just served, so the
 /// newest results are not counted: this fires about a turn late. A `usage`
-/// older than the last prune describes a prompt that no longer exists, so it
-/// is ignored, and nothing happens until the next reply brings a fresh one.
-pub fn prune_if_over(history: &[Event], config: &CompactionConfig) -> Vec<String> {
+/// older than the last prune or checkpoint describes a prompt that no longer
+/// exists, so it is ignored, and nothing happens until the next reply brings
+/// a fresh one.
+fn is_full(history: &[Event], config: &CompactionConfig) -> bool {
     let measured = history.iter().rev().find_map(|e| match &e.payload {
         EventPayload::Usage { input_tokens, .. } => Some(Some(*input_tokens)),
-        EventPayload::ContextPruned { .. } => Some(None),
+        EventPayload::ContextPruned { .. } | EventPayload::ContextCheckpoint { .. } => Some(None),
         _ => None,
     });
-    match measured {
-        Some(Some(used)) if used >= config.threshold() => plan_prune(history, &config.policy),
-        _ => Vec::new(),
+    matches!(measured, Some(Some(used)) if used >= config.threshold())
+}
+
+/// Ids to prune now, or empty. Call before each model request.
+pub fn prune_if_over(history: &[Event], config: &CompactionConfig) -> Vec<String> {
+    if is_full(history, config) {
+        plan_prune(history, &config.policy)
+    } else {
+        Vec::new()
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Compaction {
+    /// Tier 1: stop sending these tool results.
+    Prune(Vec<String>),
+    /// Tier 2: summarize everything before this seq.
+    Checkpoint(u64),
+}
+
+/// What to do before the next model request, if anything. Cheap first: a
+/// summary costs a model call and rewrites the prefix, so it is only worth it
+/// once pruning has nothing left to remove.
+pub fn plan_compaction(history: &[Event], config: &CompactionConfig) -> Option<Compaction> {
+    if !is_full(history, config) {
+        return None;
+    }
+    let ids = plan_prune(history, &config.policy);
+    if !ids.is_empty() {
+        return Some(Compaction::Prune(ids));
+    }
+    checkpoint_cut(history, &config.policy).map(Compaction::Checkpoint)
 }
 
 /// NAIVE: 4 characters to a token, as pi does. A tokenizer, or the provider's

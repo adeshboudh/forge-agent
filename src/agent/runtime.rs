@@ -11,11 +11,12 @@ use std::time::Instant;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_util::sync::CancellationToken;
 
-use super::compaction::{CompactionConfig, prune_if_over};
+use super::compaction::{Compaction, CompactionConfig, plan_compaction};
 use super::context::build_messages;
 use super::events::{ApprovalChoice, ErrorCategory, Event, EventPayload, StopReason};
 use super::instructions::Instructions;
 use super::reminders::{Budget, reminder};
+use super::summary::write_checkpoint;
 use crate::providers::provider::{
     LlmProvider, ModelRequest, ModelResponse, ModelStopReason, ModelToolCall, ProviderError,
 };
@@ -178,9 +179,49 @@ impl Runtime {
             // Before the reminder: the builder only sends a reminder that is
             // the last event.
             if let Some(compaction) = &self.config.compaction {
-                let ids = prune_if_over(out.log.events(), compaction);
-                if !ids.is_empty() {
-                    out.emit(turn, EventPayload::ContextPruned { ids }).await?;
+                match plan_compaction(out.log.events(), compaction) {
+                    Some(Compaction::Prune(ids)) => {
+                        out.emit(turn, EventPayload::ContextPruned { ids }).await?;
+                    }
+                    Some(Compaction::Checkpoint(first_kept_seq)) => {
+                        let written = write_checkpoint(
+                            self.provider.as_ref(),
+                            &self.config.model,
+                            out.log.events(),
+                            first_kept_seq,
+                            cancel.clone(),
+                        )
+                        .await;
+                        match written {
+                            Ok(summary) => {
+                                let event = EventPayload::ContextCheckpoint {
+                                    summary,
+                                    first_kept_seq,
+                                };
+                                out.emit(turn, event).await?;
+                            }
+                            // The next request is asked for next, and sees the
+                            // cancellation at once.
+                            Err(ProviderError::Cancelled) => {}
+                            // Carry on unsummarized: the run may still finish,
+                            // and a request that really overflows fails with
+                            // its own, clearer error.
+                            Err(error) => {
+                                let message = format!("could not summarize: {error}");
+                                let category = error_category(&error);
+                                out.emit(
+                                    turn,
+                                    EventPayload::Error {
+                                        message,
+                                        category,
+                                        recoverable: true,
+                                    },
+                                )
+                                .await?;
+                            }
+                        }
+                    }
+                    None => {}
                 }
             }
 
@@ -197,13 +238,7 @@ impl Runtime {
                 Ok(response) => response,
                 Err(ProviderError::Cancelled) => break StopReason::Cancelled,
                 Err(error) => {
-                    let category = match error {
-                        ProviderError::Auth(_) => ErrorCategory::ProviderAuth,
-                        ProviderError::Transient(_) => ErrorCategory::ProviderTransient,
-                        ProviderError::Cancelled | ProviderError::Other(_) => {
-                            ErrorCategory::Internal
-                        }
-                    };
+                    let category = error_category(&error);
                     out.emit(turn, failure(error.to_string(), category)).await?;
                     break StopReason::Error;
                 }
@@ -373,6 +408,14 @@ impl Runtime {
             artifacts_dir: self.config.artifacts_dir.clone(),
         };
         Ok(execute(checked, ctx).await)
+    }
+}
+
+fn error_category(error: &ProviderError) -> ErrorCategory {
+    match error {
+        ProviderError::Auth(_) => ErrorCategory::ProviderAuth,
+        ProviderError::Transient(_) => ErrorCategory::ProviderTransient,
+        ProviderError::Cancelled | ProviderError::Other(_) => ErrorCategory::Internal,
     }
 }
 
