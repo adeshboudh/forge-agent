@@ -99,6 +99,14 @@ pub enum EventPayload {
     /// reason project instructions are recorded.
     #[serde(rename = "context.pruned")]
     ContextPruned { ids: Vec<String> },
+    /// Compaction tier 2 (section 12.2): events before `first_kept_seq` are
+    /// replaced by `summary` from now on. Nothing is deleted; pi stores its
+    /// compactions the same way (`firstKeptEntryId`).
+    #[serde(rename = "context.checkpoint")]
+    ContextCheckpoint {
+        summary: String,
+        first_kept_seq: u64,
+    },
 
     #[serde(rename = "user.message")]
     UserMessage { text: String },
@@ -187,6 +195,7 @@ impl EventPayload {
             | Self::SkillManifest { .. }
             | Self::ContextReminder { .. }
             | Self::ContextPruned { .. }
+            | Self::ContextCheckpoint { .. }
             | Self::UserMessage { .. }
             | Self::AssistantMessage { .. }
             | Self::ToolCall { .. }

@@ -91,14 +91,16 @@ fn tokens(payload: &EventPayload) -> usize {
     chars.div_ceil(4)
 }
 
-/// Ids of the tool results to prune, oldest first. Empty means do nothing.
-pub fn plan_prune(history: &[Event], policy: &PrunePolicy) -> Vec<String> {
+/// Index of the first event kept whole by either tier, at least
+/// `keep_recent_tokens` of history and always the newest turn. 0 means the
+/// whole history is still recent.
+fn recent_tail_start(history: &[Event], keep_recent_tokens: usize) -> usize {
     let Some(last) = history.last() else {
-        return Vec::new();
+        return 0;
     };
 
     // The newest turn's results have not reached the model yet, so they
-    // cannot be pruned whatever the budget says. Turn numbers restart with
+    // cannot be dropped whatever the budget says. Turn numbers restart with
     // each run, so a run start also ends the turn.
     let latest_turn_start = history
         .iter()
@@ -110,12 +112,48 @@ pub fn plan_prune(history: &[Event], policy: &PrunePolicy) -> Vec<String> {
     let mut tail_start = 0;
     for (i, event) in history.iter().enumerate().rev() {
         seen += tokens(&event.payload);
-        if seen >= policy.keep_recent_tokens {
+        if seen >= keep_recent_tokens {
             tail_start = i;
             break;
         }
     }
-    let tail_start = tail_start.min(latest_turn_start);
+    tail_start.min(latest_turn_start)
+}
+
+/// A cut here never separates a tool call from its result, which pairs up
+/// within one turn.
+fn starts_a_turn(history: &[Event], i: usize) -> bool {
+    i > 0
+        && (history[i - 1].turn != history[i].turn
+            || matches!(history[i].payload, EventPayload::RunStart { .. }))
+}
+
+/// `first_kept_seq` for a new checkpoint, or `None` when there is nothing
+/// new to summarize. The cut is a turn start, so the kept tail is a little
+/// longer than the budget, and it is always past the previous cut.
+///
+/// NAIVE: no cut inside a turn. One enormous turn cannot be split, where pi
+/// summarizes the front of a split turn separately.
+pub fn checkpoint_cut(history: &[Event], policy: &PrunePolicy) -> Option<u64> {
+    let tail_start = recent_tail_start(history, policy.keep_recent_tokens);
+    let previous_cut = history
+        .iter()
+        .rev()
+        .find_map(|e| match &e.payload {
+            EventPayload::ContextCheckpoint { first_kept_seq, .. } => Some(*first_kept_seq),
+            _ => None,
+        })
+        .and_then(|seq| history.iter().position(|e| e.seq == seq))
+        .unwrap_or(0);
+    (previous_cut + 1..=tail_start)
+        .rev()
+        .find(|&i| starts_a_turn(history, i))
+        .map(|i| history[i].seq)
+}
+
+/// Ids of the tool results to prune, oldest first. Empty means do nothing.
+pub fn plan_prune(history: &[Event], policy: &PrunePolicy) -> Vec<String> {
+    let tail_start = recent_tail_start(history, policy.keep_recent_tokens);
 
     let mut tool_of: HashMap<&str, &str> = HashMap::new();
     let mut already: HashSet<&str> = HashSet::new();

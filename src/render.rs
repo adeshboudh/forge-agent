@@ -147,6 +147,9 @@ fn show(payload: &EventPayload) {
         EventPayload::ContextPruned { ids } => {
             eprintln!("context: removed {} old tool results", ids.len());
         }
+        EventPayload::ContextCheckpoint { .. } => {
+            eprintln!("context: summarized the earlier conversation");
+        }
         EventPayload::Error { message, .. } => eprintln!("error: {}", clean(message)),
         EventPayload::RunEnd { reason } => {
             if *reason != StopReason::FinalResponse {

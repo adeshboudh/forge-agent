@@ -21,6 +21,12 @@ pub const SYSTEM_PROMPT: &str = "You are forge, a coding agent working inside th
 pub const PRUNED_STUB: &str = "[output removed to save context. Run the same call again if \
     you still need it.]";
 
+/// Introduces a checkpoint summary. Said plainly, because the model must not
+/// mistake its own notes for something the user typed.
+pub const CHECKPOINT_PREFIX: &str = "The earlier part of this conversation was replaced by the \
+    summary below to save context. These are your own notes. Re-read a file if you need its \
+    exact contents.";
+
 /// The stable start of every request: rules, skills, then project
 /// instructions. The first recorded copy of each wins, so it never changes
 /// mid-session.
@@ -63,7 +69,26 @@ pub fn build_messages(history: &[Event]) -> Vec<ModelMessage> {
         .map(String::as_str)
         .collect();
 
+    // Only the newest checkpoint counts; it already covers the older ones.
+    let checkpoint = history.iter().rev().find_map(|e| match &e.payload {
+        EventPayload::ContextCheckpoint {
+            summary,
+            first_kept_seq,
+        } => Some((summary, *first_kept_seq)),
+        _ => None,
+    });
+    if let Some((summary, _)) = checkpoint {
+        messages.push(ModelMessage::User {
+            content: format!("{CHECKPOINT_PREFIX}\n\n{summary}"),
+        });
+    }
+
     for event in history {
+        // The system prompt above was built from the whole history, so
+        // instructions and skills that precede the cut still apply.
+        if checkpoint.is_some_and(|(_, first_kept)| event.seq < first_kept) {
+            continue;
+        }
         match &event.payload {
             EventPayload::UserMessage { text } => {
                 open = None;
@@ -121,6 +146,7 @@ pub fn build_messages(history: &[Event]) -> Vec<ModelMessage> {
             | EventPayload::SkillManifest { .. }
             | EventPayload::ContextReminder { .. }
             | EventPayload::ContextPruned { .. }
+            | EventPayload::ContextCheckpoint { .. }
             | EventPayload::AssistantDelta { .. }
             | EventPayload::ToolOutput { .. }
             | EventPayload::ApprovalRequired { .. }
