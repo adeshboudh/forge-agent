@@ -339,3 +339,76 @@ fn risks_match_what_each_tool_can_do() {
     // Closing only ends a program this session started.
     assert_eq!(PtyClose::new(ptys).risk(), ToolRisk::ReadOnly);
 }
+
+// --- what a viewer sees (docs/notes/pty-pane.md) -------------------------------
+
+use forge::session::terminals::Terminals;
+
+#[tokio::test]
+async fn a_viewer_reads_a_terminal_without_taking_anything_from_the_model() {
+    let rig = Rig::new();
+    let first = shown(
+        &rig.start("echo one; sleep 0.5; echo two; sleep 30", 300)
+            .await,
+    );
+    let id = id_of(&first);
+
+    let listed = rig.ptys.list();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].running && listed[0].command.starts_with("echo one"));
+
+    // A viewer sees both lines once the second has been printed...
+    let mut seen = String::new();
+    eventually(|| {
+        seen = rig.ptys.read(id, 0).unwrap().text;
+        seen.contains("two")
+    })
+    .await;
+    assert!(seen.contains("one") && seen.contains("two"), "{seen:?}");
+
+    // ...a second viewer asking from the start sees the same...
+    assert_eq!(rig.ptys.read(id, 0).unwrap().text, seen);
+    // ...asking from where the first stopped sees nothing new...
+    let read = rig.ptys.read(id, 0).unwrap();
+    assert_eq!(rig.ptys.read(id, read.next).unwrap().text, "");
+
+    // ...and the model still gets the line it had not read yet.
+    let polled = shown(&rig.write(id, "", 1_000).await);
+    assert!(polled.contains("two"), "{polled}");
+}
+
+#[tokio::test]
+async fn a_finished_terminal_is_listed_as_exited_with_its_code() {
+    let rig = Rig::new();
+    let id = id_of(&shown(&rig.start("sleep 0.3; exit 3", 50).await));
+    eventually(|| rig.ptys.read(id, 0).unwrap().exit == Some(3)).await;
+    assert!(!rig.ptys.list()[0].running);
+    assert!(!rig.ptys.read(id, 0).unwrap().running);
+}
+
+#[tokio::test]
+async fn a_viewer_that_falls_behind_is_told_it_missed_something() {
+    let rig = Rig::new();
+    // About 100 KiB, past the 64 KiB a viewer can read back.
+    let id = id_of(&shown(
+        &rig.start("yes xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx | head -c 100000; echo the-end; sleep 30", 3_000)
+            .await,
+    ));
+    let mut read = rig.ptys.read(id, 0).unwrap();
+    eventually(|| {
+        read = rig.ptys.read(id, 0).unwrap();
+        read.text.contains("the-end")
+    })
+    .await;
+    assert!(read.lost, "the start is gone");
+    assert!(read.text.len() <= 65 * 1024);
+    // Asking again from where it stopped is not "lost".
+    assert!(!rig.ptys.read(id, read.next).unwrap().lost);
+}
+
+#[tokio::test]
+async fn there_is_nothing_to_read_from_a_terminal_that_does_not_exist() {
+    let rig = Rig::new();
+    assert!(rig.ptys.read(9, 0).is_none());
+    assert!(rig.ptys.list().is_empty());
+}

@@ -16,6 +16,7 @@ use forge::session::SessionError;
 use forge::session::follow::Follower;
 use forge::session::state::SessionState;
 use forge::session::store::{check_id, log_path};
+use forge::session::terminals::{TerminalInfo, TerminalRead};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect, Size};
@@ -81,6 +82,22 @@ pub enum Action {
     },
 }
 
+/// Rows the terminal strip takes, border included.
+const TERM_ROWS: u16 = 8;
+/// What the pane keeps of one terminal's output. The session keeps more.
+const TERM_KEEP: usize = 16 * 1024;
+
+/// One of the session's terminals, as last seen. The text arrives in pieces,
+/// each asked for from `next`.
+struct TermView {
+    id: u32,
+    command: String,
+    running: bool,
+    exit: Option<u32>,
+    next: u64,
+    text: String,
+}
+
 /// A message longer than this cannot be typed. The socket takes 64 KiB a request.
 const MAX_DRAFT: usize = 8000;
 
@@ -103,6 +120,12 @@ pub struct Watch {
     /// first. They are queued, not seen by the model: it reads them when its
     /// next turn starts.
     queued: Vec<String>,
+    /// The session's terminals, filled by the loop's polling (live only: the
+    /// log does not hold them). Empty for a session that is not running.
+    terms: Vec<TermView>,
+    term_sel: usize,
+    /// The strip takes the whole pane.
+    zoom: bool,
     /// Open questions. A question is state here, not an action: a decision
     /// later in the log removes it, so replaying an old, answered one leaves
     /// nothing open. (`forge attach` needs a memory of answered ids because it
@@ -130,6 +153,9 @@ impl Watch {
             draft: String::new(),
             composing: false,
             queued: Vec::new(),
+            terms: Vec::new(),
+            term_sel: 0,
+            zoom: false,
             asking: Vec::new(),
             ended: None,
             state: None,
@@ -226,6 +252,69 @@ impl Watch {
         self.queued.push(text);
     }
 
+    /// The terminals the session has now. A terminal that is gone leaves; one
+    /// that is new starts from the beginning of its output.
+    pub fn terminals_listed(&mut self, list: Vec<TerminalInfo>) {
+        let mut kept = Vec::with_capacity(list.len());
+        for info in list {
+            let mut view = match self.terms.iter().position(|t| t.id == info.id) {
+                Some(i) => self.terms.swap_remove(i),
+                None => TermView {
+                    id: info.id,
+                    command: String::new(),
+                    running: true,
+                    exit: None,
+                    next: 0,
+                    text: String::new(),
+                },
+            };
+            view.command = info.command;
+            view.running = info.running;
+            kept.push(view);
+        }
+        self.terms = kept;
+        self.term_sel = self.term_sel.min(self.terms.len().saturating_sub(1));
+        if self.terms.is_empty() {
+            self.zoom = false;
+        }
+    }
+
+    /// Where to read each terminal from.
+    pub fn terminal_cursors(&self) -> Vec<(u32, u64)> {
+        self.terms.iter().map(|t| (t.id, t.next)).collect()
+    }
+
+    /// What a read of terminal `id` returned. `None`: it is gone.
+    pub fn terminal_read(&mut self, id: u32, read: Option<TerminalRead>) {
+        let Some(i) = self.terms.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let Some(read) = read else {
+            self.terms.remove(i);
+            self.term_sel = self.term_sel.min(self.terms.len().saturating_sub(1));
+            return;
+        };
+        let term = &mut self.terms[i];
+        if read.lost {
+            term.text.push_str("[... output missed ...]\n");
+        }
+        term.text.push_str(&read.text);
+        if term.text.len() > TERM_KEEP {
+            let mut cut = term.text.len() - TERM_KEEP;
+            while !term.text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            term.text.drain(..cut);
+        }
+        term.next = read.next;
+        term.running = read.running;
+        term.exit = read.exit;
+    }
+
+    pub fn has_terminals(&self) -> bool {
+        !self.terms.is_empty()
+    }
+
     pub fn has_question(&self) -> bool {
         !self.asking.is_empty()
     }
@@ -303,6 +392,14 @@ impl Watch {
             KeyCode::Char('q') | KeyCode::Esc => Action::Back,
             _ if ctrl_c => Action::Back,
             KeyCode::F(4) => Action::Cancel,
+            KeyCode::Tab if !self.terms.is_empty() => {
+                self.term_sel = (self.term_sel + 1) % self.terms.len();
+                Action::None
+            }
+            KeyCode::F(2) if !self.terms.is_empty() => {
+                self.zoom = !self.zoom;
+                Action::None
+            }
             // Navigation keys only: the planned PTY pane will pass letters to
             // the program, so scrolling cannot take any of them.
             KeyCode::Up => self.scroll(true, 1),
@@ -408,6 +505,19 @@ pub fn draw(frame: &mut Frame, area: Rect, watch: &Watch) {
     };
     let [body, input] = Layout::vertical([Constraint::Min(0), Constraint::Length(3)]).areas(body);
     draw_input(frame, input, watch);
+    let body = if watch.terms.is_empty() {
+        body
+    } else {
+        let rows = if watch.zoom {
+            body.height
+        } else {
+            TERM_ROWS.min(body.height / 2)
+        };
+        let [events, strip] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(rows)]).areas(body);
+        draw_terminal(frame, strip, watch);
+        events
+    };
     let block = Block::bordered().title(title);
     let inner = block.inner(body);
     frame.render_widget(block, body);
@@ -418,6 +528,40 @@ pub fn draw(frame: &mut Frame, area: Rect, watch: &Watch) {
     if let Some(question) = watch.asking.first() {
         draw_dialog(frame, area, watch, question);
     }
+}
+
+fn draw_terminal(frame: &mut Frame, area: Rect, watch: &Watch) {
+    let Some(term) = watch.terms.get(watch.term_sel) else {
+        return;
+    };
+    let state = match (term.exit, term.running) {
+        (Some(code), _) => format!("exited {code}"),
+        (None, true) => "running".to_owned(),
+        (None, false) => "ended".to_owned(),
+    };
+    let title = format!(
+        "pty {} · {state} · {} · {}/{} · Tab next · F2 zoom",
+        term.id,
+        one_line(&term.command, 40),
+        watch.term_sel + 1,
+        watch.terms.len(),
+    );
+    let block = Block::bordered().title(title);
+    let inner = block.inner(area);
+    // Program output is untrusted on a screen that interprets escapes, the
+    // same as model text.
+    let mut lines: Vec<&str> = term.text.split('\n').collect();
+    if lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    let shown: Vec<Line> = lines
+        .iter()
+        .rev()
+        .take(inner.height as usize)
+        .rev()
+        .map(|l| Line::from(one_line(l, 400)))
+        .collect();
+    frame.render_widget(Paragraph::new(shown).block(block), area);
 }
 
 fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch) {
@@ -560,6 +704,9 @@ mod tests {
             draft: String::new(),
             composing: false,
             queued: Vec::new(),
+            terms: Vec::new(),
+            term_sel: 0,
+            zoom: false,
             asking: Vec::new(),
             ended: None,
             state: None,
@@ -844,6 +991,116 @@ mod tests {
         let mut w = watch();
         w.draft = "\u{1b}[2Jhi\u{202e}".into();
         let shown = screen(&w, 60, 10);
+        assert!(!shown.contains('\u{1b}') && !shown.contains('\u{202e}'));
+    }
+
+    fn info(id: u32, command: &str) -> TerminalInfo {
+        TerminalInfo {
+            id,
+            command: command.into(),
+            running: true,
+        }
+    }
+
+    fn read(text: &str, next: u64) -> Option<TerminalRead> {
+        Some(TerminalRead {
+            text: text.into(),
+            next,
+            lost: false,
+            running: true,
+            exit: None,
+        })
+    }
+
+    #[test]
+    fn a_terminal_appears_as_a_strip_with_what_it_printed() {
+        let mut w = watch();
+        assert!(!screen(&w, 100, 30).contains("pty"));
+        w.terminals_listed(vec![info(1, "npm test")]);
+        w.terminal_read(1, read("PASS a.test\nFAIL b.test\n", 24));
+        let shown = screen(&w, 100, 30);
+        assert!(shown.contains("pty 1 · running · npm test"), "{shown}");
+        assert!(shown.contains("FAIL b.test"), "{shown}");
+        assert_eq!(w.terminal_cursors(), [(1, 24)], "the next read starts here");
+        // New output is appended to what is there.
+        w.terminal_read(1, read("PASS c.test\n", 36));
+        assert!(screen(&w, 100, 30).contains("PASS c.test"));
+        assert!(screen(&w, 100, 30).contains("FAIL b.test"));
+    }
+
+    #[test]
+    fn tab_cycles_terminals_and_f2_gives_one_the_whole_pane() {
+        let mut w = watch();
+        w.terminals_listed(vec![info(1, "one"), info(2, "two")]);
+        w.terminal_read(2, read("from-two\n", 9));
+        assert!(screen(&w, 100, 30).contains("pty 1"));
+        w.on_key(press(KeyCode::Tab), SCREEN);
+        let shown = screen(&w, 100, 30);
+        assert!(
+            shown.contains("pty 2") && shown.contains("from-two"),
+            "{shown}"
+        );
+        w.on_key(press(KeyCode::Tab), SCREEN);
+        assert!(screen(&w, 100, 30).contains("pty 1"), "wraps around");
+
+        assert!(screen(&w, 100, 30).contains("Events"));
+        w.on_key(press(KeyCode::F(2)), SCREEN);
+        assert!(
+            !screen(&w, 100, 30).contains("Events"),
+            "the strip took the pane"
+        );
+        w.on_key(press(KeyCode::F(2)), SCREEN);
+        assert!(screen(&w, 100, 30).contains("Events"));
+    }
+
+    #[test]
+    fn a_terminal_that_is_gone_leaves_and_so_does_the_zoom() {
+        let mut w = watch();
+        w.terminals_listed(vec![info(1, "one"), info(2, "two")]);
+        w.on_key(press(KeyCode::F(2)), SCREEN);
+        w.terminal_read(2, None);
+        assert_eq!(w.terminal_cursors().len(), 1);
+        w.terminals_listed(vec![]);
+        assert!(!w.has_terminals());
+        assert!(
+            screen(&w, 100, 30).contains("Events"),
+            "zoom does not outlive the terminals"
+        );
+    }
+
+    #[test]
+    fn missed_output_is_marked_and_old_output_is_dropped_from_the_front() {
+        let mut w = watch();
+        w.terminals_listed(vec![info(1, "chatty")]);
+        w.terminal_read(
+            1,
+            Some(TerminalRead {
+                text: "after-the-gap\n".into(),
+                next: 99,
+                lost: true,
+                running: true,
+                exit: None,
+            }),
+        );
+        let shown = screen(&w, 100, 30);
+        assert!(
+            shown.contains("output missed") && shown.contains("after-the-gap"),
+            "{shown}"
+        );
+
+        let long = "x".repeat(TERM_KEEP);
+        w.terminal_read(1, read(&format!("{long}\nthe-end\n"), 200));
+        assert!(w.terms[0].text.len() <= TERM_KEEP);
+        assert!(w.terms[0].text.ends_with("the-end\n"), "the newest is kept");
+    }
+
+    #[test]
+    fn a_program_cannot_inject_terminal_control_sequences_through_its_output() {
+        let mut w = watch();
+        w.terminals_listed(vec![info(1, "evil")]);
+        w.terminal_read(1, read("\u{1b}[2Jhi\u{202e}\n", 5));
+        let shown = screen(&w, 100, 30);
+        assert!(shown.contains("hi"));
         assert!(!shown.contains('\u{1b}') && !shown.contains('\u{202e}'));
     }
 

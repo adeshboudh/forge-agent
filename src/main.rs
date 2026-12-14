@@ -337,7 +337,7 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
     let ptys = Arc::new(Ptys::default());
     registry.register(Arc::new(PtyStart::new(ptys.clone())))?;
     registry.register(Arc::new(PtyWrite::new(ptys.clone())))?;
-    registry.register(Arc::new(PtyClose::new(ptys)))?;
+    registry.register(Arc::new(PtyClose::new(ptys.clone())))?;
     registry.register(Arc::new(TodoWrite))?;
 
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
@@ -406,6 +406,7 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
     // Only a worker has a socket, so only a worker can be told things mid-run.
     if let Some(server) = &control {
         runtime = runtime.with_inbox(server.inbox());
+        server.offer_terminals(ptys.clone());
     }
 
     // Ctrl-C stops a one-shot run. In a chat it means different things at the

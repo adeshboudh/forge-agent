@@ -169,3 +169,92 @@ async fn sending_to_a_session_that_is_not_running_says_so() {
         .unwrap_err();
     assert!(error.to_string().contains("not running"), "{error}");
 }
+
+// --- terminals: the first requests that get an answer ---------------------------
+
+use forge::session::control::{Reply, ask};
+use forge::session::terminals::{TerminalInfo, TerminalRead, Terminals};
+use std::sync::Arc;
+
+struct One;
+
+impl Terminals for One {
+    fn list(&self) -> Vec<TerminalInfo> {
+        vec![TerminalInfo {
+            id: 1,
+            command: "make".into(),
+            running: true,
+        }]
+    }
+    fn read(&self, id: u32, from: u64) -> Option<TerminalRead> {
+        (id == 1).then(|| TerminalRead {
+            text: format!("from {from}"),
+            next: from + 7,
+            lost: false,
+            running: true,
+            exit: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_viewer_gets_an_answer_about_the_terminals() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _approver) = serve(dir.path(), "s1", CancellationToken::new()).unwrap();
+    server.offer_terminals(Arc::new(One));
+
+    let reply = within(ask(dir.path(), "s1", &Request::Terminals))
+        .await
+        .unwrap();
+    let Reply::Terminals { list } = reply else {
+        panic!("wrong reply")
+    };
+    assert_eq!(list[0].command, "make");
+
+    let read = within(ask(
+        dir.path(),
+        "s1",
+        &Request::ReadTerminal { id: 1, from: 40 },
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        read,
+        Reply::Read {
+            read: Some(TerminalRead {
+                text: "from 40".into(),
+                next: 47,
+                lost: false,
+                running: true,
+                exit: None
+            })
+        }
+    );
+    let missing = within(ask(
+        dir.path(),
+        "s1",
+        &Request::ReadTerminal { id: 9, from: 0 },
+    ))
+    .await
+    .unwrap();
+    assert_eq!(missing, Reply::Read { read: None });
+}
+
+#[tokio::test]
+async fn a_session_with_no_terminals_to_offer_answers_with_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, _approver) = serve(dir.path(), "s1", CancellationToken::new()).unwrap();
+    let reply = within(ask(dir.path(), "s1", &Request::Terminals))
+        .await
+        .unwrap();
+    assert_eq!(reply, Reply::Terminals { list: vec![] });
+}
+
+#[tokio::test]
+async fn asking_a_session_that_is_not_running_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = ask(dir.path(), "gone", &Request::Terminals)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("not running"), "{error}");
+}

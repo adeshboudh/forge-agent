@@ -182,3 +182,47 @@ async fn a_message_typed_in_the_watch_pane_reaches_the_running_session() {
     tty.send(b"q");
     assert_eq!(tty.exit_code().await, 0);
 }
+
+struct Compiling;
+
+impl forge::session::terminals::Terminals for Compiling {
+    fn list(&self) -> Vec<forge::session::terminals::TerminalInfo> {
+        vec![forge::session::terminals::TerminalInfo {
+            id: 1,
+            command: "cargo-build".into(),
+            running: true,
+        }]
+    }
+    fn read(&self, _: u32, from: u64) -> Option<forge::session::terminals::TerminalRead> {
+        Some(forge::session::terminals::TerminalRead {
+            text: if from == 0 {
+                "Compiling-forge\n".into()
+            } else {
+                String::new()
+            },
+            next: 16,
+            lost: false,
+            running: true,
+            exit: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn the_watch_pane_shows_a_terminal_the_session_is_running() {
+    let home = tempfile::tempdir().unwrap();
+    let sessions = sessions_dir(home.path());
+    waiting_session(&sessions, "s1");
+    let (server, _approver) = serve(&sessions, "s1", CancellationToken::new()).unwrap();
+    server.offer_terminals(std::sync::Arc::new(Compiling));
+
+    let mut tty = Tty::forge(home.path(), &[], &["tui"]);
+    tty.wait_for("build").await;
+    tty.send(b"\r");
+    tty.wait_for("Compiling").await;
+    tty.wait_for("pty").await;
+
+    tty.send(b"q");
+    tty.send(b"q");
+    assert_eq!(tty.exit_code().await, 0);
+}

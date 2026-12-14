@@ -15,7 +15,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::SessionError;
 use super::store::check_id;
+use super::terminals::{TerminalInfo, TerminalRead, Terminals};
 use crate::agent::events::ApprovalChoice;
 use crate::agent::inbox::Inbox;
 use crate::security::permissions::{ApprovalFuture, ApprovalRequest, Approver};
@@ -44,7 +45,28 @@ pub enum Request {
     /// Tell the running session something. The loop reads it at the start of
     /// its next turn, after the current reply and tool batch finish.
     Say { text: String },
+    /// The live terminals. Answered with `Reply::Terminals`.
+    Terminals,
+    /// Output of one terminal from a byte offset. Answered with `Reply::Read`.
+    ReadTerminal { id: u32, from: u64 },
 }
+
+/// The answer to a request that has one. Everything else is fire and forget.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reply", rename_all = "snake_case")]
+pub enum Reply {
+    Terminals {
+        list: Vec<TerminalInfo>,
+    },
+    /// `None`: there is no such terminal.
+    Read {
+        read: Option<TerminalRead>,
+    },
+}
+
+/// A reply is a few terminals or 64 KiB of output; this bounds what a
+/// confused server can make a client buffer.
+const MAX_REPLY_BYTES: u64 = 1024 * 1024;
 
 pub fn socket_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.sock"))
@@ -112,9 +134,15 @@ pub struct ControlServer {
     path: PathBuf,
     task: JoinHandle<()>,
     inbox: Inbox,
+    terminals: Arc<OnceLock<Arc<dyn Terminals>>>,
 }
 
 impl ControlServer {
+    /// Let viewers ask about these. Set once; without it they see none.
+    pub fn offer_terminals(&self, terminals: Arc<dyn Terminals>) {
+        let _ = self.terminals.set(terminals);
+    }
+
     /// Hand this to the runtime so it reads what `Say` queues.
     pub fn inbox(&self) -> Inbox {
         self.inbox.clone()
@@ -132,9 +160,11 @@ async fn handle(
     stream: UnixStream,
     pending: Arc<Pending>,
     inbox: Inbox,
+    terminals: Arc<OnceLock<Arc<dyn Terminals>>>,
     cancel: CancellationToken,
 ) {
-    let mut lines = BufReader::new(stream.take(MAX_REQUEST_BYTES)).lines();
+    let (reader, mut writer) = stream.into_split();
+    let mut lines = BufReader::new(reader.take(MAX_REQUEST_BYTES)).lines();
     // Bad UTF-8 ends the connection; a line that is not a request is skipped.
     while let Ok(Some(line)) = lines.next_line().await {
         match serde_json::from_str::<Request>(&line) {
@@ -151,6 +181,22 @@ async fn handle(
                 cancel.cancel();
             }
             Ok(Request::Say { text }) => inbox.push(text),
+            Ok(request @ (Request::Terminals | Request::ReadTerminal { .. })) => {
+                let shared = terminals.get();
+                let reply = match request {
+                    Request::ReadTerminal { id, from } => Reply::Read {
+                        read: shared.and_then(|t| t.read(id, from)),
+                    },
+                    _ => Reply::Terminals {
+                        list: shared.map(|t| t.list()).unwrap_or_default(),
+                    },
+                };
+                if let Ok(mut line) = serde_json::to_vec(&reply) {
+                    line.push(b'\n');
+                    // A client that hung up before the answer is not an error.
+                    let _ = writer.write_all(&line).await;
+                }
+            }
             Err(error) => tracing::debug!(%error, "ignored a control request"),
         }
     }
@@ -179,6 +225,8 @@ pub fn serve(
     let accepting = pending.clone();
     let inbox = Inbox::default();
     let queue = inbox.clone();
+    let terminals = Arc::new(OnceLock::new());
+    let viewing = terminals.clone();
     let task = tokio::spawn(async move {
         loop {
             match listener.accept().await {
@@ -187,6 +235,7 @@ pub fn serve(
                         stream,
                         accepting.clone(),
                         queue.clone(),
+                        viewing.clone(),
                         cancel.clone(),
                     ));
                 }
@@ -198,29 +247,57 @@ pub fn serve(
         }
     });
     Ok((
-        ControlServer { path, task, inbox },
+        ControlServer {
+            path,
+            task,
+            inbox,
+            terminals,
+        },
         SocketApprover { pending },
     ))
 }
 
-/// Send one request to a running session.
-pub async fn send(dir: &Path, id: &str, request: &Request) -> Result<(), SessionError> {
+async fn connect(dir: &Path, id: &str) -> Result<(UnixStream, PathBuf), SessionError> {
     check_id(id)?;
     let path = socket_path(dir, id);
-    let mut stream = match UnixStream::connect(&path).await {
-        Ok(stream) => stream,
+    match UnixStream::connect(&path).await {
+        Ok(stream) => Ok((stream, path)),
         // No file, or a file nobody is listening on: the session is not there.
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
-            return Err(SessionError(format!("session {id} is not running")));
+            Err(SessionError(format!("session {id} is not running")))
         }
-        Err(e) => return Err(SessionError(format!("{}: {e}", path.display()))),
-    };
-    let mut line = serde_json::to_vec(request).map_err(|e| SessionError(e.to_string()))?;
+        Err(e) => Err(SessionError(format!("{}: {e}", path.display()))),
+    }
+}
+
+async fn write_request(stream: &mut UnixStream, request: &Request) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(request).map_err(std::io::Error::other)?;
     line.push(b'\n');
-    let sent = async {
-        stream.write_all(&line).await?;
-        stream.shutdown().await
-    };
-    sent.await
+    stream.write_all(&line).await?;
+    // Half-close: the server reads to the end of the line and answers.
+    stream.shutdown().await
+}
+
+/// Send one request to a running session.
+pub async fn send(dir: &Path, id: &str, request: &Request) -> Result<(), SessionError> {
+    let (mut stream, path) = connect(dir, id).await?;
+    write_request(&mut stream, request)
+        .await
         .map_err(|e| SessionError(format!("{}: {e}", path.display())))
+}
+
+/// Send a request that has an answer, and wait for it.
+pub async fn ask(dir: &Path, id: &str, request: &Request) -> Result<Reply, SessionError> {
+    let (mut stream, path) = connect(dir, id).await?;
+    let fail = |e: &dyn std::fmt::Display| SessionError(format!("{}: {e}", path.display()));
+    write_request(&mut stream, request)
+        .await
+        .map_err(|e| fail(&e))?;
+    let mut lines = BufReader::new(stream.take(MAX_REPLY_BYTES)).lines();
+    let line = lines
+        .next_line()
+        .await
+        .map_err(|e| fail(&e))?
+        .ok_or_else(|| fail(&"the session closed without answering"))?;
+    serde_json::from_str(&line).map_err(|e| fail(&e))
 }

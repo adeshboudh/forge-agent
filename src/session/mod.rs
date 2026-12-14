@@ -6,6 +6,7 @@ pub mod list;
 pub mod repair;
 pub mod state;
 pub mod store;
+pub mod terminals;
 
 use std::fmt;
 

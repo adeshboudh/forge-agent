@@ -76,3 +76,31 @@ let it interleave (simple, and a person who types knows they are doing it); or r
 - Terminals do not survive a resume (the process owns them), so the strip is empty after one.
 - A session that is not a `--detach` worker has no socket, so no strip.
 - Polling reads cost a socket round trip per terminal per tick; a session with 8 busy terminals is 80 a second.
+
+## As built (step 1, watching)
+
+- `session::terminals`: `TerminalInfo`, `TerminalRead` and a `Terminals` trait. `tools::pty::Ptys` implements it, and
+  `main` hands it to the control server (`offer_terminals`), so `session` never depends on the tools.
+- **A second buffer, not the model's.** `Output` keeps `history` (the last 64 KiB, with the count of bytes before it)
+  beside `pending`, which the model's `collect` still drains. A test reads a terminal twice as a viewer and then polls
+  as the model, and the model still gets the line.
+- **Offsets, not "since last read".** A viewer asks from the byte offset it stopped at, so any number of viewers read
+  the same output, and a viewer that fell behind is told `lost` instead of silently skipping. A read never ends in the
+  middle of a UTF-8 character: it waits for the rest.
+- **The socket answers for the first time.** `Request::Terminals` and `ReadTerminal { id, from }` get a `Reply` line
+  back; `control::ask` is the client. Everything else stays one-way. A session with no terminals to offer answers with
+  an empty list, not an error.
+- **The pane:** a strip of 8 rows under the events for the selected terminal, Tab to cycle, F2 to give it the whole
+  pane. It polls every 250 ms with a 500 ms timeout; any failure leaves the screen as it is (a session that has just
+  ended still shows its last output) and backs off 2 s. Output goes through `one_line`, like model text.
+- Verified: unit tests on both sides, real PTYs against the trait, the real binary in a pty (10 of 10) reading a
+  terminal over a real socket. A mutation that never advances the read offset fails two tests.
+
+### Not built / known limits
+
+- **NAIVE:** escape sequences are stripped when read, from whatever slice the viewer asks for, so a sequence cut
+  exactly at a read boundary leaks a few characters. Terminals run with `TERM=dumb`, so this is rare.
+- The pane keeps 16 KiB per terminal; the session keeps 64 KiB. A viewer that opens late sees the last 64 KiB.
+- Selection is an index, so if an earlier terminal closes the selection moves to the next one.
+- Polling: 1 + N requests per tick for N terminals.
+- Step 2 (typing into a terminal) is not built, and neither is `forge attach` showing terminals.

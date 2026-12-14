@@ -29,11 +29,16 @@ use serde::Deserialize;
 
 use super::bash::is_credential;
 use super::tool::{ToolContext, ToolOutcome, ToolRisk, TypedTool};
+use crate::session::terminals::{TerminalInfo, TerminalRead, Terminals};
 
 const MAX_TERMINALS: usize = 8;
 /// Output nobody has collected yet. Past this the oldest is dropped, as in a
 /// terminal's scrollback.
 const BUFFER_CAP: usize = 256 * 1024;
+/// What a viewer can still read back. Unlike `pending` it is never taken, so
+/// watching cannot cost the model any output. NAIVE: a fixed ring of the last
+/// 64 KiB, so a viewer that stops for long enough misses some.
+const HISTORY_CAP: usize = 64 * 1024;
 /// A call returns once output has arrived and then been quiet this long: the
 /// program is waiting for us, and waiting out the deadline would be pointless.
 const SETTLE: Duration = Duration::from_millis(150);
@@ -65,10 +70,19 @@ struct Output {
     /// The program closed its end: nothing more will come.
     eof: bool,
     last: Instant,
+    /// A copy for viewers, and the number of bytes that came before it.
+    history: Vec<u8>,
+    history_start: u64,
 }
 
 impl Output {
     fn push(&mut self, bytes: &[u8]) {
+        self.history.extend_from_slice(bytes);
+        if self.history.len() > HISTORY_CAP {
+            let excess = self.history.len() - HISTORY_CAP;
+            self.history.drain(..excess);
+            self.history_start += excess as u64;
+        }
         self.pending.extend_from_slice(bytes);
         self.last = Instant::now();
         if self.pending.len() > BUFFER_CAP {
@@ -80,6 +94,7 @@ impl Output {
 }
 
 struct Terminal {
+    command: String,
     out: Arc<Mutex<Output>>,
     /// Typing goes through `spawn_blocking`: a program that is not reading
     /// can block a write, and this runtime has one thread.
@@ -91,6 +106,13 @@ struct Terminal {
 }
 
 impl Terminal {
+    fn exit_code(&self) -> Option<u32> {
+        match self.child.lock().unwrap().try_wait() {
+            Ok(Some(status)) => Some(status.exit_code()),
+            _ => None,
+        }
+    }
+
     /// The program leads its own session, so its process group is its pid.
     /// Killing the group takes whatever it started too; killing only the shell
     /// would leave a build or a server running.
@@ -158,6 +180,8 @@ fn spawn(command: &str, cwd: &Path) -> Result<Terminal, String> {
         dropped: 0,
         eof: false,
         last: Instant::now(),
+        history: Vec::new(),
+        history_start: 0,
     }));
     let reading = out.clone();
     // A plain thread: the master is a blocking file descriptor.
@@ -177,6 +201,7 @@ fn spawn(command: &str, cwd: &Path) -> Result<Terminal, String> {
         .and_then(|pid| i32::try_from(pid).ok())
         .and_then(Pid::from_raw);
     Ok(Terminal {
+        command: command.to_owned(),
         out,
         writer: Arc::new(Mutex::new(writer)),
         child: Mutex::new(child),
@@ -229,6 +254,53 @@ impl Ptys {
 
     fn remove(&self, id: u32) -> Option<Arc<Terminal>> {
         self.registry.lock().unwrap().live.remove(&id)
+    }
+}
+
+impl Terminals for Ptys {
+    fn list(&self) -> Vec<TerminalInfo> {
+        let registry = self.registry.lock().unwrap();
+        let mut found: Vec<TerminalInfo> = registry
+            .live
+            .iter()
+            .map(|(id, terminal)| TerminalInfo {
+                id: *id,
+                command: terminal.command.clone(),
+                running: terminal.exit_code().is_none(),
+            })
+            .collect();
+        found.sort_by_key(|t| t.id);
+        found
+    }
+
+    fn read(&self, id: u32, from: u64) -> Option<TerminalRead> {
+        let terminal = self.registry.lock().unwrap().live.get(&id).cloned()?;
+        let exit = terminal.exit_code();
+        let out = terminal.out.lock().unwrap();
+        let end = out.history_start + out.history.len() as u64;
+        let lost = from < out.history_start;
+        let from = from.clamp(out.history_start, end);
+        let bytes = &out.history[(from - out.history_start) as usize..];
+        // A read that ends in the middle of a character waits for the rest.
+        let whole = complete_prefix(bytes);
+        Some(TerminalRead {
+            text: clean(&bytes[..whole]),
+            next: from + whole as u64,
+            lost,
+            running: exit.is_none(),
+            exit,
+        })
+    }
+}
+
+/// How many leading bytes end on a character boundary.
+fn complete_prefix(bytes: &[u8]) -> usize {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes.len(),
+        // `None` means the text is cut short at the end, not corrupt: wait.
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        // Corrupt in the middle: let `clean` replace it and move on.
+        Err(_) => bytes.len(),
     }
 }
 
@@ -586,5 +658,21 @@ impl TypedTool for PtyClose {
             }
             None => ToolOutcome::fail(format!("no terminal {}", args.id)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::complete_prefix;
+
+    #[test]
+    fn a_read_never_ends_in_the_middle_of_a_character() {
+        let e_acute = "é".as_bytes();
+        assert_eq!(e_acute.len(), 2);
+        assert_eq!(complete_prefix(b"ab"), 2);
+        assert_eq!(complete_prefix(&[b'a', e_acute[0]]), 1, "wait for the rest");
+        assert_eq!(complete_prefix(e_acute), 2);
+        // Bytes that can never become a character are not worth waiting for.
+        assert_eq!(complete_prefix(&[b'a', 0xff, b'b']), 3);
     }
 }

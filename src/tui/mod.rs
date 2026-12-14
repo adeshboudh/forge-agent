@@ -20,7 +20,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use forge::session::control::{Request, send};
+use forge::session::control::{Reply, Request, ask, send};
 use forge::session::list::list;
 use forge::session::state::session_state;
 use ratatui::DefaultTerminal;
@@ -41,6 +41,13 @@ const REFRESH: Duration = Duration::from_secs(1);
 const FOLLOW: Duration = Duration::from_millis(100);
 /// A session that does not answer must not freeze the screen.
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
+/// How often a watched session is asked for its terminals' output. A poll
+/// and not a held-open stream: see docs/notes/pty-pane.md.
+const TERMS: Duration = Duration::from_millis(250);
+/// A question this slow is a session in trouble; a short wait keeps the keys
+/// responsive, and a failure backs the polling off.
+const ASK_TIMEOUT: Duration = Duration::from_millis(500);
+const TERMS_BACKOFF: Duration = Duration::from_secs(2);
 
 /// `init` switches to the alternate screen and raw mode, and installs a panic
 /// hook that undoes both, so a crash does not leave the shell unusable.
@@ -70,6 +77,7 @@ struct App {
     reading: Reading,
     sampler: Sampler,
     next_refresh: Instant,
+    next_terms: Instant,
 }
 
 impl App {
@@ -82,6 +90,7 @@ impl App {
             reading: Reading::default(),
             sampler: Sampler::default(),
             next_refresh: Instant::now(),
+            next_terms: Instant::now(),
         }
     }
 
@@ -93,6 +102,7 @@ impl App {
         {
             watch.notice = Some(error.to_string());
         }
+        self.poll_terminals();
         if Instant::now() < self.next_refresh {
             return;
         }
@@ -103,6 +113,41 @@ impl App {
                 .fleet
                 .refresh(list(&self.sessions).map_err(|e| e.to_string())),
             Screen::Watch(watch) => watch.state = session_state(&self.sessions, &watch.id).ok(),
+        }
+    }
+
+    /// Ask the watched session for its terminals and what they printed. A
+    /// failure keeps what is on screen (a session that has just ended still
+    /// shows its last output) and tries again later, not at once.
+    fn poll_terminals(&mut self) {
+        let Screen::Watch(watch) = &mut self.screen else {
+            return;
+        };
+        if Instant::now() < self.next_terms {
+            return;
+        }
+        self.next_terms = Instant::now() + TERMS;
+        let (sessions, runtime, id) = (&self.sessions, &self.runtime, watch.id.clone());
+        let ask_one = |request: Request| {
+            runtime.block_on(async {
+                tokio::time::timeout(ASK_TIMEOUT, ask(sessions, &id, &request)).await
+            })
+        };
+        match ask_one(Request::Terminals) {
+            Ok(Ok(Reply::Terminals { list })) => watch.terminals_listed(list),
+            _ => {
+                self.next_terms = Instant::now() + TERMS_BACKOFF;
+                return;
+            }
+        }
+        for (terminal, from) in watch.terminal_cursors() {
+            match ask_one(Request::ReadTerminal { id: terminal, from }) {
+                Ok(Ok(Reply::Read { read })) => watch.terminal_read(terminal, read),
+                _ => {
+                    self.next_terms = Instant::now() + TERMS_BACKOFF;
+                    return;
+                }
+            }
         }
     }
 
@@ -130,6 +175,15 @@ impl App {
                         ("Enter", "deny + send"),
                         ("Esc", "stop typing"),
                         ("F4", "cancel session"),
+                    ]
+                } else if watch.has_terminals() && !watch.composing() {
+                    &[
+                        ("y/n", "answer"),
+                        ("i", "type"),
+                        ("Tab", "next pty"),
+                        ("F2", "zoom pty"),
+                        ("F4", "cancel session"),
+                        ("q", "back"),
                     ]
                 } else if watch.composing() {
                     &[
@@ -504,6 +558,66 @@ mod tests {
             panic!("left the watch")
         };
         assert!(!watch.has_question(), "the dialog closed");
+    }
+
+    struct Printing;
+
+    impl forge::session::terminals::Terminals for Printing {
+        fn list(&self) -> Vec<forge::session::terminals::TerminalInfo> {
+            vec![forge::session::terminals::TerminalInfo {
+                id: 1,
+                command: "make release".into(),
+                running: true,
+            }]
+        }
+        fn read(&self, _: u32, from: u64) -> Option<forge::session::terminals::TerminalRead> {
+            Some(forge::session::terminals::TerminalRead {
+                text: if from == 0 {
+                    "compiling\n".into()
+                } else {
+                    String::new()
+                },
+                next: 10,
+                lost: false,
+                running: true,
+                exit: None,
+            })
+        }
+    }
+
+    #[test]
+    fn the_session_terminals_show_up_in_the_pane_and_are_read_from_where_they_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let (server, _approver) = rt
+            .block_on(async { serve(dir.path(), "s1", CancellationToken::new()) })
+            .unwrap();
+        server.offer_terminals(std::sync::Arc::new(Printing));
+        let mut app = watching(dir.path(), &rt);
+        app.next_terms = Instant::now();
+        app.tick();
+        let shown = render(&app);
+        assert!(shown.contains("pty 1 · running · make release"), "{shown}");
+        assert!(shown.contains("compiling"), "{shown}");
+
+        // The second poll asks from offset 10 and gets nothing more, so the
+        // text is not duplicated.
+        app.next_terms = Instant::now();
+        app.tick();
+        assert_eq!(render(&app).matches("compiling").count(), 1);
+    }
+
+    #[test]
+    fn a_session_that_does_not_answer_leaves_the_pane_alone_and_backs_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        // No server: connecting is refused at once.
+        let mut app = watching(dir.path(), &rt);
+        let before = render(&app);
+        app.next_terms = Instant::now();
+        app.tick();
+        assert!(app.next_terms > Instant::now() + Duration::from_secs(1));
+        assert_eq!(render(&app), before);
     }
 
     #[test]
