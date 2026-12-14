@@ -5,17 +5,19 @@ mod approval;
 mod render;
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::SystemTime;
 
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 use forge::agent::compaction::CompactionConfig;
 use forge::agent::events::StopReason;
 use forge::agent::instructions;
 use forge::agent::runtime::{RunConfig, Runtime};
 use forge::providers::openai_compatible::{META_DEFAULT_MODEL, OpenAiCompatible};
 use forge::security::permissions::PermissionMode;
+use forge::session::list::list;
 use forge::session::store::JsonlSession;
 use forge::session::{EventLog, last_cwd};
 use forge::skills;
@@ -34,10 +36,20 @@ use tokio_util::sync::CancellationToken;
 
 /// An educational coding-agent harness.
 #[derive(Parser)]
-#[command(version, about)]
+// `forge ps` would otherwise be read as the prompt "ps", and the prompt is
+// required only when no subcommand is given.
+#[command(
+    version,
+    about,
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true
+)]
 struct Cli {
     /// What the agent should do.
-    prompt: String,
+    #[arg(required = true)]
+    prompt: Option<String>,
+    #[command(subcommand)]
+    command: Option<Command>,
     /// Model to use [env: FORGE_MODEL]
     #[arg(long)]
     model: Option<String>,
@@ -52,6 +64,12 @@ struct Cli {
     /// The prompt becomes the next message in that conversation.
     #[arg(long, value_name = "ID")]
     resume: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// List sessions and what each is doing.
+    Ps,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -74,6 +92,11 @@ async fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
+
+    // Listing sessions reads files only, so it needs no key and no model.
+    if let Some(Command::Ps) = cli.command {
+        return ps();
+    }
 
     // Commands run as the same user, and would otherwise read the API key from
     // /proc/<forge>/environ. A non-dumpable process hides it and refuses
@@ -99,7 +122,28 @@ async fn main() -> ExitCode {
     }
 }
 
+fn sessions_dir(home: &Path) -> PathBuf {
+    home.join(".forge-agent/sessions")
+}
+
+fn ps() -> ExitCode {
+    let listed = env::var_os("HOME")
+        .ok_or_else(|| "HOME is not set".to_owned())
+        .and_then(|home| list(&sessions_dir(Path::new(&home))).map_err(|e| e.to_string()));
+    match listed {
+        Ok(sessions) => {
+            print!("{}", render::session_table(&sessions, SystemTime::now()));
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("forge: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error::Error>> {
+    let prompt = cli.prompt.clone().ok_or("a prompt is required")?;
     let workspace = env::current_dir()?;
     let model = cli
         .model
@@ -143,7 +187,7 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
         registry.register(Arc::new(LoadSkill::new(skills)))?;
     }
 
-    let sessions = home.join(".forge-agent/sessions");
+    let sessions = sessions_dir(&home);
     // A session is run from the directory it started in: its relative paths
     // and the model's picture of the repo both assume it.
     let (id, mut session) = match &cli.resume {
@@ -191,9 +235,7 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
             renderer.render(&event);
         }
     });
-    let reason = runtime
-        .run(&cli.prompt, &mut session, sender, cancel)
-        .await?;
+    let reason = runtime.run(&prompt, &mut session, sender, cancel).await?;
     printer.await?;
     Ok(reason)
 }

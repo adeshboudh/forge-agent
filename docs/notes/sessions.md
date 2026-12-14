@@ -31,4 +31,10 @@ call.
 
 A session is refused from any directory other than the one its latest run started in.
 
-Still missing: `fsync`, and a way to list sessions (`forge ps`), so the id printed at start is all there is.
+`forge ps` lists every session from its files (`session/list.rs`), newest first: id, state, age, the latest
+run's prompt and directory. It reads each log in full on every call, with no index, so the files stay the one
+source of truth. A corrupt log shows as an `unreadable` row and does not hide the others. Prompts and
+directories come from old sessions, so they are stripped of control and direction-changing characters before
+printing.
+
+Still missing: `fsync`, and a way to pick a session without copying its id (prefix match, or "the latest here").

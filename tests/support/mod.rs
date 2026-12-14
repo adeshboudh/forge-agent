@@ -11,11 +11,13 @@ pub struct Seen {
     /// Request line and headers, lower-cased.
     #[allow(dead_code, reason = "not every test binary reads it")]
     pub head: String,
+    #[allow(dead_code, reason = "not every test binary reads it")]
     pub body: Value,
 }
 
 pub struct Mock {
     pub url: String,
+    #[allow(dead_code, reason = "not every test binary reads it")]
     pub seen: Arc<Mutex<Vec<Seen>>>,
 }
 

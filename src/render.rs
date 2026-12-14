@@ -3,8 +3,10 @@
 //! The answer goes to stdout and activity to stderr, so output can be piped.
 
 use std::io::{IsTerminal, Stdout, Write, stdout};
+use std::time::{Duration, SystemTime};
 
 use forge::agent::events::{Event, EventPayload, StopReason};
+use forge::session::list::Listed;
 use forge::tools::todo_write::{self, TodoItem};
 use serde_json::Value;
 
@@ -167,11 +169,110 @@ fn show(payload: &EventPayload) {
     }
 }
 
+/// "5m", "3h", "2d": the coarsest unit that fits, since the point is telling a
+/// live session from one left alone last week.
+pub fn age(since: Duration) -> String {
+    let secs = since.as_secs();
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m", secs / 60),
+        3600..=86_399 => format!("{}h", secs / 3600),
+        _ => format!("{}d", secs / 86_400),
+    }
+}
+
+/// The first line only, safe to print, cut to `max` characters. Session text
+/// came from a model or a file, and a table row must stay one row.
+fn one_line(text: &str, max: usize) -> String {
+    let safe: String = clean(text)
+        .chars()
+        .filter(|c| !reorders_or_hides(*c))
+        .collect();
+    let line = safe.lines().next().unwrap_or("").replace('\t', " ");
+    if line.chars().count() <= max {
+        return line;
+    }
+    let cut: String = line.chars().take(max - 1).collect();
+    format!("{cut}…")
+}
+
+/// The `forge ps` table. One unreadable log is a row saying so, not an error.
+pub fn session_table(sessions: &[Listed], now: SystemTime) -> String {
+    if sessions.is_empty() {
+        return "no sessions\n".into();
+    }
+    let rows: Vec<[String; 5]> = sessions
+        .iter()
+        .map(|listed| {
+            let id = one_line(&listed.id, 40);
+            let age = age(now.duration_since(listed.modified).unwrap_or_default());
+            match &listed.summary {
+                Ok(s) => [
+                    id,
+                    s.state.label().into(),
+                    age,
+                    one_line(s.prompt.as_deref().unwrap_or(""), 50),
+                    one_line(s.cwd.as_deref().unwrap_or(""), 200),
+                ],
+                Err(error) => [
+                    id,
+                    "unreadable".into(),
+                    age,
+                    one_line(&error.to_string(), 50),
+                    String::new(),
+                ],
+            }
+        })
+        .collect();
+
+    let header = ["ID", "STATE", "AGE", "PROMPT", "CWD"].map(String::from);
+    // The last column is not padded, so a long path cannot widen the others.
+    let widths: [usize; 4] = std::array::from_fn(|i| {
+        rows.iter()
+            .chain(std::iter::once(&header))
+            .map(|row| row[i].chars().count())
+            .max()
+            .unwrap_or(0)
+    });
+    let mut out = String::new();
+    for row in std::iter::once(&header).chain(&rows) {
+        let mut line = String::new();
+        for (cell, width) in row.iter().zip(widths) {
+            line.push_str(&format!("{cell:<width$}  "));
+        }
+        line.push_str(&row[4]);
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Renderer, preview};
+    use std::time::{Duration, SystemTime};
+
+    use super::{Renderer, age, preview, session_table};
     use forge::agent::events::{Event, EventPayload};
+    use forge::session::SessionError;
+    use forge::session::list::Listed;
+    use forge::session::state::{SessionState, Summary};
     use serde_json::json;
+
+    fn listed(id: &str, state: SessionState, cwd: &str, prompt: &str) -> Listed {
+        Listed {
+            id: id.into(),
+            modified: SystemTime::now(),
+            summary: Ok(Summary {
+                state,
+                cwd: Some(cwd.into()),
+                prompt: Some(prompt.into()),
+            }),
+        }
+    }
+
+    fn table(rows: &[Listed]) -> String {
+        session_table(rows, SystemTime::now())
+    }
 
     fn shown(live: bool) -> String {
         let delta = |text: &str| EventPayload::AssistantDelta { text: text.into() };
@@ -215,5 +316,67 @@ mod tests {
         }
         assert!(shown.contains("\\u{202e}"), "{shown}");
         assert!(shown.ends_with("  | last"), "{shown}");
+    }
+
+    #[test]
+    fn ages_are_short() {
+        let at = |secs| age(Duration::from_secs(secs));
+        assert_eq!(at(0), "0s");
+        assert_eq!(at(59), "59s");
+        assert_eq!(at(60), "1m");
+        assert_eq!(at(3599), "59m");
+        assert_eq!(at(3600), "1h");
+        assert_eq!(at(86_399), "23h");
+        assert_eq!(at(86_400 * 3), "3d");
+    }
+
+    #[test]
+    fn the_table_has_a_header_and_a_row_per_session() {
+        let out = table(&[
+            listed("s1", SessionState::Completed, "/work/repo", "add a test"),
+            listed("s2", SessionState::Interrupted, "/work/other", "fix it"),
+        ]);
+        let lines: Vec<_> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        assert!(lines[0].starts_with("ID") && lines[0].contains("STATE"));
+        assert!(lines[1].contains("s1") && lines[1].contains("completed"));
+        assert!(lines[1].contains("add a test") && lines[1].contains("/work/repo"));
+        assert!(lines[2].contains("interrupted"));
+    }
+
+    #[test]
+    fn text_from_old_sessions_cannot_rewrite_the_screen() {
+        let row = listed(
+            "s1",
+            SessionState::Completed,
+            "/a\u{1b}[31m",
+            "\u{1b}[2Jinnocent\nsecond line",
+        );
+        let out = table(&[row]);
+        assert!(!out.contains('\u{1b}'), "raw escape reached the terminal");
+        assert_eq!(out.lines().count(), 2, "a prompt with a newline is one row");
+        assert!(!out.contains("second line"), "only the first line is shown");
+    }
+
+    #[test]
+    fn long_prompts_are_cut_and_unreadable_logs_say_why() {
+        let long = listed("long", SessionState::Completed, "/a", &"word ".repeat(100));
+        let bad = Listed {
+            id: "bad".into(),
+            modified: SystemTime::now(),
+            summary: Err(SessionError("bad line 1 in /x/bad.jsonl".into())),
+        };
+        let out = table(&[long, bad]);
+        assert!(out.lines().all(|l| l.chars().count() < 200), "{out}");
+        let row = out.lines().find(|l| l.contains("bad")).unwrap();
+        assert!(
+            row.contains("unreadable") && row.contains("bad line 1"),
+            "{row}"
+        );
+    }
+
+    #[test]
+    fn an_empty_listing_says_so() {
+        assert!(table(&[]).contains("no sessions"));
     }
 }

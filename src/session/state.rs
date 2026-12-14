@@ -70,9 +70,44 @@ fn derive(events: &[Event], held: bool) -> SessionState {
     }
 }
 
-pub fn session_state(dir: &Path, id: &str) -> Result<SessionState, SessionError> {
+impl SessionState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::WaitingApproval => "waiting_approval",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
+/// What `forge ps` shows about one session: its state and, from the latest
+/// run, where it started and what it was asked.
+#[derive(Debug)]
+pub struct Summary {
+    pub state: SessionState,
+    pub cwd: Option<String>,
+    pub prompt: Option<String>,
+}
+
+pub fn summarize(dir: &Path, id: &str) -> Result<Summary, SessionError> {
     check_id(id)?;
     // Lock first: a run that finishes in between still shows its `run.end`.
     let held = is_held(dir, id)?;
-    Ok(derive(&read_events(&log_path(dir, id))?, held))
+    let events = read_events(&log_path(dir, id))?;
+    let latest = events.iter().rev().find_map(|e| match &e.payload {
+        EventPayload::RunStart { cwd, input, .. } => Some((cwd.clone(), input.clone())),
+        _ => None,
+    });
+    Ok(Summary {
+        state: derive(&events, held),
+        cwd: latest.as_ref().map(|(cwd, _)| cwd.clone()),
+        prompt: latest.map(|(_, input)| input),
+    })
+}
+
+pub fn session_state(dir: &Path, id: &str) -> Result<SessionState, SessionError> {
+    Ok(summarize(dir, id)?.state)
 }
