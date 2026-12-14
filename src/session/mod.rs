@@ -1,5 +1,6 @@
 //! Where events are recorded (ARCHITECTURE.md section 12).
 
+pub mod repair;
 pub mod state;
 pub mod store;
 
@@ -55,4 +56,15 @@ impl EventLog for MemoryLog {
     fn events(&self) -> &[Event] {
         &self.events
     }
+}
+
+/// Where the latest run was started. `None` for a log with no run yet.
+///
+/// A resumed session applies relative paths to whatever directory it is run
+/// from, so the caller should refuse a directory other than this one.
+pub fn last_cwd(history: &[Event]) -> Option<&str> {
+    history.iter().rev().find_map(|e| match &e.payload {
+        EventPayload::RunStart { cwd, .. } => Some(cwd.as_str()),
+        _ => None,
+    })
 }

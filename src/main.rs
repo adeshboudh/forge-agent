@@ -17,6 +17,7 @@ use forge::agent::runtime::{RunConfig, Runtime};
 use forge::providers::openai_compatible::{META_DEFAULT_MODEL, OpenAiCompatible};
 use forge::security::permissions::PermissionMode;
 use forge::session::store::JsonlSession;
+use forge::session::{EventLog, last_cwd};
 use forge::skills;
 use forge::tools::bash::Bash;
 use forge::tools::edit_file::EditFile;
@@ -47,6 +48,10 @@ struct Cli {
     /// results once 75% of it is used; without it nothing is ever pruned.
     #[arg(long)]
     context_window: Option<u64>,
+    /// Continue an earlier session, by the id forge printed when it started.
+    /// The prompt becomes the next message in that conversation.
+    #[arg(long, value_name = "ID")]
+    resume: Option<String>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -124,7 +129,8 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
     registry.register(Arc::new(TodoWrite))?;
 
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
-    // NAIVE: unique enough for one user. Resume will need ids worth typing.
+    // NAIVE: unique enough for one user, but a long number to copy for `--resume`.
+    // `forge ps` will list them.
     let id = format!(
         "{}-{}",
         jiff::Timestamp::now().as_millisecond(),
@@ -138,7 +144,24 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
     }
 
     let sessions = home.join(".forge-agent/sessions");
-    let mut session = JsonlSession::create(&sessions, &id)?;
+    // A session is run from the directory it started in: its relative paths
+    // and the model's picture of the repo both assume it.
+    let (id, mut session) = match &cli.resume {
+        Some(old) => {
+            let session = JsonlSession::open(&sessions, old)?;
+            if let Some(started) = last_cwd(session.events())
+                && started != workspace.display().to_string()
+            {
+                return Err(format!(
+                    "session {old} was started in {started}; run forge from there to resume it"
+                )
+                .into());
+            }
+            (old.clone(), session)
+        }
+        None => (id.clone(), JsonlSession::create(&sessions, &id)?),
+    };
+    eprintln!("session: {id}");
 
     let instructions = instructions::load(&workspace);
     let mut config = RunConfig::new(model, workspace);

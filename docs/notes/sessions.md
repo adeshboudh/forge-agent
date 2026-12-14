@@ -22,5 +22,13 @@ when resume ships and there are real sessions to protect.
 State comes from the log plus an exclusive `flock` on `<id>.lock`, which the kernel releases however
 the process dies. Neither file was checked for how these two handle concurrent writers.
 
-Still missing: `fsync`, and repairing a history that ends with an unanswered `tool.call`, which
-resume must do before sending it to a provider.
+Resume (`forge --resume <id>`) reopens the log, and every run begins by answering any `tool.call` that
+has no result (`session/repair.rs`), because providers reject such a history. It never reruns the call
+(at-most-once): a call whose approval was pending or declined is reported as not run, any other as
+"may have run, check before repeating". The answer is appended to the log, not patched in when the
+prompt is built, so a replay shows what the model was told. Not checked: how pi or Codex treat a dangling
+call.
+
+A session is refused from any directory other than the one its latest run started in.
+
+Still missing: `fsync`, and a way to list sessions (`forge ps`), so the id printed at start is all there is.

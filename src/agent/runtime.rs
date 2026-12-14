@@ -23,6 +23,7 @@ use crate::providers::provider::{
 use crate::security::permissions::{
     ApprovalRequest, Approver, DenyAll, PermissionDecision, PermissionMode,
 };
+use crate::session::repair::answer_dangling_calls;
 use crate::session::{EventLog, SessionError};
 use crate::tools::dispatcher::{Checked, check, execute};
 use crate::tools::registry::ToolRegistry;
@@ -137,6 +138,11 @@ impl Runtime {
             model: self.config.model.clone(),
         };
         out.emit(0, start).await?;
+        // A log a dead process left behind may end in calls with no result.
+        // Answer them before anything else, so the history is valid to send.
+        for (turn, payload) in answer_dangling_calls(out.log.events()) {
+            out.emit(turn, payload).await?;
+        }
         let recorded = out
             .log
             .events()
