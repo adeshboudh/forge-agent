@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
+use forge::agent::compaction::CompactionConfig;
 use forge::agent::events::StopReason;
 use forge::agent::instructions;
 use forge::agent::runtime::{RunConfig, Runtime};
@@ -42,6 +43,10 @@ struct Cli {
     /// What forge may do without asking.
     #[arg(long, value_enum, default_value_t = Mode::Work)]
     mode: Mode,
+    /// The model's context window in tokens. Turns on pruning of old tool
+    /// results once 75% of it is used; without it nothing is ever pruned.
+    #[arg(long)]
+    context_window: Option<u64>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -140,6 +145,7 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
     config.instructions = instructions;
     config.skill_manifest = skill_manifest;
     config.artifacts_dir = Some(sessions.join(&id).join("artifacts"));
+    config.compaction = cli.context_window.map(CompactionConfig::new);
     config.mode = match cli.mode {
         Mode::Plan => PermissionMode::Plan,
         Mode::Work => PermissionMode::Work,

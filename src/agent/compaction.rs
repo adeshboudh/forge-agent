@@ -29,6 +29,52 @@ pub struct PrunePolicy {
     pub clear_at_least: usize,
 }
 
+/// When and how much to prune. Absent from the run config means never: the
+/// provider does not report its window, so a default would be a guess.
+#[derive(Debug, Clone, Copy)]
+pub struct CompactionConfig {
+    /// The model's context window in tokens.
+    pub context_window: u64,
+    pub policy: PrunePolicy,
+}
+
+impl CompactionConfig {
+    /// NAIVE: the tail (pi's `keepRecentTokens`) and the minimum saving (the
+    /// example in Anthropic's context-editing docs) are borrowed, not tuned.
+    pub fn new(context_window: u64) -> Self {
+        Self {
+            context_window,
+            policy: PrunePolicy {
+                keep_recent_tokens: 20_000,
+                clear_at_least: 5_000,
+            },
+        }
+    }
+
+    /// 75% of the window (section 12.2).
+    fn threshold(&self) -> u64 {
+        self.context_window / 4 * 3
+    }
+}
+
+/// Ids to prune now, or empty. Call before each model request.
+///
+/// The provider reports the size of the request it just served, so the
+/// newest results are not counted: this fires about a turn late. A `usage`
+/// older than the last prune describes a prompt that no longer exists, so it
+/// is ignored, and nothing happens until the next reply brings a fresh one.
+pub fn prune_if_over(history: &[Event], config: &CompactionConfig) -> Vec<String> {
+    let measured = history.iter().rev().find_map(|e| match &e.payload {
+        EventPayload::Usage { input_tokens, .. } => Some(Some(*input_tokens)),
+        EventPayload::ContextPruned { .. } => Some(None),
+        _ => None,
+    });
+    match measured {
+        Some(Some(used)) if used >= config.threshold() => plan_prune(history, &config.policy),
+        _ => Vec::new(),
+    }
+}
+
 /// NAIVE: 4 characters to a token, as pi does. A tokenizer, or the provider's
 /// own `usage` numbers, would be closer.
 fn tokens(payload: &EventPayload) -> usize {

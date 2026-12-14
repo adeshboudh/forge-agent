@@ -11,6 +11,7 @@ use std::time::Instant;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_util::sync::CancellationToken;
 
+use super::compaction::{CompactionConfig, prune_if_over};
 use super::context::build_messages;
 use super::events::{ApprovalChoice, ErrorCategory, Event, EventPayload, StopReason};
 use super::instructions::Instructions;
@@ -42,6 +43,8 @@ pub struct RunConfig {
     pub mode: PermissionMode,
     /// Where full command output is saved. Without it the cut part is lost.
     pub artifacts_dir: Option<PathBuf>,
+    /// `None` sends the whole history however long it grows.
+    pub compaction: Option<CompactionConfig>,
 }
 
 impl RunConfig {
@@ -56,6 +59,7 @@ impl RunConfig {
             skill_manifest: None,
             mode: PermissionMode::default(),
             artifacts_dir: None,
+            compaction: None,
         }
     }
 }
@@ -170,6 +174,15 @@ impl Runtime {
                 break StopReason::MaxTurns;
             }
             turn += 1;
+
+            // Before the reminder: the builder only sends a reminder that is
+            // the last event.
+            if let Some(compaction) = &self.config.compaction {
+                let ids = prune_if_over(out.log.events(), compaction);
+                if !ids.is_empty() {
+                    out.emit(turn, EventPayload::ContextPruned { ids }).await?;
+                }
+            }
 
             let budget = Budget {
                 turns_left: self.config.max_turns - turn + 1,
