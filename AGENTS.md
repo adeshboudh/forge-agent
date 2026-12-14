@@ -95,7 +95,7 @@ Five checkpoints, defined in `docs/ARCHITECTURE.md` §22 and not repeated here: 
 
 **Beyond those:** `docs/notes/roadmap.md`: benchmark harness, crash durability, observability, model router. Backlog only.
 
-Current status: **checkpoint 4 complete, except the `ratatui` view**, which exists only as a design sample (https://claude.ai/artifact/UZ8NQGt3d6ArqfUhHo7Wcc). Built: two-tier compaction, resume, `--detach`, `forge ps`, `forge attach`, `forge cancel`, the PTY tools and an interactive chat (`forge` with no prompt). Next is checkpoint 5.
+Current status: **checkpoint 4 complete, with the `ratatui` view started**: `forge tui` is the fleet view only; attach, PTY and chat panes are still design samples (https://claude.ai/artifact/UZ8NQGt3d6ArqfUhHo7Wcc). Built: two-tier compaction, resume, `--detach`, `forge ps`, `forge attach`, `forge cancel`, the PTY tools and an interactive chat (`forge` with no prompt). Next is checkpoint 5.
 
 ---
 

@@ -183,7 +183,7 @@ pub fn age(since: Duration) -> String {
 
 /// The first line only, safe to print, cut to `max` characters. Session text
 /// came from a model or a file, and a table row must stay one row.
-fn one_line(text: &str, max: usize) -> String {
+pub fn one_line(text: &str, max: usize) -> String {
     let safe: String = clean(text)
         .chars()
         .filter(|c| !reorders_or_hides(*c))

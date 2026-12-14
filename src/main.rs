@@ -7,6 +7,7 @@ mod chat;
 mod detach;
 mod input;
 mod render;
+mod tui;
 
 use std::env;
 use std::io::IsTerminal;
@@ -84,6 +85,8 @@ struct Cli {
 enum Command {
     /// List sessions and what each is doing.
     Ps,
+    /// A live fleet view of every session, with CPU and RAM. Read only.
+    Tui,
     /// Watch a session and answer its approvals. Closing this never stops it.
     Attach {
         /// The id `forge ps` shows.
@@ -126,6 +129,7 @@ async fn main() -> ExitCode {
     // None of these involve the model, so none needs a key.
     match &cli.command {
         Some(Command::Ps) => return ps(),
+        Some(Command::Tui) => return tui(),
         Some(Command::Attach { id }) => return attach(id).await,
         Some(Command::Cancel { id }) => return cancel(id).await,
         None => {}
@@ -258,6 +262,22 @@ fn new_session_id() -> String {
 
 fn sessions_dir(home: &Path) -> PathBuf {
     home.join(".forge-agent/sessions")
+}
+
+fn tui() -> ExitCode {
+    // A full-screen view needs a screen; into a pipe it would write escape codes.
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        eprintln!("forge: tui needs a terminal. For a script, use: forge ps");
+        return ExitCode::from(USAGE);
+    }
+    let result = home_sessions().and_then(|dir| tui::run(&dir).map_err(|e| e.to_string()));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("forge: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn ps() -> ExitCode {
