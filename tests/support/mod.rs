@@ -1,5 +1,8 @@
 //! A tiny HTTP server that replays canned responses and records requests.
 
+#[allow(dead_code, reason = "only the terminal tests use it")]
+pub mod tty;
+
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;

@@ -1,0 +1,596 @@
+//! Watching one session inside the terminal view: its events as they are
+//! written, and a dialog when it asks for approval.
+//!
+//! `Watch` is a model, not a doer. It follows the log, and `on_key` returns an
+//! `Action` for the loop to carry out (send an answer, cancel, go back). That
+//! keeps this file free of sockets, so it can be tested with plain events.
+//!
+//! The log is the only input, so this view sees what `forge attach` sees: whole
+//! messages, not the token stream, because deltas are not durable events
+//! (ARCHITECTURE.md section 12).
+
+use std::path::Path;
+
+use forge::agent::events::{EventPayload, StopReason};
+use forge::session::SessionError;
+use forge::session::follow::Follower;
+use forge::session::state::SessionState;
+use forge::session::store::{check_id, log_path};
+use ratatui::Frame;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect, Size};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Clear, Paragraph};
+
+use crate::attach::keep_latest_run;
+use crate::render::{describe, one_line, preview};
+
+/// The approval dialog has a fixed size, so whether a request fits is a plain
+/// question with a plain answer.
+const DIALOG_WIDTH: u16 = 72;
+const DIALOG_ROWS: usize = 14;
+/// Columns left for the text after the dialog's border and padding.
+const DIALOG_TEXT: usize = DIALOG_WIDTH as usize - 4;
+/// Columns taken by the left label of a transcript row.
+const LABEL: usize = 6;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tone {
+    Agent,
+    You,
+    Tool,
+    Note,
+    Error,
+}
+
+#[derive(Debug)]
+struct Row {
+    tone: Tone,
+    text: String,
+}
+
+#[derive(Debug)]
+struct Question {
+    id: String,
+    tool: String,
+    reason: String,
+    /// Everything the call would do, wrapped to the dialog.
+    body: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    None,
+    Back,
+    Cancel,
+    Answer { id: String, allow: bool },
+}
+
+pub struct Watch {
+    pub id: String,
+    follower: Follower,
+    first_poll: bool,
+    rows: Vec<Row>,
+    /// Open questions. A question is state here, not an action: a decision
+    /// later in the log removes it, so replaying an old, answered one leaves
+    /// nothing open. (`forge attach` needs a memory of answered ids because it
+    /// asks the instant it sees a question; this view only shows what is open.)
+    asking: Vec<Question>,
+    ended: Option<StopReason>,
+    pub state: Option<SessionState>,
+    /// The last thing that went wrong, or was done, for the header.
+    pub notice: Option<String>,
+}
+
+impl Watch {
+    pub fn new(sessions: &Path, id: &str) -> Result<Self, SessionError> {
+        check_id(id)?;
+        let path = log_path(sessions, id);
+        if !path.is_file() {
+            return Err(SessionError(format!("no session {id:?}")));
+        }
+        Ok(Self {
+            id: id.to_owned(),
+            follower: Follower::new(path),
+            first_poll: true,
+            rows: Vec::new(),
+            asking: Vec::new(),
+            ended: None,
+            state: None,
+            notice: None,
+        })
+    }
+
+    pub fn poll(&mut self) -> Result<(), SessionError> {
+        let mut batch = self.follower.poll()?;
+        if std::mem::take(&mut self.first_poll) {
+            keep_latest_run(&mut batch);
+        }
+        for event in &batch {
+            self.apply(&event.payload);
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, payload: &EventPayload) {
+        match payload {
+            EventPayload::UserMessage { text } => self.push(Tone::You, text),
+            EventPayload::AssistantMessage { text, .. } => self.push(Tone::Agent, text),
+            EventPayload::ApprovalRequired {
+                id,
+                tool,
+                args,
+                reason,
+            } => {
+                self.push(Tone::Note, &format!("? {tool} wants to run: {reason}"));
+                self.asking.push(Question {
+                    id: id.clone(),
+                    tool: one_line(tool, 60),
+                    reason: one_line(reason, 200),
+                    body: wrap_all(&preview(args), DIALOG_TEXT),
+                });
+            }
+            EventPayload::ApprovalDecision { id, decision, .. } => {
+                self.asking.retain(|q| &q.id != id);
+                self.push(Tone::Note, &format!("  {decision:?}"));
+            }
+            EventPayload::RunEnd { reason } => {
+                self.ended = Some(*reason);
+                self.asking.clear();
+                self.push(Tone::Note, &format!("run ended: {reason:?}"));
+            }
+            other => {
+                let tone = match other {
+                    EventPayload::ToolCall { .. } => Tone::Tool,
+                    EventPayload::ToolResult { .. } | EventPayload::Error { .. } => Tone::Error,
+                    _ => Tone::Note,
+                };
+                for text in describe(other) {
+                    self.push(tone, &text);
+                }
+            }
+        }
+    }
+
+    /// Text from a model or a tool is untrusted on a screen that interprets
+    /// escape sequences, so it goes through the same filter as `forge ps`.
+    fn push(&mut self, tone: Tone, text: &str) {
+        for line in text.split('\n') {
+            self.rows.push(Row {
+                tone,
+                text: one_line(line, 4000),
+            });
+        }
+    }
+
+    /// The loop calls this once the answer is on its way, so the dialog closes
+    /// now rather than when the log catches up.
+    pub fn answered(&mut self, id: &str) {
+        self.asking.retain(|q| q.id != id);
+    }
+
+    /// Whether the first question can be read in full on this screen. A person
+    /// must not approve what they cannot see (the CLI prints args in full for
+    /// the same reason), so a request that does not fit can only be denied.
+    fn fits(&self, screen: Size) -> bool {
+        self.asking.first().is_some_and(|q| {
+            q.body.len() <= DIALOG_ROWS
+                && screen.width >= DIALOG_WIDTH + 2
+                && screen.height as usize >= DIALOG_ROWS + 8
+        })
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent, screen: Size) -> Action {
+        let ctrl_c =
+            key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            // Leaving never stops the session, even with a question open: it
+            // waits, and anyone can answer it later.
+            KeyCode::Char('q') | KeyCode::Esc => Action::Back,
+            _ if ctrl_c => Action::Back,
+            KeyCode::F(4) => Action::Cancel,
+            KeyCode::Char('y') if self.fits(screen) => Action::Answer {
+                id: self.asking[0].id.clone(),
+                allow: true,
+            },
+            // Deny is always available, and is the default the dialog shows.
+            KeyCode::Char('n') if !self.asking.is_empty() => Action::Answer {
+                id: self.asking[0].id.clone(),
+                allow: false,
+            },
+            _ => Action::None,
+        }
+    }
+}
+
+/// Character chunks, not words, and by `char` count, not display width.
+/// NAIVE: a double-width character (CJK, emoji) overruns its row by a cell.
+/// A width-aware wrap (the `unicode-width` crate) replaces this.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let text = text.replace('\t', "    ");
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return vec![String::new()];
+    }
+    chars
+        .chunks(width.max(1))
+        .map(|chunk| chunk.iter().collect())
+        .collect()
+}
+
+fn wrap_all(text: &str, width: usize) -> Vec<String> {
+    text.split('\n')
+        // `preview` escapes what it can, but argument *names* are the model's.
+        .flat_map(|line| wrap(&one_line(line, 4000), width))
+        .collect()
+}
+
+fn tone_style(tone: Tone) -> Style {
+    let color = match tone {
+        Tone::Agent => Color::Reset,
+        Tone::You => Color::Cyan,
+        Tone::Tool => Color::LightBlue,
+        Tone::Note => Color::Magenta,
+        Tone::Error => Color::Red,
+    };
+    Style::new().fg(color)
+}
+
+fn label(tone: Tone) -> &'static str {
+    match tone {
+        Tone::You => "you",
+        Tone::Agent => "forge",
+        _ => "",
+    }
+}
+
+/// The last `height` screen rows of the transcript, built from the end so a
+/// long log costs the same as a short one.
+fn tail(rows: &[Row], width: usize, height: usize) -> Vec<Line<'static>> {
+    let text_width = width.saturating_sub(LABEL).max(1);
+    let mut out: Vec<Line<'static>> = Vec::new();
+    for row in rows.iter().rev() {
+        let pieces = wrap(&row.text, text_width);
+        for (i, piece) in pieces.into_iter().enumerate().rev() {
+            let tag = if i == 0 { label(row.tone) } else { "" };
+            out.push(Line::from(vec![
+                Span::styled(
+                    format!("{tag:<LABEL$}"),
+                    tone_style(row.tone).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(piece, tone_style(row.tone)),
+            ]));
+        }
+        if out.len() >= height {
+            break;
+        }
+    }
+    out.reverse();
+    let skip = out.len().saturating_sub(height);
+    out.split_off(skip)
+}
+
+pub fn draw(frame: &mut Frame, area: Rect, watch: &Watch) {
+    let [header, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    draw_header(frame, header, watch);
+
+    let block = Block::bordered().title("Events");
+    let inner = block.inner(body);
+    frame.render_widget(block, body);
+    let lines = tail(&watch.rows, inner.width as usize, inner.height as usize);
+    frame.render_widget(Paragraph::new(lines), inner);
+
+    if let Some(question) = watch.asking.first() {
+        draw_dialog(frame, area, watch, question);
+    }
+}
+
+fn draw_header(frame: &mut Frame, area: Rect, watch: &Watch) {
+    let dim = Style::new().fg(Color::DarkGray);
+    let left = Line::from(vec![
+        Span::styled(
+            "forge",
+            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" · watching ", dim),
+        Span::raw(one_line(&watch.id, 40)),
+    ]);
+    let (text, color) = match (watch.ended, watch.state) {
+        (Some(reason), _) => (format!("ended: {reason:?}"), Color::DarkGray),
+        (None, Some(SessionState::Interrupted)) => (
+            "interrupted: nothing is running it".to_owned(),
+            Color::Yellow,
+        ),
+        (None, Some(SessionState::WaitingApproval)) => {
+            ("waiting approval".to_owned(), Color::Yellow)
+        }
+        (None, Some(state)) => (state.label().to_owned(), Color::Green),
+        (None, None) => (String::new(), Color::Reset),
+    };
+    let mut right = vec![Span::styled(text, Style::new().fg(color))];
+    if let Some(notice) = &watch.notice {
+        right.push(Span::styled(" · ", dim));
+        right.push(Span::styled(
+            one_line(notice, 60),
+            Style::new().fg(Color::Yellow),
+        ));
+    }
+    frame.render_widget(Paragraph::new(left), area);
+    frame.render_widget(
+        Paragraph::new(Line::from(right)).alignment(Alignment::Right),
+        area,
+    );
+}
+
+fn draw_dialog(frame: &mut Frame, area: Rect, watch: &Watch, question: &Question) {
+    let fits = watch.fits(frame.area().as_size());
+    let body_rows = if fits { question.body.len() } else { 2 };
+    let height = (body_rows + 6) as u16;
+    let width = DIALOG_WIDTH.min(area.width);
+    let dialog = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height: height.min(area.height),
+    };
+    let key = Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                question.tool.clone(),
+                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" wants to run: "),
+            Span::styled(question.reason.clone(), Style::new().fg(Color::Yellow)),
+        ]),
+        Line::raw(""),
+    ];
+    if fits {
+        lines.extend(question.body.iter().cloned().map(Line::raw));
+    } else {
+        lines.push(Line::raw(
+            "It does not fit on this screen, so it can only be denied.",
+        ));
+        lines.push(Line::raw(format!(
+            "Read it with: forge attach {}",
+            one_line(&watch.id, 40)
+        )));
+    }
+    lines.push(Line::raw(""));
+    let mut choices = Vec::new();
+    if fits {
+        choices.push(Span::styled(" y ", key));
+        choices.push(Span::raw(" allow   "));
+    }
+    choices.push(Span::styled(" n ", key));
+    choices.push(Span::raw(" deny (default)"));
+    lines.push(Line::from(choices));
+
+    frame.render_widget(Clear, dialog);
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::bordered()
+                .title("Approval")
+                .border_style(Style::new().fg(Color::Yellow)),
+        ),
+        dialog,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::text;
+    use forge::agent::events::{ApprovalChoice, Event};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use serde_json::json;
+
+    fn watch() -> Watch {
+        Watch {
+            id: "1111-1".into(),
+            follower: Follower::new("/nonexistent".into()),
+            first_poll: false,
+            rows: Vec::new(),
+            asking: Vec::new(),
+            ended: None,
+            state: None,
+            notice: None,
+        }
+    }
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    const BIG: Size = Size {
+        width: 100,
+        height: 30,
+    };
+
+    fn require(w: &mut Watch, id: &str, args: serde_json::Value) {
+        w.apply(&EventPayload::ApprovalRequired {
+            id: id.into(),
+            tool: "bash".into(),
+            args,
+            reason: "can run anything".into(),
+        });
+    }
+
+    fn screen(w: &Watch, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| draw(f, f.area(), w)).unwrap();
+        text(terminal.backend().buffer())
+    }
+
+    #[test]
+    fn y_allows_and_n_denies_the_open_question() {
+        let mut w = watch();
+        require(&mut w, "c1", json!({"command": "make"}));
+        assert_eq!(
+            w.on_key(press(KeyCode::Char('y')), BIG),
+            Action::Answer {
+                id: "c1".into(),
+                allow: true
+            }
+        );
+        assert_eq!(
+            w.on_key(press(KeyCode::Char('n')), BIG),
+            Action::Answer {
+                id: "c1".into(),
+                allow: false
+            }
+        );
+    }
+
+    #[test]
+    fn with_no_question_open_y_and_n_do_nothing() {
+        let mut w = watch();
+        assert_eq!(w.on_key(press(KeyCode::Char('y')), BIG), Action::None);
+        assert_eq!(w.on_key(press(KeyCode::Char('n')), BIG), Action::None);
+    }
+
+    #[test]
+    fn a_request_too_long_to_read_can_only_be_denied() {
+        let mut w = watch();
+        require(&mut w, "c1", json!({"content": "line\n".repeat(40)}));
+        assert_eq!(w.on_key(press(KeyCode::Char('y')), BIG), Action::None);
+        assert_eq!(
+            w.on_key(press(KeyCode::Char('n')), BIG),
+            Action::Answer {
+                id: "c1".into(),
+                allow: false
+            }
+        );
+        let shown = screen(&w, 100, 30);
+        assert!(shown.contains("can only be denied"));
+        assert!(
+            !shown.contains(" y "),
+            "no allow button when it cannot be allowed"
+        );
+    }
+
+    #[test]
+    fn a_screen_too_small_for_the_dialog_cannot_allow() {
+        let mut w = watch();
+        require(&mut w, "c1", json!({"command": "make"}));
+        let small = Size {
+            width: 60,
+            height: 12,
+        };
+        assert_eq!(w.on_key(press(KeyCode::Char('y')), small), Action::None);
+    }
+
+    #[test]
+    fn leaving_and_cancelling_are_different_keys() {
+        let mut w = watch();
+        require(&mut w, "c1", json!({"command": "make"}));
+        assert_eq!(w.on_key(press(KeyCode::Char('q')), BIG), Action::Back);
+        assert_eq!(w.on_key(press(KeyCode::Esc), BIG), Action::Back);
+        assert_eq!(
+            w.on_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                BIG
+            ),
+            Action::Back
+        );
+        assert_eq!(w.on_key(press(KeyCode::F(4)), BIG), Action::Cancel);
+    }
+
+    #[test]
+    fn a_decision_in_the_log_closes_the_dialog_even_if_someone_else_made_it() {
+        let mut w = watch();
+        require(&mut w, "c1", json!({"command": "make"}));
+        w.apply(&EventPayload::ApprovalDecision {
+            id: "c1".into(),
+            decision: ApprovalChoice::Allow,
+            remembered: false,
+        });
+        assert!(w.asking.is_empty());
+    }
+
+    #[test]
+    fn a_question_answered_earlier_in_the_log_is_never_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = |payload: EventPayload, seq: u64| {
+            serde_json::to_string(&Event {
+                seq,
+                ts: "2026-12-14T10:00:00Z".into(),
+                turn: 1,
+                payload,
+            })
+            .unwrap()
+        };
+        let text = [
+            log(
+                EventPayload::RunStart {
+                    input: "go".into(),
+                    cwd: "/w".into(),
+                    provider: "p".into(),
+                    model: "m".into(),
+                },
+                0,
+            ),
+            log(
+                EventPayload::ApprovalRequired {
+                    id: "c1".into(),
+                    tool: "bash".into(),
+                    args: json!({}),
+                    reason: "r".into(),
+                },
+                1,
+            ),
+            log(
+                EventPayload::ApprovalDecision {
+                    id: "c1".into(),
+                    decision: ApprovalChoice::Deny,
+                    remembered: false,
+                },
+                2,
+            ),
+        ]
+        .join("\n");
+        std::fs::write(dir.path().join("s1.jsonl"), text + "\n").unwrap();
+        let mut w = Watch::new(dir.path(), "s1").unwrap();
+        w.poll().unwrap();
+        assert!(w.asking.is_empty());
+    }
+
+    #[test]
+    fn the_transcript_shows_the_newest_rows_and_wraps_long_ones() {
+        let mut w = watch();
+        for i in 0..30 {
+            w.push(Tone::Tool, &format!("> call {i}"));
+        }
+        w.push(Tone::Agent, &"word ".repeat(30));
+        let shown = screen(&w, 60, 10);
+        assert!(shown.contains("> call 29"));
+        assert!(!shown.contains("> call 0"), "older rows scrolled off");
+        assert!(
+            shown.contains("forge"),
+            "the label is on the first row of a message"
+        );
+    }
+
+    #[test]
+    fn model_text_cannot_inject_terminal_control_sequences() {
+        let mut w = watch();
+        w.push(Tone::Agent, "\u{1b}[2Jhi\u{202e}");
+        // An argument name is the model's too.
+        require(&mut w, "c1", json!({"\u{1b}[31mname": "x"}));
+        let shown = screen(&w, 100, 30);
+        assert!(!shown.contains('\u{1b}') && !shown.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn the_dialog_shows_everything_that_will_run() {
+        let mut w = watch();
+        require(&mut w, "c1", json!({"command": "rm -rf build && make"}));
+        let shown = screen(&w, 100, 30);
+        println!("{shown}");
+        assert!(shown.contains("bash wants to run: can run anything"));
+        assert!(shown.contains("rm -rf build && make"));
+        assert!(shown.contains("deny (default)"));
+    }
+}

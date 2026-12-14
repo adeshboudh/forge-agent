@@ -1,98 +1,491 @@
 //! `forge tui`: the terminal view over the session logs.
 //!
-//! It is a reader. It starts nothing and owns no session; closing it changes
-//! nothing about any run (the CLI is not the agent, ARCHITECTURE.md section 16).
+//! It is a viewer and a remote control, never the agent. The sessions run in
+//! their own processes; this reads their logs and, when asked, sends an
+//! approval or a cancel over the control socket. Closing it changes nothing
+//! about any run (the CLI is not the agent, ARCHITECTURE.md section 16).
 //!
-//! The loop is blocking, not async: the only work is reading files and waiting
-//! for a key, and `event::poll` already waits with a timeout.
+//! The loop is blocking, not async: the work is reading files and waiting for
+//! a key, and `event::poll` already waits with a timeout. The one async call,
+//! sending a request to a session, goes through the runtime's `Handle`; that
+//! is why `run` must be called from `spawn_blocking`, not from the runtime's
+//! own thread (which `block_on` would deadlock).
 
 mod fleet;
 mod metrics;
+mod status;
+mod watch;
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+use forge::session::control::{Request, send};
 use forge::session::list::list;
+use forge::session::state::session_state;
 use ratatui::DefaultTerminal;
+use ratatui::Frame;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout, Size};
+use tokio::runtime::Handle;
 
 use fleet::View;
+use metrics::{Reading, Sampler};
+use watch::{Action, Watch};
 
-/// How often the list and the load are re-read.
+/// How often the session list, the session's state and the load are re-read.
 /// NAIVE: `list` reads every log in full each time. A session index, or
 /// watching the files for changes, replaces this when the list gets long.
 const REFRESH: Duration = Duration::from_secs(1);
+/// How often a watched session's log is followed. Matches `forge attach`.
+const FOLLOW: Duration = Duration::from_millis(100);
+/// A session that does not answer must not freeze the screen.
+const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// `init` switches to the alternate screen and raw mode, and installs a panic
 /// hook that undoes both, so a crash does not leave the shell unusable.
-pub fn run(sessions: &Path) -> io::Result<()> {
+pub fn run(sessions: &Path, runtime: Handle) -> io::Result<()> {
     let mut terminal = ratatui::init();
-    let result = event_loop(&mut terminal, sessions);
+    let result = event_loop(&mut terminal, App::new(sessions, runtime));
     ratatui::restore();
     result
 }
 
-fn event_loop(terminal: &mut DefaultTerminal, sessions: &Path) -> io::Result<()> {
-    let mut view = View::default();
-    let mut sampler = metrics::Sampler::default();
-    let mut next_refresh = Instant::now();
-    loop {
-        if Instant::now() >= next_refresh {
-            view.refresh(list(sessions).map_err(|e| e.to_string()), sampler.sample());
-            next_refresh = Instant::now() + REFRESH;
+enum Screen {
+    Fleet,
+    Watch(Box<Watch>),
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum Flow {
+    Continue,
+    Quit,
+}
+
+struct App {
+    sessions: PathBuf,
+    runtime: Handle,
+    fleet: View,
+    screen: Screen,
+    reading: Reading,
+    sampler: Sampler,
+    next_refresh: Instant,
+}
+
+impl App {
+    fn new(sessions: &Path, runtime: Handle) -> Self {
+        Self {
+            sessions: sessions.to_owned(),
+            runtime,
+            fleet: View::default(),
+            screen: Screen::Fleet,
+            reading: Reading::default(),
+            sampler: Sampler::default(),
+            next_refresh: Instant::now(),
         }
-        terminal.draw(|frame| fleet::draw(frame, &view, SystemTime::now()))?;
-        // Wakes on a key, a resize, or when the next refresh is due.
-        if event::poll(next_refresh.saturating_duration_since(Instant::now()))?
+    }
+
+    /// Everything that happens without a key: follow the log, and once a
+    /// second re-read the list (or the watched session's state) and the load.
+    fn tick(&mut self) {
+        if let Screen::Watch(watch) = &mut self.screen
+            && let Err(error) = watch.poll()
+        {
+            watch.notice = Some(error.to_string());
+        }
+        if Instant::now() < self.next_refresh {
+            return;
+        }
+        self.next_refresh = Instant::now() + REFRESH;
+        self.reading = self.sampler.sample();
+        match &mut self.screen {
+            Screen::Fleet => self
+                .fleet
+                .refresh(list(&self.sessions).map_err(|e| e.to_string())),
+            Screen::Watch(watch) => watch.state = session_state(&self.sessions, &watch.id).ok(),
+        }
+    }
+
+    /// How long the loop may sleep waiting for a key.
+    fn wait(&self) -> Duration {
+        let until_refresh = self.next_refresh.saturating_duration_since(Instant::now());
+        match self.screen {
+            Screen::Fleet => until_refresh,
+            Screen::Watch(_) => until_refresh.min(FOLLOW),
+        }
+    }
+
+    fn draw(&self, frame: &mut Frame) {
+        let [body, bar] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
+        let keys: &[(&str, &str)] = match &self.screen {
+            Screen::Fleet => {
+                fleet::draw(frame, body, &self.fleet, SystemTime::now());
+                &[("Enter", "watch"), ("j/k", "select"), ("q", "quit")]
+            }
+            Screen::Watch(watch) => {
+                watch::draw(frame, body, watch);
+                &[("y/n", "answer"), ("F4", "cancel session"), ("q", "back")]
+            }
+        };
+        status::draw(frame, bar, keys, &self.reading);
+    }
+
+    fn on_key(&mut self, key: KeyEvent, screen: Size) -> Flow {
+        let action = match &mut self.screen {
+            Screen::Fleet => return self.on_fleet_key(key),
+            Screen::Watch(watch) => watch.on_key(key, screen),
+        };
+        match action {
+            Action::None => {}
+            Action::Back => {
+                self.screen = Screen::Fleet;
+                // Show the list as it is now, not as it was a second ago.
+                self.next_refresh = Instant::now();
+            }
+            Action::Cancel => {
+                let result = self.send(Request::Cancel);
+                self.note(result.map(|()| "cancel sent".to_owned()));
+            }
+            Action::Answer { id, allow } => {
+                let result = self.send(Request::Approve {
+                    id: id.clone(),
+                    allow,
+                });
+                if let (Ok(()), Screen::Watch(watch)) = (&result, &mut self.screen) {
+                    watch.answered(&id);
+                }
+                self.note(result.map(|()| String::new()));
+            }
+        }
+        Flow::Continue
+    }
+
+    fn on_fleet_key(&mut self, key: KeyEvent) -> Flow {
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => return Flow::Quit,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return Flow::Quit;
+            }
+            KeyCode::Char('j') | KeyCode::Down => self.fleet.move_selection(1),
+            KeyCode::Char('k') | KeyCode::Up => self.fleet.move_selection(-1),
+            KeyCode::Enter => self.open(),
+            _ => {}
+        }
+        Flow::Continue
+    }
+
+    fn open(&mut self) {
+        let Some(id) = self.fleet.selected_id().map(str::to_owned) else {
+            return;
+        };
+        match Watch::new(&self.sessions, &id) {
+            Ok(watch) => self.screen = Screen::Watch(Box::new(watch)),
+            Err(error) => self.fleet.fail(error.to_string()),
+        }
+    }
+
+    /// The control socket client is async; this thread is not. `block_on` is
+    /// allowed here because `run` is on a blocking thread, not a runtime one.
+    fn send(&self, request: Request) -> Result<(), String> {
+        let Screen::Watch(watch) = &self.screen else {
+            return Err("no session open".into());
+        };
+        // Built inside the async block: `timeout` needs a runtime to exist
+        // when it is created, not only when it is polled.
+        let sending = async {
+            tokio::time::timeout(SEND_TIMEOUT, send(&self.sessions, &watch.id, &request)).await
+        };
+        match self.runtime.block_on(sending) {
+            Ok(result) => result.map_err(|e| e.to_string()),
+            Err(_) => Err("the session did not answer".into()),
+        }
+    }
+
+    fn note(&mut self, result: Result<String, String>) {
+        if let Screen::Watch(watch) = &mut self.screen {
+            watch.notice = Some(result.unwrap_or_else(|error| error)).filter(|n| !n.is_empty());
+        }
+    }
+}
+
+fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
+    loop {
+        app.tick();
+        terminal.draw(|frame| app.draw(frame))?;
+        // Wakes on a key, a resize, or when something is due.
+        if event::poll(app.wait())?
             && let Event::Key(key) = event::read()?
             && key.kind == KeyEventKind::Press
-            && !on_key(&mut view, key)
+            && app.on_key(key, terminal.size()?) == Flow::Quit
         {
             return Ok(());
         }
     }
 }
 
-/// False means quit. Raw mode turns off the terminal's own Ctrl-C handling, so
-/// Ctrl-C arrives here as a key like any other and must be handled.
-fn on_key(view: &mut View, key: KeyEvent) -> bool {
-    match key.code {
-        KeyCode::Char('q') | KeyCode::Esc => return false,
-        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return false,
-        KeyCode::Char('j') | KeyCode::Down => view.move_selection(1),
-        KeyCode::Char('k') | KeyCode::Up => view.move_selection(-1),
-        _ => {}
-    }
-    true
+/// A screen as plain text, one string per row, for tests to look at.
+#[cfg(test)]
+pub(crate) fn text(buffer: &ratatui::buffer::Buffer) -> String {
+    (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use forge::agent::events::{ApprovalChoice, Event as LogEvent, EventPayload};
+    use forge::security::permissions::{ApprovalRequest, Approver};
+    use forge::session::control::serve;
+    use metrics::Ram;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
 
-    fn press(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
-        KeyEvent::new(code, modifiers)
+    const SCREEN: Size = Size {
+        width: 100,
+        height: 30,
+    };
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn render(app: &App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(SCREEN.width, SCREEN.height)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        text(terminal.backend().buffer())
+    }
+
+    /// A session log that is waiting on one approval, written like the real one.
+    fn waiting_log(dir: &Path, id: &str) {
+        let line = |seq, payload| {
+            serde_json::to_string(&LogEvent {
+                seq,
+                ts: "2026-12-14T10:00:00Z".into(),
+                turn: 1,
+                payload,
+            })
+            .unwrap()
+        };
+        let text = [
+            line(
+                0,
+                EventPayload::RunStart {
+                    input: "build it".into(),
+                    cwd: "/w".into(),
+                    provider: "p".into(),
+                    model: "m".into(),
+                },
+            ),
+            line(
+                1,
+                EventPayload::UserMessage {
+                    text: "build it".into(),
+                },
+            ),
+            line(
+                2,
+                EventPayload::ApprovalRequired {
+                    id: "call-1".into(),
+                    tool: "bash".into(),
+                    args: json!({"command": "make"}),
+                    reason: "runs a command".into(),
+                },
+            ),
+        ]
+        .join("\n");
+        std::fs::write(dir.join(format!("{id}.jsonl")), text + "\n").unwrap();
+    }
+
+    fn watching(dir: &Path, rt: &tokio::runtime::Runtime) -> App {
+        waiting_log(dir, "s1");
+        let mut app = App::new(dir, rt.handle().clone());
+        app.tick();
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        app.tick();
+        app
     }
 
     #[test]
-    fn q_escape_and_ctrl_c_quit() {
-        let mut view = View::default();
+    fn the_status_bar_shows_cpu_and_ram_on_every_screen() {
+        let rt = runtime();
+        let mut app = App::new(Path::new("/nonexistent"), rt.handle().clone());
+        app.reading = Reading {
+            cpu_percent: Some(12),
+            ram: Some(Ram {
+                used_kb: 6_000_000,
+                total_kb: 16_000_000,
+            }),
+        };
+        let shown = render(&app);
+        println!("{shown}");
+        assert!(shown.contains("cpu 12%  ram 5.7/15.3G"));
+        assert!(shown.contains(" Enter  watch"));
+
+        app.reading = Reading::default();
+        assert!(
+            render(&app).contains("cpu --  ram --"),
+            "unread is dashes, not zero"
+        );
+    }
+
+    #[test]
+    fn enter_watches_the_selected_session_and_q_comes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let mut app = watching(dir.path(), &rt);
+        let shown = render(&app);
+        println!("{shown}");
+        assert!(shown.contains("watching s1"));
+        assert!(shown.contains("you   build it"));
+        assert!(shown.contains("bash wants to run: runs a command"));
+        assert!(shown.contains("make"), "the dialog shows the command");
+        assert!(shown.contains("cpu "), "the bar is still there");
+
+        assert_eq!(
+            app.on_key(press(KeyCode::Char('q')), SCREEN),
+            Flow::Continue
+        );
+        assert!(matches!(app.screen, Screen::Fleet));
+    }
+
+    #[test]
+    fn y_sends_an_allow_that_the_waiting_session_receives() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let (_server, approver) = rt
+            .block_on(async { serve(dir.path(), "s1", CancellationToken::new()) })
+            .unwrap();
+        let waiting = rt.spawn(async move {
+            approver
+                .ask(ApprovalRequest {
+                    id: "call-1".into(),
+                    tool: "bash".into(),
+                    args: json!({"command": "make"}),
+                    reason: "runs a command".into(),
+                })
+                .await
+        });
+        let mut app = watching(dir.path(), &rt);
+
+        app.on_key(press(KeyCode::Char('y')), SCREEN);
+
+        assert_eq!(rt.block_on(waiting).unwrap(), ApprovalChoice::Allow);
+        let Screen::Watch(watch) = &app.screen else {
+            panic!("left the watch")
+        };
+        assert!(watch.notice.is_none(), "{:?}", watch.notice);
+        assert!(
+            !render(&app).contains("deny (default)"),
+            "the dialog closed"
+        );
+    }
+
+    #[test]
+    fn n_sends_a_deny() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let (_server, approver) = rt
+            .block_on(async { serve(dir.path(), "s1", CancellationToken::new()) })
+            .unwrap();
+        let waiting = rt.spawn(async move {
+            approver
+                .ask(ApprovalRequest {
+                    id: "call-1".into(),
+                    tool: "bash".into(),
+                    args: json!({}),
+                    reason: "r".into(),
+                })
+                .await
+        });
+        let mut app = watching(dir.path(), &rt);
+        app.on_key(press(KeyCode::Char('n')), SCREEN);
+        assert_eq!(rt.block_on(waiting).unwrap(), ApprovalChoice::Deny);
+    }
+
+    #[test]
+    fn f4_cancels_the_session_and_q_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let cancel = CancellationToken::new();
+        let (_server, _approver) = rt
+            .block_on(async { serve(dir.path(), "s1", cancel.clone()) })
+            .unwrap();
+        let mut app = watching(dir.path(), &rt);
+
+        app.on_key(press(KeyCode::Char('q')), SCREEN);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!cancel.is_cancelled(), "leaving must not stop the session");
+
+        let mut app = watching(dir.path(), &rt);
+        app.on_key(press(KeyCode::F(4)), SCREEN);
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), cancel.cancelled())
+                .await
+                .expect("the cancel never arrived");
+        });
+    }
+
+    #[test]
+    fn an_answer_that_cannot_be_delivered_keeps_the_question_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        // No socket: the session is not running.
+        let mut app = watching(dir.path(), &rt);
+        app.on_key(press(KeyCode::Char('y')), SCREEN);
+        let shown = render(&app);
+        assert!(shown.contains("is not running"), "{shown}");
+        assert!(
+            shown.contains("deny (default)"),
+            "the question must stay open"
+        );
+    }
+
+    #[test]
+    fn q_esc_and_ctrl_c_quit_from_the_fleet_and_c_alone_does_not() {
+        let rt = runtime();
+        let mut app = App::new(Path::new("/nonexistent"), rt.handle().clone());
         for key in [
-            press(KeyCode::Char('q'), KeyModifiers::NONE),
-            press(KeyCode::Esc, KeyModifiers::NONE),
-            press(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            press(KeyCode::Char('q')),
+            press(KeyCode::Esc),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
         ] {
-            assert!(!on_key(&mut view, key), "{key:?}");
+            assert_eq!(app.on_key(key, SCREEN), Flow::Quit, "{key:?}");
         }
+        assert_eq!(
+            app.on_key(press(KeyCode::Char('c')), SCREEN),
+            Flow::Continue
+        );
     }
 
     #[test]
-    fn a_plain_c_does_not_quit() {
-        let mut view = View::default();
-        assert!(on_key(
-            &mut view,
-            press(KeyCode::Char('c'), KeyModifiers::NONE)
-        ));
+    fn opening_a_session_whose_log_vanished_says_so_and_stays_on_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        waiting_log(dir.path(), "s1");
+        let mut app = App::new(dir.path(), rt.handle().clone());
+        app.tick();
+        std::fs::remove_file(dir.path().join("s1.jsonl")).unwrap();
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        assert!(matches!(app.screen, Screen::Fleet));
+        assert!(render(&app).contains("no session"));
     }
 }

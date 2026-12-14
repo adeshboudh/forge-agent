@@ -4,106 +4,19 @@
 
 mod support;
 
-use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::{Value, json};
+use support::tty::Tty;
 
-/// A running `forge` and its terminal.
-struct Tty {
-    writer: Box<dyn Write + Send>,
-    seen: Arc<Mutex<String>>,
-    child: Box<dyn Child + Send + Sync>,
-    _master: Box<dyn MasterPty + Send>,
-}
-
-impl Tty {
-    fn forge(home: &Path, url: &str, args: &[&str]) -> Self {
-        let pair = native_pty_system()
-            .openpty(PtySize {
-                rows: 24,
-                cols: 100,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .unwrap();
-        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_forge"));
-        command.args(args);
-        command.cwd(home);
-        command.env_clear();
-        command.env("HOME", home);
-        command.env("FORGE_BASE_URL", url);
-        command.env("MODEL_API_KEY", "k");
-        command.env("PATH", std::env::var_os("PATH").unwrap_or_default());
-        let child = pair.slave.spawn_command(command).unwrap();
-        drop(pair.slave);
-
-        let seen = Arc::new(Mutex::new(String::new()));
-        let mut reader = pair.master.try_clone_reader().unwrap();
-        let sink = seen.clone();
-        std::thread::spawn(move || {
-            let mut chunk = [0u8; 4096];
-            while let Ok(n) = reader.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                sink.lock()
-                    .unwrap()
-                    .push_str(&String::from_utf8_lossy(&chunk[..n]));
-            }
-        });
-        Self {
-            writer: pair.master.take_writer().unwrap(),
-            seen,
-            child,
-            _master: pair.master,
-        }
-    }
-
-    fn send(&mut self, bytes: &[u8]) {
-        self.writer.write_all(bytes).unwrap();
-        self.writer.flush().unwrap();
-    }
-
-    fn line(&mut self, text: &str) {
-        self.send(format!("{text}\n").as_bytes());
-    }
-
-    fn screen(&self) -> String {
-        self.seen.lock().unwrap().clone()
-    }
-
-    /// Wait for `needle` to appear after the first `from` bytes of output.
-    async fn wait_after(&self, from: usize, needle: &str) {
-        for _ in 0..300 {
-            if self
-                .screen()
-                .get(from..)
-                .is_some_and(|s| s.contains(needle))
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("never saw {needle:?} in:\n{}", self.screen());
-    }
-
-    async fn wait_for(&self, needle: &str) {
-        self.wait_after(0, needle).await;
-    }
-
-    async fn exit_code(&mut self) -> u32 {
-        for _ in 0..300 {
-            if let Ok(Some(status)) = self.child.try_wait() {
-                return status.exit_code();
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("forge did not exit:\n{}", self.screen());
-    }
+/// The chat against a mock model: the one place a model URL goes in.
+fn forge_chat(home: &Path, url: &str, args: &[&str]) -> Tty {
+    Tty::forge(
+        home,
+        &[("FORGE_BASE_URL", url), ("MODEL_API_KEY", "k")],
+        args,
+    )
 }
 
 fn answer(text: &str) -> (u16, String) {
@@ -144,7 +57,7 @@ fn run_starts(home: &Path) -> usize {
 async fn each_line_is_a_turn_of_one_conversation() {
     let home = tempfile::tempdir().unwrap();
     let mock = support::serve(vec![answer("ANSWER-ONE"), answer("ANSWER-TWO")]).await;
-    let mut tty = Tty::forge(home.path(), &mock.url, &[]);
+    let mut tty = forge_chat(home.path(), &mock.url, &[]);
 
     tty.wait_for("> ").await;
     tty.line("first question");
@@ -176,7 +89,7 @@ async fn each_line_is_a_turn_of_one_conversation() {
 async fn an_approval_is_answered_at_the_same_prompt() {
     let home = tempfile::tempdir().unwrap();
     let mock = support::serve(vec![runs("touch ran-marker"), answer("DONE-ANSWER")]).await;
-    let mut tty = Tty::forge(home.path(), &mock.url, &[]);
+    let mut tty = forge_chat(home.path(), &mock.url, &[]);
 
     tty.wait_for("> ").await;
     tty.line("please run it");
@@ -197,7 +110,7 @@ async fn an_approval_is_answered_at_the_same_prompt() {
 async fn ctrl_c_stops_the_run_and_the_next_line_is_not_swallowed() {
     let home = tempfile::tempdir().unwrap();
     let mock = support::serve(vec![runs("touch ran-marker"), answer("AFTER-ANSWER")]).await;
-    let mut tty = Tty::forge(home.path(), &mock.url, &[]);
+    let mut tty = forge_chat(home.path(), &mock.url, &[]);
 
     tty.wait_for("> ").await;
     tty.line("please run it");
@@ -226,7 +139,7 @@ async fn ctrl_c_stops_the_run_and_the_next_line_is_not_swallowed() {
 async fn ctrl_d_leaves() {
     let home = tempfile::tempdir().unwrap();
     let mock = support::serve(vec![]).await;
-    let mut tty = Tty::forge(home.path(), &mock.url, &[]);
+    let mut tty = forge_chat(home.path(), &mock.url, &[]);
     tty.wait_for("> ").await;
     tty.send(&[0x04]);
     assert_eq!(tty.exit_code().await, 0);
@@ -236,7 +149,7 @@ async fn ctrl_d_leaves() {
 async fn ctrl_c_at_the_prompt_leaves() {
     let home = tempfile::tempdir().unwrap();
     let mock = support::serve(vec![]).await;
-    let mut tty = Tty::forge(home.path(), &mock.url, &[]);
+    let mut tty = forge_chat(home.path(), &mock.url, &[]);
     tty.wait_for("> ").await;
     tty.send(&[0x03]);
     assert_eq!(tty.exit_code().await, 0);
@@ -246,7 +159,7 @@ async fn ctrl_c_at_the_prompt_leaves() {
 async fn resume_without_a_prompt_continues_that_session() {
     let home = tempfile::tempdir().unwrap();
     let first = support::serve(vec![answer("EARLIER-ANSWER")]).await;
-    let mut tty = Tty::forge(home.path(), &first.url, &["--detach", "earlier question"]);
+    let mut tty = forge_chat(home.path(), &first.url, &["--detach", "earlier question"]);
     assert_eq!(tty.exit_code().await, 0);
     let id = tty
         .screen()
@@ -272,7 +185,7 @@ async fn resume_without_a_prompt_continues_that_session() {
     }
 
     let second = support::serve(vec![answer("LATER-ANSWER")]).await;
-    let mut chat = Tty::forge(home.path(), &second.url, &["--resume", &id]);
+    let mut chat = forge_chat(home.path(), &second.url, &["--resume", &id]);
     chat.wait_for("> ").await;
     chat.line("later question");
     chat.wait_for("LATER-ANSWER").await;

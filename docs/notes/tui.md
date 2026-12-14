@@ -31,11 +31,48 @@ Machine-wide figures from `/proc/stat` and `/proc/meminfo`, parsed by hand (`src
   platform matrix for two numbers. The cost: **Linux only**. Elsewhere the bar shows `--`.
 - Machine-wide, not forge's own process: the load of an agent session is the programs it starts, not forge.
 
+## Watching a session (Enter on a row)
+
+The same events `forge attach` shows, in a pane, with the approval as a dialog. Design: the Attach artboard.
+
+- **`Watch` is a model; the loop does the I/O.** `on_key` returns an `Action` (answer, cancel, back) and `App` carries it
+  out over the control socket. So the pane is tested with plain events and no sockets, and the glue has its own tests
+  against a real socket (`tui::tests`) and the real binary in a pty (`tests/tui_cli.rs`).
+- **Only what is in the log.** Streaming deltas are not durable events, so this pane shows whole messages, as
+  `forge attach` does. Live token streaming would need the viewer to be the process that runs the model.
+- **A question is state, not an action.** `attach` keeps a set of answered ids because it asks the moment it sees a
+  question. Here the dialog just shows what is open and a later `approval.decision` closes it, so a replayed old
+  question leaves nothing open. I first wrote the set here too; a mutation check showed nothing used it, and it was removed.
+  A decision by someone else (another viewer, `forge cancel`) closes the dialog the same way.
+- **You cannot approve what you cannot read.** The dialog is a fixed size. A request whose arguments do not fit it,
+  or a terminal too small for it, can only be denied, and the dialog says where to read it (`forge attach <id>`). The
+  CLI prints arguments in full for the same reason. Deny is the default and is always available.
+- **Leaving never stops the session; F4 does.** `q`, Esc and Ctrl-C go back to the list and the session keeps waiting.
+  Cancelling is a different, deliberate key. Function keys, because the planned PTY pane will pass every other key to
+  the program inside it.
+- **Sending is async, the loop is not.** `control::send` is async. The view runs on a `spawn_blocking` thread and
+  calls `Handle::block_on`, with a two-second timeout so a session that does not answer cannot freeze the screen. Calling
+  `block_on` on the runtime's own thread would deadlock. A bug found on the way: `tokio::time::timeout` must be created
+  *inside* the async block; created outside, it needs a runtime to exist already and panics in a test.
+- **A send that fails keeps the question open** and says why in the header, so the session is never left waiting with
+  no dialog.
+
+### Found along the way
+
+- `render::preview`, the CLI's approval text, escaped argument *values* but not argument *names*. Names are model text
+  too. Fixed, with a test that fails on the old code. (The TUI filters them separately.)
+- `render::show` printed straight to stderr, so it could not feed a pane. It is now `describe`, which returns the text, and
+  `show` prints it; the CLI output is unchanged.
+
 ## Not built
 
-- Everything else in the design: the detail pane's model, turn count, context gauge and latest events (the pane
-  shows state, cwd and prompt), the attach view, the PTY pane, the chat panel. Enter does nothing yet.
+- The detail pane's model, turn count, context gauge and latest events, and a scrollable transcript (the pane always
+  follows the end; there is no way to scroll back).
+- Typing a message into a running session, and the PTY pane. The Attach and PTY artboards show both.
+- Wrapping counts characters, not display width, so a double-width character (CJK, emoji) overruns its row by a cell.
 - Refresh is a one-second poll that reads every log in full. A session index or file watching replaces it.
-- Verified: unit tests on `TestBackend` (the screen as text), a mutation check on sanitizing, the real `/proc` on
-  WSL, and the real binary in a pty (starts, draws, `q` exits 0). Not verified: any other terminal, a long list,
-  a narrow window.
+- Verified: unit tests on `TestBackend` (the screen as text); mutation checks on both the sanitizing and the "cannot
+  approve what does not fit" rule; the real `/proc` on WSL; the real binary in a pty answering a real socket, repeated
+  15 times. Not verified: any other terminal, a narrow window, a long list, a live model.
+- The pty test cannot read the screen as text, only the bytes ratatui wrote, and its frame diff skips unchanged
+  cells, so a phrase with a space can arrive in pieces. Its needles are single words.

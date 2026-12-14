@@ -28,7 +28,7 @@ fn reorders_or_hides(c: char) -> bool {
 /// Everything that will be acted on, in full: a person cannot approve what they
 /// cannot see. Control characters are shown escaped, not dropped, so nothing
 /// can hide.
-fn preview(args: &Value) -> String {
+pub fn preview(args: &Value) -> String {
     let visible = |text: &str| -> String {
         text.chars()
             .map(|c| match c {
@@ -46,7 +46,7 @@ fn preview(args: &Value) -> String {
         let text = value
             .as_str()
             .map_or_else(|| value.to_string(), str::to_owned);
-        out.push(format!("  {name}:"));
+        out.push(format!("  {}:", visible(name)));
         out.extend(visible(&text).split('\n').map(|line| format!("  | {line}")));
     }
     out.join("\n")
@@ -113,19 +113,22 @@ impl<W: Write> Renderer<W> {
     }
 }
 
-fn show(payload: &EventPayload) {
+/// What an event looks like as text, one string per `eprintln!`, so the CLI
+/// and the terminal view say the same thing. A string may hold newlines.
+/// The approval's `Allow? [y/N]` prompt is not here: it is the CLI's way of
+/// asking, and the terminal view asks its own way.
+pub fn describe(payload: &EventPayload) -> Vec<String> {
     match payload {
         // Final answers go to stdout, in `Renderer::render`.
-        EventPayload::AssistantMessage { text, .. } => eprintln!("{}", clean(text)),
+        EventPayload::AssistantMessage { text, .. } => vec![clean(text)],
         EventPayload::ApprovalRequired {
             tool, args, reason, ..
-        } => {
-            eprintln!("\n{} wants to run: {}", clean(tool), clean(reason));
-            eprintln!("{}", preview(args));
-            eprint!("Allow? [y/N] ");
-        }
+        } => vec![
+            format!("\n{} wants to run: {}", clean(tool), clean(reason)),
+            preview(args),
+        ],
         EventPayload::ProjectInstructions { paths, .. } => {
-            eprintln!("using {}", clean(&paths.join(", ")));
+            vec![format!("using {}", clean(&paths.join(", ")))]
         }
         // The checklist is for the user as much as for the model.
         EventPayload::ToolCall { tool, args, .. }
@@ -133,39 +136,48 @@ fn show(payload: &EventPayload) {
                 && let Ok(items) =
                     serde_json::from_value::<Vec<TodoItem>>(args["items"].clone()) =>
         {
-            eprintln!("{}", clean(&todo_write::render(&items)));
+            vec![clean(&todo_write::render(&items))]
         }
         EventPayload::ToolCall { tool, args, .. } => {
             let args: String = args.to_string().chars().take(200).collect();
-            eprintln!("> {} {}", clean(tool), clean(&args));
+            vec![format!("> {} {}", clean(tool), clean(&args))]
         }
-        EventPayload::ToolResult { ok, error, .. } => {
-            if !ok {
-                // Command output can be long; the model gets all of it.
-                let start: Vec<&str> = error.as_deref().unwrap_or("").lines().take(5).collect();
-                eprintln!("  failed: {}", clean(&start.join("\n  ")));
-            }
+        EventPayload::ToolResult {
+            ok: false, error, ..
+        } => {
+            // Command output can be long; the model gets all of it.
+            let start: Vec<&str> = error.as_deref().unwrap_or("").lines().take(5).collect();
+            vec![format!("  failed: {}", clean(&start.join("\n  ")))]
         }
         EventPayload::ContextPruned { ids } => {
-            eprintln!("context: removed {} old tool results", ids.len());
+            vec![format!("context: removed {} old tool results", ids.len())]
         }
         EventPayload::ContextCheckpoint { .. } => {
-            eprintln!("context: summarized the earlier conversation");
+            vec!["context: summarized the earlier conversation".into()]
         }
-        EventPayload::Error { message, .. } => eprintln!("error: {}", clean(message)),
-        EventPayload::RunEnd { reason } => {
-            if *reason != StopReason::FinalResponse {
-                eprintln!("stopped: {reason:?}");
-            }
+        EventPayload::Error { message, .. } => vec![format!("error: {}", clean(message))],
+        EventPayload::RunEnd { reason } if *reason != StopReason::FinalResponse => {
+            vec![format!("stopped: {reason:?}")]
         }
-        EventPayload::RunStart { .. }
+        EventPayload::RunEnd { .. }
+        | EventPayload::ToolResult { .. }
+        | EventPayload::RunStart { .. }
         | EventPayload::SkillManifest { .. }
         | EventPayload::ContextReminder { .. }
         | EventPayload::UserMessage { .. }
         | EventPayload::AssistantDelta { .. }
         | EventPayload::ToolOutput { .. }
         | EventPayload::ApprovalDecision { .. }
-        | EventPayload::Usage { .. } => {}
+        | EventPayload::Usage { .. } => Vec::new(),
+    }
+}
+
+fn show(payload: &EventPayload) {
+    for line in describe(payload) {
+        eprintln!("{line}");
+    }
+    if matches!(payload, EventPayload::ApprovalRequired { .. }) {
+        eprint!("Allow? [y/N] ");
     }
 }
 
@@ -316,6 +328,17 @@ mod tests {
         }
         assert!(shown.contains("\\u{202e}"), "{shown}");
         assert!(shown.ends_with("  | last"), "{shown}");
+    }
+
+    /// An argument's *name* is the model's text too, and a person approving a
+    /// call reads it.
+    #[test]
+    fn an_approval_preview_escapes_argument_names_too() {
+        let shown = preview(&json!({"na\u{1b}[2Jme\u{202e}": "x"}));
+        for hidden in ['\u{1b}', '\u{202e}'] {
+            assert!(!shown.contains(hidden), "{shown:?}");
+        }
+        assert!(shown.contains("\\u{1b}"), "{shown}");
     }
 
     #[test]

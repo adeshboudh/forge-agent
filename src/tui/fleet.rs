@@ -18,7 +18,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Row, Table, TableState, Wrap};
 
-use super::metrics::{Reading, format_ram};
 use crate::render::{age, one_line};
 
 #[derive(Default)]
@@ -28,15 +27,13 @@ pub struct View {
     /// session moves up between refreshes and a row number would follow the
     /// wrong session.
     selected_id: Option<String>,
-    reading: Reading,
-    /// The last refresh failed. The old list stays up, because a flaky read
-    /// should not blank the screen.
+    /// The last refresh (or the last attempt to open a session) failed. The
+    /// old list stays up, because a flaky read should not blank the screen.
     error: Option<String>,
 }
 
 impl View {
-    pub fn refresh(&mut self, listed: Result<Vec<Listed>, String>, reading: Reading) {
-        self.reading = reading;
+    pub fn refresh(&mut self, listed: Result<Vec<Listed>, String>) {
         match listed {
             Ok(sessions) => {
                 self.sessions = sessions;
@@ -48,6 +45,14 @@ impl View {
         if self.selected_index().is_none() {
             self.selected_id = self.sessions.first().map(|s| s.id.clone());
         }
+    }
+
+    pub fn selected_id(&self) -> Option<&str> {
+        self.selected_index().map(|i| self.sessions[i].id.as_str())
+    }
+
+    pub fn fail(&mut self, error: String) {
+        self.error = Some(error);
     }
 
     fn selected_index(&self) -> Option<usize> {
@@ -88,19 +93,13 @@ fn count(view: &View, wanted: SessionState) -> usize {
         .count()
 }
 
-pub fn draw(frame: &mut Frame, view: &View, now: SystemTime) {
-    let [header, body, status] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Min(0),
-        Constraint::Length(1),
-    ])
-    .areas(frame.area());
+pub fn draw(frame: &mut Frame, area: Rect, view: &View, now: SystemTime) {
+    let [header, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
     draw_header(frame, header, view);
     let [list, detail] =
         Layout::horizontal([Constraint::Percentage(62), Constraint::Min(0)]).areas(body);
     draw_sessions(frame, list, view, now);
     draw_detail(frame, detail, view);
-    draw_status(frame, status, view);
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, view: &View) {
@@ -219,35 +218,10 @@ fn draw_detail(frame: &mut Frame, area: Rect, view: &View) {
     );
 }
 
-fn metrics_text(reading: &Reading) -> String {
-    let cpu = reading
-        .cpu_percent
-        .map_or("--".to_owned(), |p| format!("{p}%"));
-    let ram = reading.ram.map_or("--".to_owned(), format_ram);
-    format!("cpu {cpu}  ram {ram} ")
-}
-
-fn draw_status(frame: &mut Frame, area: Rect, view: &View) {
-    let metrics = metrics_text(&view.reading);
-    let [keys, load] = Layout::horizontal([
-        Constraint::Min(0),
-        Constraint::Length(metrics.chars().count() as u16),
-    ])
-    .areas(area);
-    let cap = Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);
-    let mut spans = Vec::new();
-    for (key, label) in [("j/k", "select"), ("q", "quit")] {
-        spans.push(Span::styled(format!(" {key} "), cap));
-        spans.push(Span::styled(format!(" {label}  "), dim()));
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)), keys);
-    frame.render_widget(Paragraph::new(metrics).style(dim()), load);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::metrics::Ram;
+    use crate::tui::text;
     use forge::session::state::Summary;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -268,44 +242,25 @@ mod tests {
     fn screen(view: &View, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(90);
-        terminal.draw(|f| draw(f, view, now)).unwrap();
-        let buffer = terminal.backend().buffer();
-        (0..height)
-            .map(|y| {
-                (0..width)
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect::<String>()
-                    .trim_end()
-                    .to_owned()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        terminal.draw(|f| draw(f, f.area(), view, now)).unwrap();
+        text(terminal.backend().buffer())
     }
 
     fn two_sessions() -> View {
         let mut view = View::default();
-        view.refresh(
-            Ok(vec![
-                listed(
-                    "1111-1",
-                    SessionState::WaitingApproval,
-                    "fix the retry test",
-                ),
-                listed("2222-2", SessionState::Running, "bump the deps"),
-            ]),
-            Reading {
-                cpu_percent: Some(12),
-                ram: Some(Ram {
-                    used_kb: 6_000_000,
-                    total_kb: 16_000_000,
-                }),
-            },
-        );
+        view.refresh(Ok(vec![
+            listed(
+                "1111-1",
+                SessionState::WaitingApproval,
+                "fix the retry test",
+            ),
+            listed("2222-2", SessionState::Running, "bump the deps"),
+        ]));
         view
     }
 
     #[test]
-    fn the_screen_shows_the_sessions_the_counts_and_the_load() {
+    fn the_screen_shows_the_sessions_and_the_counts() {
         let screen = screen(&two_sessions(), 100, 10);
         println!("{screen}");
         assert!(screen.contains("2 sessions · 1 waiting approval · 1 running"));
@@ -315,34 +270,24 @@ mod tests {
             screen.contains("1m"),
             "age is relative to `now`: 90 s is 1m"
         );
-        assert!(screen.contains("cpu 12%  ram 5.7/15.3G"));
-    }
-
-    #[test]
-    fn an_unread_figure_shows_dashes_not_zero() {
-        let mut view = two_sessions();
-        view.refresh(Ok(vec![]), Reading::default());
-        assert!(screen(&view, 100, 6).contains("cpu --  ram --"));
     }
 
     #[test]
     fn selection_follows_the_session_when_the_order_changes() {
         let mut view = two_sessions();
         view.move_selection(1);
-        assert_eq!(view.selected_id.as_deref(), Some("2222-2"));
+        assert_eq!(view.selected_id(), Some("2222-2"));
         // 2222-2 just wrote, so it sorts first now.
-        view.refresh(
-            Ok(vec![
-                listed("2222-2", SessionState::Running, "bump the deps"),
-                listed(
-                    "1111-1",
-                    SessionState::WaitingApproval,
-                    "fix the retry test",
-                ),
-            ]),
-            Reading::default(),
-        );
+        view.refresh(Ok(vec![
+            listed("2222-2", SessionState::Running, "bump the deps"),
+            listed(
+                "1111-1",
+                SessionState::WaitingApproval,
+                "fix the retry test",
+            ),
+        ]));
         assert_eq!(view.selected_index(), Some(0));
+        assert_eq!(view.selected_id(), Some("2222-2"));
     }
 
     #[test]
@@ -357,7 +302,7 @@ mod tests {
     #[test]
     fn a_failed_refresh_keeps_the_old_list_and_says_why() {
         let mut view = two_sessions();
-        view.refresh(Err("permission denied".into()), Reading::default());
+        view.refresh(Err("permission denied".into()));
         let screen = screen(&view, 110, 8);
         assert!(screen.contains("fix the retry test"));
         assert!(screen.contains("permission denied"));
@@ -366,14 +311,11 @@ mod tests {
     #[test]
     fn model_text_cannot_inject_terminal_control_sequences() {
         let mut view = View::default();
-        view.refresh(
-            Ok(vec![listed(
-                "3333-3",
-                SessionState::Running,
-                "\u{1b}[2Jhello\u{202e}",
-            )]),
-            Reading::default(),
-        );
+        view.refresh(Ok(vec![listed(
+            "3333-3",
+            SessionState::Running,
+            "\u{1b}[2Jhello\u{202e}",
+        )]));
         let screen = screen(&view, 100, 8);
         assert!(!screen.contains('\u{1b}'));
         assert!(!screen.contains('\u{202e}'));

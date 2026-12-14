@@ -37,12 +37,7 @@ pub async fn attach(sessions: &Path, id: &str) -> Result<StopReason, Box<dyn std
     let mut decided: HashSet<String> = HashSet::new();
 
     let mut batch = follower.poll()?;
-    // Earlier runs of a resumed session are history; show the one in progress.
-    let latest = batch
-        .iter()
-        .rposition(|e| matches!(e.payload, EventPayload::RunStart { .. }))
-        .unwrap_or(0);
-    batch.drain(..latest);
+    keep_latest_run(&mut batch);
 
     let mut idle = 0;
     loop {
@@ -72,6 +67,16 @@ pub async fn attach(sessions: &Path, id: &str) -> Result<StopReason, Box<dyn std
         tokio::time::sleep(POLL).await;
         batch = follower.poll()?;
     }
+}
+
+/// Earlier runs of a resumed session are history; a viewer that has just
+/// arrived shows the one in progress. Applies to the first batch only.
+pub fn keep_latest_run(first_batch: &mut Vec<Event>) {
+    let latest = first_batch
+        .iter()
+        .rposition(|e| matches!(e.payload, EventPayload::RunStart { .. }))
+        .unwrap_or(0);
+    first_batch.drain(..latest);
 }
 
 /// Render one event. `Some` when it ends the run.

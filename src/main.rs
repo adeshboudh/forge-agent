@@ -129,7 +129,7 @@ async fn main() -> ExitCode {
     // None of these involve the model, so none needs a key.
     match &cli.command {
         Some(Command::Ps) => return ps(),
-        Some(Command::Tui) => return tui(),
+        Some(Command::Tui) => return tui().await,
         Some(Command::Attach { id }) => return attach(id).await,
         Some(Command::Cancel { id }) => return cancel(id).await,
         None => {}
@@ -264,13 +264,22 @@ fn sessions_dir(home: &Path) -> PathBuf {
     home.join(".forge-agent/sessions")
 }
 
-fn tui() -> ExitCode {
+async fn tui() -> ExitCode {
     // A full-screen view needs a screen; into a pipe it would write escape codes.
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         eprintln!("forge: tui needs a terminal. For a script, use: forge ps");
         return ExitCode::from(USAGE);
     }
-    let result = home_sessions().and_then(|dir| tui::run(&dir).map_err(|e| e.to_string()));
+    // The view blocks on the keyboard, so it gets its own thread; it sends
+    // requests back through this runtime's handle.
+    let runtime = tokio::runtime::Handle::current();
+    let result = match home_sessions() {
+        Ok(dir) => tokio::task::spawn_blocking(move || tui::run(&dir, runtime))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|ran| ran.map_err(|e| e.to_string())),
+        Err(error) => Err(error),
+    };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
