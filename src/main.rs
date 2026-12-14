@@ -3,10 +3,13 @@
 
 mod approval;
 mod attach;
+mod chat;
 mod detach;
+mod input;
 mod render;
 
 use std::env;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -36,7 +39,7 @@ use forge::tools::registry::ToolRegistry;
 use forge::tools::todo_write::TodoWrite;
 use forge::tools::write_file::WriteFile;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 /// An educational coding-agent harness.
@@ -50,8 +53,7 @@ use tokio_util::sync::CancellationToken;
     subcommand_negates_reqs = true
 )]
 struct Cli {
-    /// What the agent should do.
-    #[arg(required = true)]
+    /// What the agent should do. Without one, forge starts a chat.
     prompt: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
@@ -127,6 +129,20 @@ async fn main() -> ExitCode {
         Some(Command::Attach { id }) => return attach(id).await,
         Some(Command::Cancel { id }) => return cancel(id).await,
         None => {}
+    }
+
+    // No prompt means a chat, which needs a person: approvals are typed and
+    // Ctrl-C is a keypress. Piped input is a mistake in how forge was invoked.
+    if cli.detach && cli.prompt.is_none() {
+        eprintln!("forge: --detach needs a prompt: there is nobody to chat with in the background");
+        return ExitCode::from(USAGE);
+    }
+    if cli.prompt.is_none() && !std::io::stdin().is_terminal() {
+        eprintln!(
+            "forge: no prompt given, and stdin is not a terminal, so there is nobody to chat \
+             with. Give a prompt: forge \"...\""
+        );
+        return ExitCode::from(USAGE);
     }
 
     // Commands run as the same user, and would otherwise read the API key from
@@ -261,7 +277,7 @@ fn ps() -> ExitCode {
 }
 
 async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error::Error>> {
-    let prompt = cli.prompt.clone().ok_or("a prompt is required")?;
+    let prompt = cli.prompt.clone();
     let workspace = env::current_dir()?;
     let model = cli
         .model
@@ -359,12 +375,23 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
     let runtime =
         Runtime::new(Arc::new(provider), Arc::new(registry), config).with_approver(approver);
 
-    let interrupt = cancel.clone();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            interrupt.cancel();
-        }
-    });
+    // Ctrl-C stops a one-shot run. In a chat it means different things at the
+    // prompt and during a run, which only the loop knows, so it is just reported.
+    let pressed = Arc::new(Notify::new());
+    {
+        let (cancel, pressed) = (cancel.clone(), pressed.clone());
+        let chatting = prompt.is_none();
+        tokio::spawn(async move {
+            while tokio::signal::ctrl_c().await.is_ok() {
+                if chatting {
+                    pressed.notify_waiters();
+                } else {
+                    cancel.cancel();
+                    break;
+                }
+            }
+        });
+    }
     if worker {
         // `kill <pid>` should end the run properly, not leave it interrupted.
         let terminate = cancel.clone();
@@ -378,8 +405,9 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
 
     let (sender, mut events) = mpsc::channel(64);
     // The worker prints nothing: its events are in the log, for `attach`. A
-    // closed channel is how the runtime learns nobody is watching.
-    let printer = if worker {
+    // closed channel is how the runtime learns nobody is watching. A chat
+    // renders in its own loop, so its output stays in order with the prompt.
+    let printer = if worker || prompt.is_none() {
         drop(events);
         None
     } else {
@@ -390,7 +418,25 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
             }
         }))
     };
-    let reason = runtime.run(&prompt, &mut session, sender, cancel).await?;
+    let reason = match prompt {
+        Some(prompt) => runtime.run(&prompt, &mut session, sender, cancel).await?,
+        None => {
+            eprintln!("chat: /help for commands, Ctrl-D to leave");
+            drop(sender);
+            let mut out = std::io::stderr();
+            let mut renderer = render::Renderer::stdout();
+            chat::chat(
+                &runtime,
+                &mut session,
+                &mut input::StdinInput,
+                &mut out,
+                &mut |event| renderer.render(event),
+                &pressed,
+            )
+            .await?;
+            StopReason::FinalResponse
+        }
+    };
     if let Some(printer) = printer {
         printer.await?;
     }

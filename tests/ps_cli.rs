@@ -81,13 +81,29 @@ async fn ps_with_nothing_to_list_says_so() {
 }
 
 #[tokio::test]
-async fn a_prompt_is_still_required_without_a_subcommand() {
+async fn without_a_prompt_forge_wants_a_terminal_to_chat_on() {
+    // A chat needs a person: approvals are typed and Ctrl-C is a keypress.
+    // Piped input must refuse, not guess.
     let home = tempfile::tempdir().unwrap();
     let command = forge(home.path(), "http://127.0.0.1:1/v1", true);
     let done = output(command).await;
     assert!(!done.status.success());
+    let said = text(&done.stderr);
     assert!(
-        text(&done.stderr).contains("PROMPT"),
+        said.contains("not a terminal") && said.contains("forge \"...\""),
+        "{said}"
+    );
+}
+
+#[tokio::test]
+async fn a_background_session_cannot_be_a_chat() {
+    let home = tempfile::tempdir().unwrap();
+    let mut command = forge(home.path(), "http://127.0.0.1:1/v1", true);
+    command.arg("--detach");
+    let done = output(command).await;
+    assert!(!done.status.success());
+    assert!(
+        text(&done.stderr).contains("needs a prompt"),
         "{}",
         text(&done.stderr)
     );
