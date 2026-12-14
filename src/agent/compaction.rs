@@ -52,25 +52,30 @@ impl CompactionConfig {
     }
 
     /// 75% of the window (section 12.2).
-    fn threshold(&self) -> u64 {
+    pub fn threshold(&self) -> u64 {
         self.context_window / 4 * 3
     }
 }
 
-/// Whether the last measurement is over the threshold.
+/// The size of the prompt the provider last reported, or `None` if there is no
+/// measurement that still describes the history.
 ///
 /// The provider reports the size of the request it just served, so the
-/// newest results are not counted: this fires about a turn late. A `usage`
-/// older than the last prune or checkpoint describes a prompt that no longer
-/// exists, so it is ignored, and nothing happens until the next reply brings
-/// a fresh one.
-fn is_full(history: &[Event], config: &CompactionConfig) -> bool {
-    let measured = history.iter().rev().find_map(|e| match &e.payload {
+/// newest results are not counted. A `usage` older than the last prune or
+/// checkpoint describes a prompt that no longer exists, so it is ignored
+/// until the next reply brings a fresh one.
+pub fn measured_tokens(history: &[Event]) -> Option<u64> {
+    history.iter().rev().find_map(|e| match &e.payload {
         EventPayload::Usage { input_tokens, .. } => Some(Some(*input_tokens)),
         EventPayload::ContextPruned { .. } | EventPayload::ContextCheckpoint { .. } => Some(None),
         _ => None,
-    });
-    matches!(measured, Some(Some(used)) if used >= config.threshold())
+    })?
+}
+
+/// Whether the last measurement is over the threshold. This fires about a
+/// turn late, because the measurement does not include the newest results.
+fn is_full(history: &[Event], config: &CompactionConfig) -> bool {
+    measured_tokens(history).is_some_and(|used| used >= config.threshold())
 }
 
 /// Ids to prune now, or empty. Call before each model request.

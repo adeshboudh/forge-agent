@@ -24,6 +24,7 @@ fn crashed_after(extra: Vec<EventPayload>) -> MemoryLog {
             cwd: "/repo".into(),
             provider: "fake".into(),
             model: "fake-1".into(),
+            context_window: None,
         },
     );
     put(

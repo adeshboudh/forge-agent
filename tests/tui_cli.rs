@@ -48,6 +48,7 @@ fn waiting_session(sessions: &Path, id: &str) {
                 cwd: "/w".into(),
                 provider: "p".into(),
                 model: "m".into(),
+                context_window: None,
             },
             EventPayload::UserMessage {
                 text: "build it".into(),

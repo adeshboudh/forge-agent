@@ -36,6 +36,7 @@ fn started() -> EventPayload {
         cwd: "/repo".into(),
         provider: "fake".into(),
         model: "fake-1".into(),
+        context_window: None,
     }
 }
 

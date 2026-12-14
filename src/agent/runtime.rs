@@ -136,6 +136,7 @@ impl Runtime {
             cwd: self.config.workspace_root.display().to_string(),
             provider: self.provider.id().into(),
             model: self.config.model.clone(),
+            context_window: self.config.compaction.as_ref().map(|c| c.context_window),
         };
         out.emit(0, start).await?;
         // A log a dead process left behind may end in calls with no result.

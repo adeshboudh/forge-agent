@@ -17,6 +17,7 @@ fn start(cwd: &str, input: &str) -> EventPayload {
         cwd: cwd.into(),
         provider: "fake".into(),
         model: "fake-1".into(),
+        context_window: None,
     }
 }
 
@@ -171,4 +172,66 @@ fn one_corrupt_log_does_not_hide_the_others() {
             .summary
             .is_ok()
     );
+}
+
+#[test]
+fn the_summary_carries_the_model_the_window_and_the_last_measured_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let usage = |n| EventPayload::Usage {
+        input_tokens: n,
+        output_tokens: 10,
+        cost_usd: None,
+    };
+    let mut windowed = start("/w", "go");
+    if let EventPayload::RunStart { context_window, .. } = &mut windowed {
+        *context_window = Some(100_000);
+    }
+    session(
+        dir.path(),
+        "a",
+        vec![windowed, usage(30_000), usage(41_200)],
+    );
+    let summary = list(dir.path()).unwrap().remove(0).summary.unwrap();
+    assert_eq!(summary.model.as_deref(), Some("fake-1"));
+    assert_eq!(summary.context_window, Some(100_000));
+    assert_eq!(
+        summary.context_tokens,
+        Some(41_200),
+        "the newest, not the first"
+    );
+    assert_eq!(summary.recent.len(), 3);
+
+    // After a prune the old measurement describes a prompt that is gone, so
+    // the gauge must show nothing rather than a stale figure.
+    session(
+        dir.path(),
+        "b",
+        vec![
+            start("/w", "go"),
+            usage(90_000),
+            EventPayload::ContextPruned {
+                ids: vec!["c1".into()],
+            },
+        ],
+    );
+    let b = list(dir.path())
+        .unwrap()
+        .into_iter()
+        .find(|l| l.id == "b")
+        .unwrap();
+    assert_eq!(b.summary.unwrap().context_tokens, None);
+}
+
+#[test]
+fn a_log_written_before_the_window_was_recorded_still_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("old.jsonl"),
+        r#"{"seq":0,"ts":"2026-01-01T00:00:00Z","turn":0,"type":"run.start","input":"x","cwd":"/w","provider":"p","model":"m"}
+"#,
+    )
+    .unwrap();
+    let summary = list(dir.path()).unwrap().remove(0).summary.unwrap();
+    assert_eq!(summary.context_window, None);
+    assert_eq!(summary.model.as_deref(), Some("m"));
 }

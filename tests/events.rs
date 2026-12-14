@@ -53,6 +53,7 @@ fn streamed_turn_collapses_to_durable_events() {
                 cwd: "/repo".into(),
                 provider: "fake".into(),
                 model: "fake-1".into(),
+                context_window: None,
             },
         ),
         ev(1, EventPayload::AssistantDelta { text: "he".into() }),

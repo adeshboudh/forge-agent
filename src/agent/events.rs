@@ -74,6 +74,11 @@ pub enum EventPayload {
         /// Per run, not per session: the model may change mid-session.
         provider: String,
         model: String,
+        /// The window compaction measures against, recorded so a viewer can
+        /// show how full the context is. Absent when compaction is off, and in
+        /// logs written before this field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_window: Option<u64>,
     },
     #[serde(rename = "run.end")]
     RunEnd { reason: StopReason },

@@ -64,10 +64,23 @@ The same events `forge attach` shows, in a pane, with the approval as a dialog. 
 - `render::show` printed straight to stderr, so it could not feed a pane. It is now `describe`, which returns the text, and
   `show` prints it; the CLI output is unchanged.
 
+## The detail pane (model, turn, context, latest)
+
+- **The window had to be written down.** `--context-window` is a CLI flag, so no log said how big a session's window
+  was, and a percentage needs one. `run.start` now carries `context_window` (optional, serde default), so old logs
+  still read, and a session run without compaction shows a token count and no bar.
+- **One measurement, one definition.** The gauge shows the size of the last prompt the provider reported. Which
+  `usage` still counts (not one older than a prune or checkpoint) is decided by `compaction::measured_tokens`, which
+  `is_full` now uses too, so the gauge and the compactor cannot disagree. After a prune it shows `-`, not a stale figure.
+  The `|` is `CompactionConfig::threshold`, the runtime's own 75%.
+- It lags the true size by about a turn, for the reason `is_full` documents: the figure does not include the newest
+  tool results.
+- **Latest** is the last events as `forge attach` words them (`render::describe`), taken from `Summary::recent`, the
+  newest five events of each log.
+
 ## Not built
 
-- The detail pane's model, turn count, context gauge and latest events, and a scrollable transcript (the pane always
-  follows the end; there is no way to scroll back).
+- A scrollable transcript (the watch pane always follows the end; there is no way to scroll back).
 - Typing a message into a running session, and the PTY pane. The Attach and PTY artboards show both.
 - Wrapping counts characters, not display width, so a double-width character (CJK, emoji) overruns its row by a cell.
 - Refresh is a one-second poll that reads every log in full. A session index or file watching replaces it.

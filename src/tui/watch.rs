@@ -529,6 +529,7 @@ mod tests {
                     cwd: "/w".into(),
                     provider: "p".into(),
                     model: "m".into(),
+                    context_window: None,
                 },
                 0,
             ),

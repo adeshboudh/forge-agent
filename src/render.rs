@@ -278,6 +278,11 @@ mod tests {
                 state,
                 cwd: Some(cwd.into()),
                 prompt: Some(prompt.into()),
+                model: None,
+                turn: 0,
+                context_window: None,
+                context_tokens: None,
+                recent: Vec::new(),
             }),
         }
     }

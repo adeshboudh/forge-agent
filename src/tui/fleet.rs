@@ -18,7 +18,10 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Row, Table, TableState, Wrap};
 
-use crate::render::{age, one_line};
+use forge::agent::compaction::CompactionConfig;
+use forge::agent::events::Event;
+
+use crate::render::{age, describe, one_line};
 
 #[derive(Default)]
 pub struct View {
@@ -202,9 +205,15 @@ fn draw_detail(frame: &mut Frame, area: Rect, view: &View) {
         Ok(s) => vec![
             field("id", one_line(&listed.id, 80)),
             field("state", s.state.label().to_owned()),
-            field("cwd", one_line(s.cwd.as_deref().unwrap_or("-"), 200)),
             field("prompt", one_line(s.prompt.as_deref().unwrap_or("-"), 400)),
-        ],
+            field("model", one_line(s.model.as_deref().unwrap_or("-"), 80)),
+            field("turn", s.turn.to_string()),
+            field("ctx", context(s.context_tokens, s.context_window)),
+            field("cwd", one_line(s.cwd.as_deref().unwrap_or("-"), 200)),
+        ]
+        .into_iter()
+        .chain(recent(&s.recent))
+        .collect(),
         Err(e) => vec![
             field("id", one_line(&listed.id, 80)),
             field("error", one_line(&e.to_string(), 400)),
@@ -218,10 +227,62 @@ fn draw_detail(frame: &mut Frame, area: Rect, view: &View) {
     );
 }
 
+/// Tokens as a person reads them: `41.2k`, not `41200`.
+fn tokens(n: u64) -> String {
+    if n < 1000 {
+        n.to_string()
+    } else {
+        format!("{:.1}k", n as f64 / 1000.0)
+    }
+}
+
+const GAUGE: usize = 16;
+
+/// The last prompt's size against the window, with a `|` where compaction
+/// starts (75%, the same threshold the runtime uses). Without a window there is
+/// nothing to measure against, so only the count is shown.
+fn context(used: Option<u64>, window: Option<u64>) -> String {
+    let (Some(used), Some(window)) = (used, window.filter(|w| *w > 0)) else {
+        return used.map_or_else(|| "-".to_owned(), |u| format!("{} tokens", tokens(u)));
+    };
+    let filled = (used.min(window) * GAUGE as u64 / window) as usize;
+    let tick = (CompactionConfig::new(window).threshold() * GAUGE as u64 / window) as usize;
+    let bar: String = (0..GAUGE)
+        .map(|i| match (i == tick, i < filled) {
+            (true, _) => '|',
+            (false, true) => '█',
+            (false, false) => '░',
+        })
+        .collect();
+    format!("{bar} {}% {}", used * 100 / window, tokens(used))
+}
+
+/// The newest few lines of what happened, with the same wording as `forge
+/// attach`. Events that print nothing (usage, tool output) are skipped.
+fn recent(events: &[Event]) -> Vec<Line<'static>> {
+    let lines: Vec<String> = events
+        .iter()
+        .flat_map(|e| describe(&e.payload))
+        .map(|line| one_line(line.trim_start(), 200))
+        .filter(|line| !line.is_empty())
+        .collect();
+    let mut out = vec![Line::from(Span::styled("latest", dim()))];
+    out.extend(
+        lines
+            .iter()
+            .rev()
+            .take(4)
+            .rev()
+            .map(|l| Line::from(l.clone())),
+    );
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tui::text;
+    use forge::agent::events::EventPayload;
     use forge::session::state::Summary;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -235,6 +296,19 @@ mod tests {
                 state,
                 cwd: Some("/work/api".into()),
                 prompt: Some(prompt.into()),
+                model: Some("fake-1".into()),
+                turn: 3,
+                context_window: Some(200_000),
+                context_tokens: Some(41_200),
+                recent: vec![Event {
+                    seq: 0,
+                    ts: "2026-12-14T10:00:00Z".into(),
+                    turn: 3,
+                    payload: EventPayload::AssistantMessage {
+                        text: "tests pass now".into(),
+                        is_final: true,
+                    },
+                }],
             }),
         }
     }
@@ -288,6 +362,36 @@ mod tests {
         ]));
         assert_eq!(view.selected_index(), Some(0));
         assert_eq!(view.selected_id(), Some("2222-2"));
+    }
+
+    #[test]
+    fn the_detail_shows_model_turn_context_and_the_latest_event() {
+        let mut view = two_sessions();
+        view.move_selection(-1);
+        let shown = screen(&view, 100, 20);
+        assert!(shown.contains("fake-1"), "{shown}");
+        assert!(shown.contains("20% 41.2k"), "{shown}");
+        assert!(shown.contains("tests pass now"), "{shown}");
+    }
+
+    #[test]
+    fn the_gauge_marks_where_compaction_starts() {
+        // 16 cells: 75% is cell 12. Below it the bar fills left to right;
+        // over it the mark stays put so it can be seen how far past we are.
+        assert_eq!(
+            context(Some(50_000), Some(100_000)),
+            "████████░░░░|░░░ 50% 50.0k"
+        );
+        assert_eq!(
+            context(Some(90_000), Some(100_000)),
+            "████████████|█░░ 90% 90.0k"
+        );
+        // No window, or no measurement that still applies: say less, not more.
+        assert_eq!(context(Some(900), None), "900 tokens");
+        assert_eq!(context(None, Some(100_000)), "-");
+        // A prompt above the window must not overflow the bar or divide by zero.
+        assert!(context(Some(300_000), Some(100_000)).starts_with("████████████|███ "));
+        assert_eq!(context(Some(5), Some(0)), "5 tokens");
     }
 
     #[test]

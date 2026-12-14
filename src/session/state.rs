@@ -7,6 +7,7 @@ use std::path::Path;
 
 use super::SessionError;
 use super::store::{check_id, lock_path, log_path, read_events};
+use crate::agent::compaction::measured_tokens;
 use crate::agent::events::{Event, EventPayload, StopReason};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,13 +84,26 @@ impl SessionState {
     }
 }
 
-/// What `forge ps` shows about one session: its state and, from the latest
-/// run, where it started and what it was asked.
+/// How many trailing events a summary keeps for a viewer to show.
+const RECENT: usize = 5;
+
+/// What `forge ps` and the terminal view show about one session: its state and,
+/// from the latest run, where it started, what it was asked and which model
+/// answers.
 #[derive(Debug)]
 pub struct Summary {
     pub state: SessionState,
     pub cwd: Option<String>,
     pub prompt: Option<String>,
+    pub model: Option<String>,
+    /// The loop iteration of the newest event.
+    pub turn: u32,
+    /// What compaction measures against; `None` when it is off.
+    pub context_window: Option<u64>,
+    /// The size of the last prompt, if a measurement still applies.
+    pub context_tokens: Option<u64>,
+    /// The newest events, oldest first.
+    pub recent: Vec<Event>,
 }
 
 pub fn summarize(dir: &Path, id: &str) -> Result<Summary, SessionError> {
@@ -98,13 +112,24 @@ pub fn summarize(dir: &Path, id: &str) -> Result<Summary, SessionError> {
     let held = is_held(dir, id)?;
     let events = read_events(&log_path(dir, id))?;
     let latest = events.iter().rev().find_map(|e| match &e.payload {
-        EventPayload::RunStart { cwd, input, .. } => Some((cwd.clone(), input.clone())),
+        EventPayload::RunStart {
+            cwd,
+            input,
+            model,
+            context_window,
+            ..
+        } => Some((cwd.clone(), input.clone(), model.clone(), *context_window)),
         _ => None,
     });
     Ok(Summary {
         state: derive(&events, held),
-        cwd: latest.as_ref().map(|(cwd, _)| cwd.clone()),
-        prompt: latest.map(|(_, input)| input),
+        cwd: latest.as_ref().map(|(cwd, ..)| cwd.clone()),
+        prompt: latest.as_ref().map(|(_, input, ..)| input.clone()),
+        model: latest.as_ref().map(|(_, _, model, _)| model.clone()),
+        turn: events.last().map_or(0, |e| e.turn),
+        context_window: latest.and_then(|(.., window)| window),
+        context_tokens: measured_tokens(&events),
+        recent: events[events.len().saturating_sub(RECENT)..].to_vec(),
     })
 }
 
