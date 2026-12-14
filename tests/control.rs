@@ -1,0 +1,171 @@
+//! The per-session control socket (ARCHITECTURE.md section 12.1): how a
+//! detached session is approved and cancelled.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::Duration;
+
+use forge::agent::events::ApprovalChoice;
+use forge::security::permissions::{ApprovalRequest, Approver};
+use forge::session::control::{Request, send, serve, socket_path};
+use serde_json::json;
+use tokio::io::AsyncWriteExt;
+use tokio::net::UnixStream;
+use tokio_util::sync::CancellationToken;
+
+fn asked(id: &str) -> ApprovalRequest {
+    ApprovalRequest {
+        id: id.into(),
+        tool: "bash".into(),
+        args: json!({"command": "make"}),
+        reason: "runs a command".into(),
+    }
+}
+
+fn approve(id: &str, allow: bool) -> Request {
+    Request::Approve {
+        id: id.into(),
+        allow,
+    }
+}
+
+async fn within<T>(future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(5), future)
+        .await
+        .expect("timed out")
+}
+
+#[tokio::test]
+async fn an_answer_reaches_a_waiting_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, approver) = serve(dir.path(), "s1", CancellationToken::new()).unwrap();
+
+    let waiting = tokio::spawn(async move { approver.ask(asked("c1")).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    send(dir.path(), "s1", &approve("c1", true)).await.unwrap();
+
+    assert_eq!(within(waiting).await.unwrap(), ApprovalChoice::Allow);
+}
+
+#[tokio::test]
+async fn a_denial_is_a_denial() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, approver) = serve(dir.path(), "s1", CancellationToken::new()).unwrap();
+    let waiting = tokio::spawn(async move { approver.ask(asked("c1")).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    send(dir.path(), "s1", &approve("c1", false)).await.unwrap();
+    assert_eq!(within(waiting).await.unwrap(), ApprovalChoice::Deny);
+}
+
+#[tokio::test]
+async fn an_answer_that_arrives_first_is_not_lost() {
+    // The runtime logs the question before it starts waiting, so a client
+    // following the log can answer before anyone is listening.
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, approver) = serve(dir.path(), "s1", CancellationToken::new()).unwrap();
+
+    send(dir.path(), "s1", &approve("c1", true)).await.unwrap();
+    // Let the server task process the line.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert_eq!(
+        within(approver.ask(asked("c1"))).await,
+        ApprovalChoice::Allow
+    );
+}
+
+#[tokio::test]
+async fn an_answer_only_applies_to_its_own_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, approver) = serve(dir.path(), "s1", CancellationToken::new()).unwrap();
+    send(dir.path(), "s1", &approve("other", true))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let waiting = tokio::spawn(async move { approver.ask(asked("c1")).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !waiting.is_finished(),
+        "an answer for another call must not release this one"
+    );
+    waiting.abort();
+}
+
+#[tokio::test]
+async fn cancel_trips_the_session_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let (_server, _approver) = serve(dir.path(), "s1", cancel.clone()).unwrap();
+    send(dir.path(), "s1", &Request::Cancel).await.unwrap();
+    within(cancel.cancelled()).await;
+}
+
+#[tokio::test]
+async fn nonsense_does_not_kill_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let (_server, approver) = serve(dir.path(), "s1", cancel.clone()).unwrap();
+
+    for junk in [
+        &b"not json\n"[..],
+        b"{\"op\":\"launch_missiles\"}\n",
+        b"\xff\xfe\n",
+        b"{\"op\":",
+    ] {
+        let mut stream = UnixStream::connect(socket_path(dir.path(), "s1"))
+            .await
+            .unwrap();
+        stream.write_all(junk).await.unwrap();
+    }
+    assert!(!cancel.is_cancelled(), "junk must not cancel the session");
+
+    send(dir.path(), "s1", &approve("c1", true)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        within(approver.ask(asked("c1"))).await,
+        ApprovalChoice::Allow,
+        "the server still works after bad input"
+    );
+}
+
+#[tokio::test]
+async fn the_socket_is_private_and_goes_away_with_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = socket_path(dir.path(), "s1");
+    {
+        let (_server, _approver) = serve(dir.path(), "s1", CancellationToken::new()).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "a socket anyone can write to is a remote control for anyone"
+        );
+    }
+    assert!(
+        !Path::new(&path).exists(),
+        "a stale socket would look like a live session"
+    );
+}
+
+#[tokio::test]
+async fn a_leftover_socket_from_a_crash_does_not_block_a_new_session() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(socket_path(dir.path(), "s1"), "left by a crash").unwrap();
+    assert!(serve(dir.path(), "s1", CancellationToken::new()).is_ok());
+}
+
+#[tokio::test]
+async fn sending_to_a_session_that_is_not_running_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = send(dir.path(), "never-started", &Request::Cancel)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("not running"), "{error}");
+
+    // A socket file with nobody behind it is the same answer, not a hang.
+    std::fs::write(socket_path(dir.path(), "dead"), "").unwrap();
+    let error = send(dir.path(), "dead", &Request::Cancel)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("not running"), "{error}");
+}
