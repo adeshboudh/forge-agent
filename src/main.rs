@@ -30,6 +30,7 @@ use forge::tools::find_files::FindFiles;
 use forge::tools::grep::Grep;
 use forge::tools::list_directory::ListDirectory;
 use forge::tools::load_skill::LoadSkill;
+use forge::tools::pty::{PtyClose, PtyStart, PtyWrite, Ptys};
 use forge::tools::read_file::ReadFile;
 use forge::tools::registry::ToolRegistry;
 use forge::tools::todo_write::TodoWrite;
@@ -287,6 +288,11 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
     registry.register(Arc::new(EditFile))?;
     registry.register(Arc::new(WriteFile))?;
     registry.register(Arc::new(Bash))?;
+    // One set of terminals per session process, shared by the three tools.
+    let ptys = Arc::new(Ptys::default());
+    registry.register(Arc::new(PtyStart::new(ptys.clone())))?;
+    registry.register(Arc::new(PtyWrite::new(ptys.clone())))?;
+    registry.register(Arc::new(PtyClose::new(ptys)))?;
     registry.register(Arc::new(TodoWrite))?;
 
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);

@@ -451,7 +451,7 @@ State is computed from the log and an exclusive lock on `<id>.lock`, never store
 
 There is no `queued` state: with no daemon, nothing schedules sessions.
 
-Planned: one detached process per session, `forge ps` reading these files on demand, `forge attach` following the log through file notifications, and a per-session Unix socket for approvals and cancellation. There is no daemon. Rejected: a supervising daemon (its own lifecycle, shared failure) and tmux as the substrate (external dependency, and the log is needed anyway). Interactive commands run in a PTY (`portable-pty`) owned by the session process, so attaching and detaching go through that session's socket. A PTY by itself does not keep a session alive.
+Built: one detached process per session (`--detach`), `forge ps` reading these files on demand, `forge attach` following the log, and a per-session Unix socket for approvals and cancellation (`forge cancel`). Where it differs from the plan: `attach` polls the log every 100 ms instead of using file notifications, and the socket carries approvals and cancellation only. There is no daemon. Rejected: a supervising daemon (its own lifecycle, shared failure) and tmux as the substrate (external dependency, and the log is needed anyway). Interactive commands run in a PTY (`portable-pty`) owned by the session process, through the tools `pty_start`, `pty_write` and `pty_close`. Not built: typing into a PTY from `attach`, which waits for the terminal view. A PTY by itself does not keep a session alive.
 
 ### 12.2 Compaction (planned)
 

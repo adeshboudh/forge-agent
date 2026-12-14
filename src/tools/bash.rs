@@ -85,7 +85,7 @@ impl TypedTool for Bash {
 }
 
 /// Matched by name, so a secret under an innocent name gets through.
-fn is_credential(name: &OsStr) -> bool {
+pub(crate) fn is_credential(name: &OsStr) -> bool {
     let name = name.to_string_lossy().to_ascii_uppercase();
     ["KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL"]
         .iter()
