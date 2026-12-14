@@ -7,13 +7,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use forge::agent::events::{EventPayload, StopReason};
+use forge::agent::events::{ApprovalChoice, EventPayload, StopReason};
 use forge::agent::inbox::Inbox;
 use forge::agent::runtime::{RunConfig, Runtime};
 use forge::providers::fake::{FakeProvider, calls_tool, says};
 use forge::providers::provider::{
     GenerateFuture, LlmProvider, ModelMessage, ModelRequest, ProviderCapabilities,
 };
+use forge::security::permissions::{ApprovalFuture, ApprovalRequest, Approver, PermissionMode};
 use forge::session::control::{Request, send, serve};
 use forge::session::{EventLog, MemoryLog};
 use forge::tools::registry::ToolRegistry;
@@ -44,6 +45,36 @@ impl TypedTool for Types {
     async fn run(&self, _: NoArgs, _: ToolContext) -> ToolOutcome {
         self.0.push(self.1.into());
         ToolOutcome::success("looked")
+    }
+}
+
+/// A write, which work mode asks about.
+struct Writes;
+
+impl TypedTool for Writes {
+    type Args = NoArgs;
+    fn name(&self) -> &'static str {
+        "write"
+    }
+    fn description(&self) -> &'static str {
+        "Writes."
+    }
+    fn risk(&self) -> ToolRisk {
+        ToolRisk::WorkspaceWrite
+    }
+    async fn run(&self, _: NoArgs, _: ToolContext) -> ToolOutcome {
+        ToolOutcome::success("written")
+    }
+}
+
+/// What the terminal view does when a person denies with a reason: queue the
+/// reason, then deny.
+struct DeniesBecause(Inbox, &'static str);
+
+impl Approver for DeniesBecause {
+    fn ask(&self, _: ApprovalRequest) -> ApprovalFuture<'_> {
+        self.0.push(self.1.into());
+        Box::pin(async { ApprovalChoice::Deny })
     }
 }
 
@@ -140,6 +171,48 @@ async fn a_message_typed_during_a_tool_batch_lands_after_the_results() {
         })
         .collect();
     assert_eq!(kinds, ["system", "user", "assistant", "tool", "user"]);
+}
+
+#[tokio::test]
+async fn a_denial_with_a_reason_shows_the_model_the_refusal_and_then_the_reason() {
+    let inbox = Inbox::default();
+    let mut registry = ToolRegistry::default();
+    registry.register(Arc::new(Writes)).unwrap();
+    let provider = Arc::new(FakeProvider::new(vec![
+        calls_tool("write", json!({})),
+        says("ok, doing it that way"),
+    ]));
+    let mut config = RunConfig::new("fake-1", "/repo".into());
+    config.mode = PermissionMode::Work;
+    let runtime = Runtime::new(provider.clone(), Arc::new(registry), config)
+        .with_approver(Arc::new(DeniesBecause(
+            inbox.clone(),
+            "edit it by hand instead",
+        )))
+        .with_inbox(inbox);
+    let (reason, log) = run(&runtime).await;
+
+    assert_eq!(reason, StopReason::FinalResponse);
+    assert_eq!(
+        trace(&log),
+        [
+            "user:go",
+            "call",
+            "result",
+            "user:edit it by hand instead",
+            "assistant:ok, doing it that way"
+        ]
+    );
+    // The result says it was refused, and the reason follows as the user's words.
+    let second = &provider.requests()[1].messages;
+    assert!(matches!(
+        &second[3],
+        ModelMessage::Tool { ok: false, content, .. } if content.contains("declined")
+    ));
+    assert!(matches!(
+        &second[4],
+        ModelMessage::User { content } if content == "edit it by hand instead"
+    ));
 }
 
 #[tokio::test]

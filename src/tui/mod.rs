@@ -125,7 +125,13 @@ impl App {
             }
             Screen::Watch(watch) => {
                 watch::draw(frame, body, watch);
-                if watch.composing() {
+                if watch.composing() && watch.has_question() {
+                    &[
+                        ("Enter", "deny + send"),
+                        ("Esc", "stop typing"),
+                        ("F4", "cancel session"),
+                    ]
+                } else if watch.composing() {
                     &[
                         ("Enter", "send"),
                         ("Esc", "stop typing"),
@@ -160,6 +166,26 @@ impl App {
             Action::Cancel => {
                 let result = self.send(Request::Cancel);
                 self.note(result.map(|()| "cancel sent".to_owned()));
+            }
+            Action::Deny { id, reason } => {
+                // Reason first: the loop reads its queue when the denial lets
+                // it move on, so a reason sent after could miss that turn.
+                let mut result = self.send(Request::Say {
+                    text: reason.clone(),
+                });
+                if result.is_ok() {
+                    if let Screen::Watch(watch) = &mut self.screen {
+                        watch.said(reason);
+                    }
+                    result = self.send(Request::Approve {
+                        id: id.clone(),
+                        allow: false,
+                    });
+                    if let (Ok(()), Screen::Watch(watch)) = (&result, &mut self.screen) {
+                        watch.answered(&id);
+                    }
+                }
+                self.note(result.map(|()| String::new()));
             }
             Action::Say { text } => {
                 let result = self.send(Request::Say { text: text.clone() });
@@ -445,6 +471,39 @@ mod tests {
         }
         assert_eq!(got, ["hello"]);
         assert!(render(&app).contains("1 queued"), "{}", render(&app));
+    }
+
+    #[test]
+    fn denying_with_a_reason_queues_the_reason_before_the_denial_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let (server, approver) = rt
+            .block_on(async { serve(dir.path(), "s1", CancellationToken::new()) })
+            .unwrap();
+        let waiting = rt.spawn(async move {
+            approver
+                .ask(ApprovalRequest {
+                    id: "call-1".into(),
+                    tool: "bash".into(),
+                    args: json!({"command": "make"}),
+                    reason: "runs a command".into(),
+                })
+                .await
+        });
+        let mut app = watching(dir.path(), &rt);
+        for key in "iuse ninja".chars() {
+            app.on_key(press(KeyCode::Char(key)), SCREEN);
+        }
+        app.on_key(press(KeyCode::Enter), SCREEN);
+
+        assert_eq!(rt.block_on(waiting).unwrap(), ApprovalChoice::Deny);
+        // The moment the denial is seen, the reason is already queued: the loop
+        // reads its queue right after the denial, so the order is the point.
+        assert_eq!(server.inbox().drain(), ["use ninja"]);
+        let Screen::Watch(watch) = &app.screen else {
+            panic!("left the watch")
+        };
+        assert!(!watch.has_question(), "the dialog closed");
     }
 
     #[test]

@@ -73,6 +73,12 @@ pub enum Action {
     Say {
         text: String,
     },
+    /// Deny the open question and tell the session why. The reason is sent
+    /// first, so it is queued before the denial lets the loop move on.
+    Deny {
+        id: String,
+        reason: String,
+    },
 }
 
 /// A message longer than this cannot be typed. The socket takes 64 KiB a request.
@@ -220,6 +226,10 @@ impl Watch {
         self.queued.push(text);
     }
 
+    pub fn has_question(&self) -> bool {
+        !self.asking.is_empty()
+    }
+
     pub fn composing(&self) -> bool {
         self.composing
     }
@@ -255,9 +265,18 @@ impl Watch {
                 Action::None
             }
             _ if ctrl_c => Action::Back,
-            KeyCode::Enter if self.composing && !self.draft.trim().is_empty() => Action::Say {
-                text: self.draft.clone(),
-            },
+            // With a question open, what is typed is the reason for refusing it.
+            KeyCode::Enter if self.composing && !self.draft.trim().is_empty() => {
+                match self.asking.first() {
+                    Some(question) => Action::Deny {
+                        id: question.id.clone(),
+                        reason: self.draft.clone(),
+                    },
+                    None => Action::Say {
+                        text: self.draft.clone(),
+                    },
+                }
+            }
             KeyCode::Backspace if self.composing => {
                 self.draft.pop();
                 Action::None
@@ -402,7 +421,9 @@ pub fn draw(frame: &mut Frame, area: Rect, watch: &Watch) {
 }
 
 fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch) {
-    let title = if watch.composing {
+    let title = if watch.composing && watch.has_question() {
+        "Why? · Enter denies the request and sends this · Esc stops typing"
+    } else if watch.composing {
         "Message · Enter sends · Esc stops typing"
     } else {
         "Message · i to type"
@@ -504,7 +525,9 @@ fn draw_dialog(frame: &mut Frame, area: Rect, watch: &Watch, question: &Question
         choices.push(Span::raw(" allow   "));
     }
     choices.push(Span::styled(" n ", key));
-    choices.push(Span::raw(" deny (default)"));
+    choices.push(Span::raw(" deny (default)   "));
+    choices.push(Span::styled(" i ", key));
+    choices.push(Span::raw(" deny and say why"));
     lines.push(Line::from(choices));
 
     frame.render_widget(Clear, dialog);
@@ -736,6 +759,23 @@ mod tests {
         type_text(&mut w, "yes no quit");
         assert_eq!(w.draft, "yes no quit");
         assert_eq!(w.asking.len(), 1, "the question is still open");
+    }
+
+    #[test]
+    fn with_a_question_open_enter_denies_it_with_the_typed_reason() {
+        let mut w = watch();
+        require(&mut w, "c1", json!({"command": "rm -r build"}));
+        assert!(screen(&w, 100, 30).contains("deny and say why"));
+        w.on_key(press(KeyCode::Char('i')), SCREEN);
+        type_text(&mut w, "use make clean");
+        assert_eq!(
+            w.on_key(press(KeyCode::Enter), SCREEN),
+            Action::Deny {
+                id: "c1".into(),
+                reason: "use make clean".into()
+            }
+        );
+        assert!(screen(&w, 100, 30).contains("Why?"));
     }
 
     #[test]

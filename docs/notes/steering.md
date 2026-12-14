@@ -84,6 +84,23 @@ pi keeps); (c) pi has a second, lower-priority queue for "after you are done".
   header shows `N queued` until the log shows the message (or the run ends).
 - Only a `--detach` worker has a socket, so only a worker can be steered; a foreground run or a chat cannot.
 
+## Denying with a reason
+
+With a question open, `i` types the reason and Enter denies the call and sends it. The dialog says so (`i deny and say why`).
+
+- **Built from what exists:** a `Say` followed by an `Approve { allow: false }`. The model reads the refusal as the
+  call's result (`Permission denied: the user declined this call`), and the reason as the next user message, because
+  the queue drains at the top of the next turn. A loop-level test pins the trace (`call, result, user:reason, assistant`)
+  and the roles in the next request.
+- **Order matters:** the reason is sent first. The denial lets the loop move on, and a reason sent after it could miss
+  the next turn's drain and arrive a turn late. The test for this is a race by nature: with the order swapped it fails
+  6 runs in 9, not every time.
+- **Rejected: put the reason on the call's result (or the `approval.decision` event).** It ties the reason to the call
+  exactly, which is what Claude Code appears to do (observed behaviour, not read from source). It needs `Approver` to
+  return more than `ApprovalChoice`, a new field on the event, and every implementer changed. Cost of ours: the
+  reason is a separate user message, so the model infers which call it is about from adjacency.
+- If the reason is sent and the denial then fails, the reason stays queued and the dialog stays open; `n` still works.
+
 ## What breaks next
 
 - A session that already ended (`run.end`) cannot take a steer; resuming it with a new message is `forge --resume`.
