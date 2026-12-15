@@ -1,0 +1,228 @@
+//! A pane: a program on a PTY plus a terminal emulator (ticket #2,
+//! `docs/notes/emulator.md`; spec decision "one grid, two readers").
+//!
+//! The problem this solves: a shell writes escape sequences ("move the cursor
+//! back two columns", "switch to the alternate screen"), so the bytes are not
+//! the screen. Something has to interpret them, and the person and the model
+//! must read the *same* interpretation. That something is `vt100::Parser`; this
+//! type is the glue that feeds it from a real PTY.
+//!
+//! NAIVE: this is the library piece only. There is no server, no resize, no
+//! scrollback reading and no rendering for a client yet. Tickets #3 (server),
+//! #6 (TUI) and #7 (agent tools) add those, each on top of `screen_text`.
+
+use std::ffi::OsString;
+use std::io::{Read, Write};
+use std::num::NonZeroU16;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+use crate::tools::bash::is_credential;
+
+/// What the program is told its terminal is. Our earlier terminals said `dumb`
+/// so programs would not draw; a pane exists to host programs that do.
+const TERM: &str = "xterm-256color";
+
+/// Lines kept above the visible screen. NAIVE: a fixed number; ticket #9 (mouse
+/// wheel) and the model's scrollback tail decide what is actually needed.
+const SCROLLBACK_LINES: usize = 1000;
+
+/// What to run, and how big its screen is.
+#[derive(Debug, Clone)]
+pub struct PaneSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub rows: u16,
+    pub cols: u16,
+}
+
+impl PaneSpec {
+    /// A command on an 80x24 screen, the size every terminal defaults to.
+    pub fn command<I, S>(program: &str, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            program: program.into(),
+            args: args.into_iter().map(Into::into).collect(),
+            cwd: None,
+            rows: 24,
+            cols: 80,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct PaneError(String);
+
+impl std::fmt::Display for PaneError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PaneError {}
+
+/// `portable-pty` reports `anyhow::Error`; only its message matters here.
+fn failed(what: &str, error: impl std::fmt::Display) -> PaneError {
+    PaneError(format!("{what}: {error}"))
+}
+
+/// A running program and the screen it has drawn so far.
+pub struct Pane {
+    /// Shared with the reader thread, which is the only writer. A `Mutex`, not
+    /// a channel: readers want the *current* screen, never a queue of changes.
+    screen: Arc<Mutex<vt100::Parser>>,
+    writer: Mutex<Box<dyn Write + Send>>,
+    child: Mutex<Box<dyn Child + Send + Sync>>,
+    /// Held so the PTY stays open for the pane's life; resizing (a later
+    /// ticket) goes through it. Dropping it hangs up the terminal.
+    _master: Box<dyn MasterPty + Send>,
+}
+
+impl Pane {
+    pub fn spawn(spec: &PaneSpec) -> Result<Self, PaneError> {
+        // A screen with no rows or columns has nowhere to put a cursor, and the
+        // emulator refuses to build one.
+        let (Some(rows), Some(cols)) = (NonZeroU16::new(spec.rows), NonZeroU16::new(spec.cols))
+        else {
+            return Err(PaneError(
+                "a pane needs at least one row and one column".into(),
+            ));
+        };
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: spec.rows,
+                cols: spec.cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| failed("cannot open a terminal", e))?;
+
+        let mut builder = CommandBuilder::new(&spec.program);
+        builder.args(&spec.args);
+        if let Some(cwd) = &spec.cwd {
+            builder.cwd(cwd);
+        }
+        builder.env_clear();
+        for (name, value) in pane_env(std::env::vars_os()) {
+            builder.env(name, value);
+        }
+
+        let child = pair
+            .slave
+            .spawn_command(builder)
+            .map_err(|e| failed("cannot start the program", e))?;
+        // Only the program holds the slave now, so its exit ends our reads.
+        drop(pair.slave);
+
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| failed("cannot read the terminal", e))?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| failed("cannot write to the terminal", e))?;
+
+        let screen = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK_LINES)));
+        let feeding = screen.clone();
+        // A plain thread: the master is a blocking file descriptor, the same
+        // reason `tools::pty` uses one.
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                lock(&feeding).process(&chunk[..n]);
+            }
+        });
+
+        Ok(Self {
+            screen,
+            writer: Mutex::new(writer),
+            child: Mutex::new(child),
+            _master: pair.master,
+        })
+    }
+
+    /// The visible screen as plain text, one line per row, no colours, no
+    /// escape bytes, trailing blank space trimmed. This is what the model reads.
+    pub fn screen_text(&self) -> String {
+        lock(&self.screen).screen().contents()
+    }
+
+    /// `(row, column)` of the cursor, both from zero.
+    pub fn cursor(&self) -> (u16, u16) {
+        lock(&self.screen).screen().cursor_position()
+    }
+
+    /// Type bytes into the program, as a keyboard would.
+    ///
+    /// NAIVE: a blocking write. A program that is not reading can stall the
+    /// caller once the kernel buffer fills; `tools::pty` wraps this in
+    /// `spawn_blocking`, and the server (ticket #3) will do the same.
+    pub fn send(&self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut writer = lock(&self.writer);
+        writer.write_all(bytes)?;
+        writer.flush()
+    }
+}
+
+impl Drop for Pane {
+    fn drop(&mut self) {
+        // Killing the program that leads the PTY's session makes the kernel hang
+        // up the terminal on the rest of its process group, so a shell's
+        // children go too. NAIVE: a program that starts its own session escapes.
+        let _ = lock(&self.child).kill();
+    }
+}
+
+/// A poisoned lock means the reader thread panicked mid-write. The screen text
+/// is still valid text, so show it rather than panic the caller too.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The environment a pane's program starts with: ours without credentials, plus
+/// a real terminal type.
+///
+/// Why strip credentials: the model can type into a pane, so a pane must not
+/// hand it keys the person exported. This is the same rule `bash` applies.
+/// Pure on purpose, so a test can check it without touching the process's own
+/// environment (which other tests read at the same time).
+fn pane_env(inherited: impl Iterator<Item = (OsString, OsString)>) -> Vec<(OsString, OsString)> {
+    let mut env: Vec<_> = inherited.filter(|(name, _)| !is_credential(name)).collect();
+    env.retain(|(name, _)| name != "TERM");
+    env.push(("TERM".into(), TERM.into()));
+    env
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        list.iter().map(|(k, v)| (k.into(), v.into())).collect()
+    }
+
+    #[test]
+    fn credentials_are_dropped_and_the_rest_kept() {
+        let env = pane_env(pairs(&[("PATH", "/bin"), ("OPENAI_API_KEY", "sk-secret")]).into_iter());
+        assert!(env.iter().any(|(k, _)| k == "PATH"));
+        assert!(!env.iter().any(|(k, _)| k == "OPENAI_API_KEY"));
+    }
+
+    #[test]
+    fn term_is_ours_even_when_the_parent_says_dumb() {
+        let env = pane_env(pairs(&[("TERM", "dumb")]).into_iter());
+        let terms: Vec<_> = env.iter().filter(|(k, _)| k == "TERM").collect();
+        assert_eq!(terms.len(), 1);
+        assert_eq!(terms[0].1, "xterm-256color");
+    }
+}

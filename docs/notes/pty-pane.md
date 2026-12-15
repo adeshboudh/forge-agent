@@ -150,3 +150,12 @@ denial let the loop move on. The test for it failed once in a full run (it had p
 one `Type` uses: `Say` now answers (`Reply::Said`) once it is queued, and the TUI waits for that before sending the
 denial. 25 of 25 repeats of that test pass. The lesson is general: two requests on two connections have no order unless
 the client waits for the first answer.
+
+## Correction, 2026-12-15 (ticket #2)
+
+The "Our terminals do not draw" section above rejected a `vt100` emulator because our terminals run with `TERM=dumb`.
+That held while terminals were only driven by the model. The workspace spec (issue #1, ADR 0001) puts shells a person
+types into beside the agent, and those run vim and htop, so `vt100` is now the choice. `src/pane.rs` is the first
+piece: a pane runs a program with `TERM=xterm-256color` and its screen text comes from the emulator. The old
+`tools::pty` terminals still use `dumb` until ticket #7 replaces them. Reasoning and the alternative
+(`alacritty_terminal`) are in `emulator.md`.
