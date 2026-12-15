@@ -12,10 +12,21 @@
 //! gets a reply, including malformed ones, so a client that waits for an
 //! answer can never hang on a skipped line.
 //!
-//! NAIVE: the tree is one level (spaces hold panes; tabs and splits are
-//! ticket #5), IDs are counters (a restart reuses them, but nothing persists
-//! yet), and input is UTF-8 text (raw keys and mouse wait for the TUI in
-//! ticket #6). The server never touches the agent loop (ticket #4).
+//! Layout (ticket #5): each space holds tabs, each tab a binary split tree of
+//! panes (see `crate::tree`, which owns the rules with no I/O). Splitting,
+//! resizing and closing recompute rectangles and resize the real PTYs to
+//! match, so `stty size` inside a pane agrees with the layout the client
+//! draws. One client at a time is the controlling client: it sets sizes, a
+//! second one taking over detaches the first, and session ids ride along as
+//! plain data until ticket #4 hosts the loops.
+//!
+//! NAIVE: IDs are counters (a restart reuses them, but nothing persists yet),
+//! and input is UTF-8 text (raw keys and mouse wait for the TUI in ticket #6).
+//! The server never touches the agent loop (ticket #4). Overlap detection is
+//! exact path equality: `/tmp` and `/tmp/` count as different folders until a
+//! later ticket canonicalises. The legacy `CreatePane`/`ClosePane` ops bypass
+//! the controlling-client check so the ticket #3 tests keep passing without
+//! taking control; the TUI (ticket #6) uses the tab ops, which are gated.
 
 use std::collections::HashMap;
 use std::fs;
@@ -33,6 +44,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::pane::{Pane, PaneSpec, Snapshot};
+use crate::tree::{Direction, Node, SpaceLayout};
 
 /// A request fits on one line; this bounds what a confused client can make
 /// the server buffer. Same value as `session::control`.
@@ -98,12 +110,76 @@ pub enum Request {
         force: bool,
     },
     Status,
+    CreateTab {
+        space: String,
+    },
+    CloseTab {
+        space: String,
+        tab: String,
+    },
+    /// Split `pane`, running `program` in the new half. `client` names the
+    /// caller for the controlling-client check.
+    SplitPane {
+        space: String,
+        tab: String,
+        pane: String,
+        direction: Direction,
+        ratio: f64,
+        program: String,
+        args: Vec<String>,
+        client: String,
+    },
+    /// Move a split border. Only the controlling client may set sizes.
+    ResizeSplit {
+        space: String,
+        tab: String,
+        split: String,
+        ratio: f64,
+        client: String,
+    },
+    FocusPane {
+        space: String,
+        tab: String,
+        pane: String,
+    },
+    FocusTab {
+        space: String,
+        tab: String,
+    },
+    /// Read the layout the client draws: rectangles plus the tree behind them.
+    GetLayout {
+        space: String,
+        tab: String,
+    },
+    /// The controlling client's terminal size. Resizes every pane to match.
+    SetSize {
+        space: String,
+        rows: u16,
+        cols: u16,
+        client: String,
+    },
+    /// Become the controlling client, detaching whoever held it.
+    TakeControl {
+        client: String,
+    },
+    /// Wait until `client` is no longer the controlling client, then answer
+    /// `Detached`. The server holds this reply open, which is the push: the
+    /// old client learns about the takeover without polling.
+    WatchControl {
+        client: String,
+    },
+    /// Record session ids on a space as plain data. Hosting the loops is
+    /// ticket #4; `/new` is ticket #8.
+    SetSession {
+        space: String,
+        session: String,
+    },
 }
 
 /// One server answer. `Error` carries request-level failures (no such space,
 /// a program that would not start); a missing or dead server never reaches
 /// this type, it is a client-side `ServerError`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "reply", rename_all = "snake_case")]
 pub enum Reply {
     SpaceCreated {
@@ -131,6 +207,35 @@ pub enum Reply {
         spaces: usize,
         panes: usize,
     },
+    TabCreated {
+        space: String,
+        tab: String,
+    },
+    TabClosed,
+    SplitCreated {
+        space: String,
+        tab: String,
+        pane: String,
+        split: String,
+    },
+    Resized,
+    Focused,
+    Layout {
+        space: String,
+        tab: String,
+        rows: u16,
+        cols: u16,
+        root: Option<Node>,
+        panes: Vec<LayoutPane>,
+        focused: Option<String>,
+    },
+    SizeSet,
+    ControlTaken {
+        previous: Option<String>,
+    },
+    /// Answers a `WatchControl` once another client takes over.
+    Detached,
+    SessionSet,
     Error {
         message: String,
     },
@@ -142,6 +247,49 @@ pub struct SpaceInfo {
     pub id: String,
     pub folder: String,
     pub panes: Vec<PaneInfo>,
+    /// Tabs in creation order. Empty when every tab was closed.
+    pub tabs: Vec<TabInfo>,
+    /// Which tab the client shows, if any.
+    pub focused_tab: Option<String>,
+    /// Ids of the other spaces open on the same folder. Non-empty is the
+    /// overlap warning: two agents may edit the same files.
+    pub overlaps: Vec<String>,
+    /// The space's current session, if one was recorded.
+    pub current_session: Option<String>,
+    /// Earlier session ids, oldest first.
+    pub previous_sessions: Vec<String>,
+}
+
+/// One tab: its panes in tree order plus which one has the keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabInfo {
+    pub id: String,
+    pub focused: Option<String>,
+    pub panes: Vec<String>,
+}
+
+/// Where one pane sits in its tab, for the client to draw.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutPane {
+    pub id: String,
+    pub row: u16,
+    pub col: u16,
+    pub rows: u16,
+    pub cols: u16,
+    pub focused: bool,
+    pub running: bool,
+}
+
+/// The decoded answer to `GetLayout` and `SetSize`, shared by tests and CLI.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutInfo {
+    pub space: String,
+    pub tab: String,
+    pub rows: u16,
+    pub cols: u16,
+    pub root: Option<Node>,
+    pub panes: Vec<LayoutPane>,
+    pub focused: Option<String>,
 }
 
 /// One pane and whether its program is still alive. A client that sees a
@@ -168,13 +316,23 @@ pub fn socket_path(dir: &Path) -> PathBuf {
     dir.join("server.sock")
 }
 
-/// A space: a folder and the shells opened on it. Several spaces may share
-/// one folder (parent spec); the server does not lock, it only shows the
-/// overlap to clients via `ListSpaces`.
+/// A space: a folder, its tabs and the shells opened on it. Several spaces may
+/// share one folder (parent spec); the server does not lock, it only shows
+/// the overlap to clients via `ListSpaces`.
 struct Space {
     folder: PathBuf,
     panes: HashMap<String, Arc<Pane>>,
+    layout: SpaceLayout,
+    /// The controlling client's terminal size. Every tab fills it, so every
+    /// pane's PTY is a rectangle cut from this.
+    terminal: (u16, u16),
+    current_session: Option<String>,
+    previous_sessions: Vec<String>,
 }
+
+/// The terminal size a fresh space assumes: the default every terminal
+/// starts with. `SetSize` replaces it per space.
+const DEFAULT_TERMINAL: (u16, u16) = (24, 80);
 
 /// Everything the accept loop and the handlers share. Panes live here, in
 /// no connection task, which is why a pane outlives every client.
@@ -182,31 +340,63 @@ struct State {
     spaces: Mutex<HashMap<String, Space>>,
     next_space: AtomicU64,
     next_pane: AtomicU64,
+    next_tab: AtomicU64,
+    /// Who sets pane sizes right now. `None` before anyone attaches.
+    controller: Mutex<Option<String>>,
+    /// Woken on every takeover so `WatchControl` handlers can answer.
+    control_changed: tokio::sync::Notify,
 }
 
 impl State {
     fn list(&self) -> Vec<SpaceInfo> {
-        let mut spaces: Vec<SpaceInfo> = lock(&self.spaces)
+        let spaces = lock(&self.spaces);
+        // Overlap is exact path equality (see the module NAIVE note).
+        let mut out: Vec<SpaceInfo> = spaces
             .iter()
-            .map(|(id, space)| SpaceInfo {
-                id: id.clone(),
-                folder: space.folder.display().to_string(),
-                panes: {
-                    let mut panes: Vec<PaneInfo> = space
-                        .panes
-                        .iter()
-                        .map(|(id, pane)| PaneInfo {
-                            id: id.clone(),
-                            running: pane.is_running(),
-                        })
-                        .collect();
-                    panes.sort_by(|a, b| a.id.cmp(&b.id));
-                    panes
-                },
+            .map(|(id, space)| {
+                let mut overlaps: Vec<String> = spaces
+                    .iter()
+                    .filter(|(other, seen)| *other != id && seen.folder == space.folder)
+                    .map(|(other, _)| other.clone())
+                    .collect();
+                overlaps.sort();
+                SpaceInfo {
+                    id: id.clone(),
+                    folder: space.folder.display().to_string(),
+                    panes: {
+                        let mut panes: Vec<PaneInfo> = space
+                            .panes
+                            .iter()
+                            .map(|(id, pane)| PaneInfo {
+                                id: id.clone(),
+                                running: pane.is_running(),
+                            })
+                            .collect();
+                        panes.sort_by(|a, b| a.id.cmp(&b.id));
+                        panes
+                    },
+                    tabs: {
+                        let mut tabs: Vec<TabInfo> = space
+                            .layout
+                            .tabs()
+                            .map(|tab| TabInfo {
+                                id: tab.id.clone(),
+                                focused: tab.focused.clone(),
+                                panes: tab.leaves(),
+                            })
+                            .collect();
+                        tabs.sort_by(|a, b| a.id.cmp(&b.id));
+                        tabs
+                    },
+                    focused_tab: space.layout.focused_tab.clone(),
+                    overlaps,
+                    current_session: space.current_session.clone(),
+                    previous_sessions: space.previous_sessions.clone(),
+                }
             })
             .collect();
-        spaces.sort_by(|a, b| a.id.cmp(&b.id));
-        spaces
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
     }
 
     /// Live panes anywhere, as `(space, pane)` pairs for error messages.
@@ -221,6 +411,88 @@ impl State {
         }
         live.sort();
         live
+    }
+
+    /// The current controlling client, if any.
+    fn controller(&self) -> Option<String> {
+        lock(&self.controller).clone()
+    }
+
+    /// Reject callers that are not the controlling client. Open before anyone
+    /// attaches: the first client takes control explicitly.
+    fn check_control(&self, client: &str) -> Result<(), String> {
+        match self.controller() {
+            Some(current) if current != client => Err(format!(
+                "client {client:?} is not the controlling client (held by {current:?})"
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Rectangles plus focus for one tab, cut from its space's terminal size.
+fn layout_info(space_id: &str, tab_id: &str, space: &Space) -> Result<LayoutInfo, String> {
+    let Some(tab) = space.layout.get(tab_id) else {
+        return Err(format!("no such tab {tab_id:?}"));
+    };
+    let (rows, cols) = space.terminal;
+    let mut panes: Vec<LayoutPane> = tab
+        .layout(rows, cols)
+        .into_iter()
+        .map(|rect| {
+            let running = space.panes.get(&rect.pane).is_some_and(|p| p.is_running());
+            LayoutPane {
+                id: rect.pane.clone(),
+                row: rect.row,
+                col: rect.col,
+                rows: rect.rows,
+                cols: rect.cols,
+                focused: tab.focused.as_deref() == Some(rect.pane.as_str()),
+                running,
+            }
+        })
+        .collect();
+    panes.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(LayoutInfo {
+        space: space_id.to_owned(),
+        tab: tab_id.to_owned(),
+        rows,
+        cols,
+        root: tab.root().cloned(),
+        panes,
+        focused: tab.focused.clone(),
+    })
+}
+
+/// Resize every pane of one tab to its layout rectangle. The tree is already
+/// updated when this runs; a PTY that refuses to resize fails the request.
+fn resize_tab_panes(space: &Space, tab_id: &str) -> Result<(), String> {
+    let Some(tab) = space.layout.get(tab_id) else {
+        return Err(format!("no such tab {tab_id:?}"));
+    };
+    let (rows, cols) = space.terminal;
+    for rect in tab.layout(rows, cols) {
+        let Some(pane) = space.panes.get(&rect.pane) else {
+            return Err(format!(
+                "pane {:?} is in the tree but has no shell",
+                rect.pane
+            ));
+        };
+        pane.resize(rect.rows, rect.cols)
+            .map_err(|e| format!("cannot resize pane {:?}: {e}", rect.pane))?;
+    }
+    Ok(())
+}
+
+fn layout_reply(info: &LayoutInfo) -> Reply {
+    Reply::Layout {
+        space: info.space.clone(),
+        tab: info.tab.clone(),
+        rows: info.rows,
+        cols: info.cols,
+        root: info.root.clone(),
+        panes: info.panes.clone(),
+        focused: info.focused.clone(),
     }
 }
 
@@ -248,15 +520,26 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
             if folder.is_empty() {
                 return failed("a space needs a folder");
             }
-            let id = format!("space-{}", state.next_space.fetch_add(1, Ordering::Relaxed));
+            let space_id = format!("space-{}", state.next_space.fetch_add(1, Ordering::Relaxed));
+            let tab_id = format!("tab-{}", state.next_tab.fetch_add(1, Ordering::Relaxed));
+            let mut layout = SpaceLayout::new();
+            // A space opens with one empty tab focused, so the client can
+            // type into it straight away. Creating the tab cannot fail: the
+            // layout just made it.
+            let _ = layout.create_tab(&tab_id);
+            let _ = layout.focus_tab(&tab_id);
             lock(&state.spaces).insert(
-                id.clone(),
+                space_id.clone(),
                 Space {
                     folder: folder.into(),
                     panes: HashMap::new(),
+                    layout,
+                    terminal: DEFAULT_TERMINAL,
+                    current_session: None,
+                    previous_sessions: Vec::new(),
                 },
             );
-            (Reply::SpaceCreated { space: id }, false)
+            (Reply::SpaceCreated { space: space_id }, false)
         }
         Request::ListSpaces => (
             Reply::Spaces {
@@ -281,6 +564,19 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
             let Some(open) = spaces.get_mut(&space) else {
                 return failed(format!("no such space {space:?}"));
             };
+            // Legacy path, kept for the ticket #3 tests: the pane joins the
+            // focused tab (a fresh tab when the space has none), splitting
+            // the focused pane when the tab is already occupied.
+            if open.layout.focused_tab.is_none() {
+                let tab = format!("tab-{}", state.next_tab.fetch_add(1, Ordering::Relaxed));
+                if let Err(error) = open.layout.create_tab(&tab) {
+                    return failed(error.to_string());
+                }
+                if let Err(error) = open.layout.focus_tab(&tab) {
+                    return failed(error.to_string());
+                }
+            }
+            let tab_id = open.layout.focused_tab.clone().unwrap_or_default();
             let spec = PaneSpec {
                 program,
                 args,
@@ -288,14 +584,48 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
                 rows,
                 cols,
             };
-            match Pane::spawn(&spec) {
-                Ok(pane) => {
-                    let id = format!("pane-{}", state.next_pane.fetch_add(1, Ordering::Relaxed));
-                    open.panes.insert(id.clone(), Arc::new(pane));
-                    (Reply::PaneCreated { space, pane: id }, false)
-                }
-                Err(error) => failed(format!("cannot start the program: {error}")),
+            let pane = match Pane::spawn(&spec) {
+                Ok(pane) => Arc::new(pane),
+                Err(error) => return failed(format!("cannot start the program: {error}")),
+            };
+            let id = format!("pane-{}", state.next_pane.fetch_add(1, Ordering::Relaxed));
+            let tab = open.layout.tabs().find(|t| t.id == tab_id).map(|t| {
+                (
+                    t.is_empty(),
+                    t.focused.clone(),
+                    t.leaves().into_iter().next(),
+                )
+            });
+            let Some((empty, focused, first)) = tab else {
+                return failed(format!("no such tab {tab_id:?}"));
+            };
+            let placed = if empty {
+                open.layout
+                    .get_mut(&tab_id)
+                    .expect("tab just found")
+                    .place(&id)
+                    .map_err(|e| e.to_string())
+            } else {
+                // Split the focused pane, or the first leaf when focus was
+                // lost, straight down the middle.
+                let target = focused.or(first).unwrap_or_default();
+                open.layout
+                    .get_mut(&tab_id)
+                    .expect("tab just found")
+                    .split(&target, &id, Direction::Vertical, 0.5)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            };
+            if let Err(error) = placed {
+                return failed(error);
             }
+            open.panes.insert(id.clone(), pane);
+            if let Err(error) = resize_tab_panes(open, &tab_id) {
+                open.panes.remove(&id);
+                let _ = open.layout.remove_pane(&id);
+                return failed(error);
+            }
+            (Reply::PaneCreated { space, pane: id }, false)
         }
         Request::SendInput { space, pane, data } => {
             let found = lock(&state.spaces)
@@ -346,10 +676,20 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
             let Some(open) = spaces.get_mut(&space) else {
                 return failed(format!("no such space {space:?}"));
             };
-            match open.panes.remove(&pane) {
-                // Dropping the last `Arc` kills the program (see `Pane`).
-                Some(_) => (Reply::PaneClosed, false),
-                None => failed(format!("no such pane {pane:?} in {space:?}")),
+            if !open.panes.contains_key(&pane) {
+                return failed(format!("no such pane {pane:?} in {space:?}"));
+            }
+            // Drop the shell first so a failing tree update cannot strand it.
+            open.panes.remove(&pane);
+            // Dropping the last `Arc` kills the program (see `Pane`).
+            match open.layout.remove_pane(&pane) {
+                Ok((tab_id, tab_closed)) => {
+                    if !tab_closed && let Err(error) = resize_tab_panes(open, &tab_id) {
+                        return failed(error);
+                    }
+                    (Reply::PaneClosed, false)
+                }
+                Err(error) => failed(error.to_string()),
             }
         }
         Request::CloseSpace { space, force } => {
@@ -411,6 +751,230 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
                 },
                 false,
             )
+        }
+        Request::CreateTab { space } => {
+            let mut spaces = lock(&state.spaces);
+            let Some(open) = spaces.get_mut(&space) else {
+                return failed(format!("no such space {space:?}"));
+            };
+            let tab = format!("tab-{}", state.next_tab.fetch_add(1, Ordering::Relaxed));
+            if let Err(error) = open.layout.create_tab(&tab) {
+                return failed(error.to_string());
+            }
+            (Reply::TabCreated { space, tab }, false)
+        }
+        Request::CloseTab { space, tab } => {
+            let mut spaces = lock(&state.spaces);
+            let Some(open) = spaces.get_mut(&space) else {
+                return failed(format!("no such space {space:?}"));
+            };
+            match open.layout.close_tab(&tab) {
+                Ok(removed) => {
+                    // Dropping the last `Arc` kills each program.
+                    for pane in removed {
+                        open.panes.remove(&pane);
+                    }
+                    (Reply::TabClosed, false)
+                }
+                Err(error) => failed(error.to_string()),
+            }
+        }
+        Request::SplitPane {
+            space,
+            tab,
+            pane,
+            direction,
+            ratio,
+            program,
+            args,
+            client,
+        } => {
+            if let Err(error) = state.check_control(&client) {
+                return failed(error);
+            }
+            if program.is_empty() {
+                return failed("a pane needs a program to run");
+            }
+            let mut spaces = lock(&state.spaces);
+            let Some(open) = spaces.get_mut(&space) else {
+                return failed(format!("no such space {space:?}"));
+            };
+            let folder = open.folder.clone();
+            let terminal = open.terminal;
+            let Some(target) = open
+                .layout
+                .get(&tab)
+                .filter(|t| t.contains(&pane))
+                .map(|t| t.id.clone())
+            else {
+                return failed(match open.layout.get(&tab) {
+                    Some(_) => format!("no such pane {pane:?} here"),
+                    None => format!("no such tab {tab:?}"),
+                });
+            };
+            let _ = target;
+            let spec = PaneSpec {
+                program,
+                args,
+                cwd: Some(folder),
+                rows: terminal.0,
+                cols: terminal.1,
+            };
+            let shell = match Pane::spawn(&spec) {
+                Ok(shell) => Arc::new(shell),
+                Err(error) => return failed(format!("cannot start the program: {error}")),
+            };
+            let id = format!("pane-{}", state.next_pane.fetch_add(1, Ordering::Relaxed));
+            let split = {
+                let Some(layout_tab) = open.layout.get_mut(&tab) else {
+                    return failed(format!("no such tab {tab:?}"));
+                };
+                match layout_tab.split(&pane, &id, direction, ratio) {
+                    Ok(split) => split,
+                    Err(error) => return failed(error.to_string()),
+                }
+            };
+            open.panes.insert(id.clone(), shell);
+            if let Err(error) = resize_tab_panes(open, &tab) {
+                open.panes.remove(&id);
+                let _ = open.layout.remove_pane(&id);
+                return failed(error);
+            }
+            (
+                Reply::SplitCreated {
+                    space,
+                    tab,
+                    pane: id,
+                    split,
+                },
+                false,
+            )
+        }
+        Request::ResizeSplit {
+            space,
+            tab,
+            split,
+            ratio,
+            client,
+        } => {
+            if let Err(error) = state.check_control(&client) {
+                return failed(error);
+            }
+            let mut spaces = lock(&state.spaces);
+            let Some(open) = spaces.get_mut(&space) else {
+                return failed(format!("no such space {space:?}"));
+            };
+            let Some(layout_tab) = open.layout.get_mut(&tab) else {
+                return failed(format!("no such tab {tab:?}"));
+            };
+            if let Err(error) = layout_tab.resize_split(&split, ratio) {
+                return failed(error.to_string());
+            }
+            if let Err(error) = resize_tab_panes(open, &tab) {
+                return failed(error);
+            }
+            (Reply::Resized, false)
+        }
+        Request::FocusPane { space, tab, pane } => {
+            let mut spaces = lock(&state.spaces);
+            let Some(open) = spaces.get_mut(&space) else {
+                return failed(format!("no such space {space:?}"));
+            };
+            let Some(layout_tab) = open.layout.get_mut(&tab) else {
+                return failed(format!("no such tab {tab:?}"));
+            };
+            if let Err(error) = layout_tab.focus(&pane) {
+                return failed(error.to_string());
+            }
+            // Focusing a pane shows its tab too.
+            let _ = open.layout.focus_tab(&tab);
+            (Reply::Focused, false)
+        }
+        Request::FocusTab { space, tab } => {
+            let mut spaces = lock(&state.spaces);
+            let Some(open) = spaces.get_mut(&space) else {
+                return failed(format!("no such space {space:?}"));
+            };
+            if let Err(error) = open.layout.focus_tab(&tab) {
+                return failed(error.to_string());
+            }
+            (Reply::Focused, false)
+        }
+        Request::GetLayout { space, tab } => {
+            let spaces = lock(&state.spaces);
+            let Some(open) = spaces.get(&space) else {
+                return failed(format!("no such space {space:?}"));
+            };
+            match layout_info(&space, &tab, open) {
+                Ok(info) => (layout_reply(&info), false),
+                Err(error) => failed(error),
+            }
+        }
+        Request::SetSize {
+            space,
+            rows,
+            cols,
+            client,
+        } => {
+            if let Err(error) = state.check_control(&client) {
+                return failed(error);
+            }
+            if rows == 0 || cols == 0 {
+                return failed("a pane needs at least one row and one column");
+            }
+            let mut spaces = lock(&state.spaces);
+            let Some(open) = spaces.get_mut(&space) else {
+                return failed(format!("no such space {space:?}"));
+            };
+            open.terminal = (rows, cols);
+            // Every tab fills the terminal, so every tab's panes resize.
+            let tabs: Vec<String> = open.layout.tabs().map(|t| t.id.clone()).collect();
+            for tab in tabs {
+                if let Err(error) = resize_tab_panes(open, &tab) {
+                    return failed(error);
+                }
+            }
+            (Reply::SizeSet, false)
+        }
+        Request::TakeControl { client } => {
+            if client.is_empty() {
+                return failed("a client needs a name to take control");
+            }
+            let previous = lock(&state.controller).replace(client);
+            // Wake every `WatchControl` handler: each rechecks and answers
+            // `Detached` to whoever lost control.
+            state.control_changed.notify_waiters();
+            (Reply::ControlTaken { previous }, false)
+        }
+        Request::WatchControl { client } => loop {
+            let current = state.controller();
+            if current.as_deref() != Some(client.as_str()) {
+                return (Reply::Detached, false);
+            }
+            state.control_changed.notified().await;
+        },
+        Request::SetSession { space, session } => {
+            if session.is_empty() {
+                return failed("a session needs an id");
+            }
+            let mut spaces = lock(&state.spaces);
+            let Some(open) = spaces.get_mut(&space) else {
+                return failed(format!("no such space {space:?}"));
+            };
+            match &open.current_session {
+                Some(current) if current == &session => {}
+                Some(current) => {
+                    let old = current.clone();
+                    if open.previous_sessions.last() != Some(&old) {
+                        open.previous_sessions.push(old);
+                    }
+                    open.current_session = Some(session);
+                }
+                None => {
+                    open.current_session = Some(session);
+                }
+            }
+            (Reply::SessionSet, false)
         }
     }
 }
@@ -492,6 +1056,9 @@ pub fn serve(dir: &Path) -> Result<RunningServer, ServerError> {
         spaces: Mutex::new(HashMap::new()),
         next_space: AtomicU64::new(1),
         next_pane: AtomicU64::new(1),
+        next_tab: AtomicU64::new(1),
+        controller: Mutex::new(None),
+        control_changed: tokio::sync::Notify::new(),
     });
     let cancel = CancellationToken::new();
     let task = {
@@ -791,6 +1358,203 @@ impl Client {
         match self.roundtrip(&Request::Status).await? {
             Reply::Status { pid, spaces, panes } => Ok(StatusInfo { pid, spaces, panes }),
             reply => Err(Self::unexpected(reply, "a status")),
+        }
+    }
+
+    pub async fn create_tab(&self, space: &str) -> Result<String, ServerError> {
+        match self
+            .roundtrip(&Request::CreateTab {
+                space: space.into(),
+            })
+            .await?
+        {
+            Reply::TabCreated { tab, .. } => Ok(tab),
+            reply => Err(Self::unexpected(reply, "a tab")),
+        }
+    }
+
+    pub async fn close_tab(&self, space: &str, tab: &str) -> Result<(), ServerError> {
+        match self
+            .roundtrip(&Request::CloseTab {
+                space: space.into(),
+                tab: tab.into(),
+            })
+            .await?
+        {
+            Reply::TabClosed => Ok(()),
+            reply => Err(Self::unexpected(reply, "a closed tab")),
+        }
+    }
+
+    /// Split `pane`, running `program` in the new half. Returns the new pane
+    /// id and the split id that `resize_split` moves.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn split_pane(
+        &self,
+        space: &str,
+        tab: &str,
+        pane: &str,
+        direction: Direction,
+        ratio: f64,
+        program: &str,
+        args: Vec<String>,
+        client: &str,
+    ) -> Result<(String, String), ServerError> {
+        match self
+            .roundtrip(&Request::SplitPane {
+                space: space.into(),
+                tab: tab.into(),
+                pane: pane.into(),
+                direction,
+                ratio,
+                program: program.into(),
+                args,
+                client: client.into(),
+            })
+            .await?
+        {
+            Reply::SplitCreated { pane, split, .. } => Ok((pane, split)),
+            reply => Err(Self::unexpected(reply, "a split pane")),
+        }
+    }
+
+    pub async fn resize_split(
+        &self,
+        space: &str,
+        tab: &str,
+        split: &str,
+        ratio: f64,
+        client: &str,
+    ) -> Result<(), ServerError> {
+        match self
+            .roundtrip(&Request::ResizeSplit {
+                space: space.into(),
+                tab: tab.into(),
+                split: split.into(),
+                ratio,
+                client: client.into(),
+            })
+            .await?
+        {
+            Reply::Resized => Ok(()),
+            reply => Err(Self::unexpected(reply, "a resized split")),
+        }
+    }
+
+    pub async fn focus_pane(&self, space: &str, tab: &str, pane: &str) -> Result<(), ServerError> {
+        match self
+            .roundtrip(&Request::FocusPane {
+                space: space.into(),
+                tab: tab.into(),
+                pane: pane.into(),
+            })
+            .await?
+        {
+            Reply::Focused => Ok(()),
+            reply => Err(Self::unexpected(reply, "a focused pane")),
+        }
+    }
+
+    pub async fn focus_tab(&self, space: &str, tab: &str) -> Result<(), ServerError> {
+        match self
+            .roundtrip(&Request::FocusTab {
+                space: space.into(),
+                tab: tab.into(),
+            })
+            .await?
+        {
+            Reply::Focused => Ok(()),
+            reply => Err(Self::unexpected(reply, "a focused tab")),
+        }
+    }
+
+    pub async fn get_layout(&self, space: &str, tab: &str) -> Result<LayoutInfo, ServerError> {
+        match self
+            .roundtrip(&Request::GetLayout {
+                space: space.into(),
+                tab: tab.into(),
+            })
+            .await?
+        {
+            Reply::Layout {
+                space,
+                tab,
+                rows,
+                cols,
+                root,
+                panes,
+                focused,
+            } => Ok(LayoutInfo {
+                space,
+                tab,
+                rows,
+                cols,
+                root,
+                panes,
+                focused,
+            }),
+            reply => Err(Self::unexpected(reply, "a layout")),
+        }
+    }
+
+    pub async fn set_size(
+        &self,
+        space: &str,
+        rows: u16,
+        cols: u16,
+        client: &str,
+    ) -> Result<(), ServerError> {
+        match self
+            .roundtrip(&Request::SetSize {
+                space: space.into(),
+                rows,
+                cols,
+                client: client.into(),
+            })
+            .await?
+        {
+            Reply::SizeSet => Ok(()),
+            reply => Err(Self::unexpected(reply, "a size")),
+        }
+    }
+
+    /// Become the controlling client. Returns the previous holder, if any.
+    pub async fn take_control(&self, client: &str) -> Result<Option<String>, ServerError> {
+        match self
+            .roundtrip(&Request::TakeControl {
+                client: client.into(),
+            })
+            .await?
+        {
+            Reply::ControlTaken { previous } => Ok(previous),
+            reply => Err(Self::unexpected(reply, "control")),
+        }
+    }
+
+    /// Wait until `client` loses control, then return. The server holds this
+    /// reply open until another client takes over.
+    pub async fn watch_control(&self, client: &str) -> Result<(), ServerError> {
+        match self
+            .roundtrip(&Request::WatchControl {
+                client: client.into(),
+            })
+            .await?
+        {
+            Reply::Detached => Ok(()),
+            reply => Err(Self::unexpected(reply, "a detach notice")),
+        }
+    }
+
+    pub async fn set_session(&self, space: &str, session: &str) -> Result<(), ServerError> {
+        match self
+            .roundtrip(&Request::SetSession {
+                space: space.into(),
+                session: session.into(),
+            })
+            .await?
+        {
+            Reply::SessionSet => Ok(()),
+            reply => Err(Self::unexpected(reply, "a session")),
         }
     }
 }
