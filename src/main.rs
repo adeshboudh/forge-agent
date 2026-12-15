@@ -3,23 +3,20 @@
 
 mod approval;
 mod attach;
-mod chat;
 mod connect;
 mod detach;
 mod doctor;
 mod input;
 mod render;
 mod server_flow;
-mod tui;
 mod update;
 
 use std::env;
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use chat::{Accounts, Input};
 use clap::{Parser, Subcommand, ValueEnum};
 use forge::agent::compaction::CompactionConfig;
 use forge::agent::events::StopReason;
@@ -41,7 +38,6 @@ use forge::tools::find_files::FindFiles;
 use forge::tools::grep::Grep;
 use forge::tools::list_directory::ListDirectory;
 use forge::tools::load_skill::LoadSkill;
-use forge::tools::pty::Ptys;
 use forge::tools::read_file::ReadFile;
 use forge::tools::registry::ToolRegistry;
 use forge::tools::todo_write::TodoWrite;
@@ -61,7 +57,7 @@ use tokio_util::sync::CancellationToken;
     subcommand_negates_reqs = true
 )]
 struct Cli {
-    /// What the agent should do. Without one, forge starts a chat.
+    /// What the agent should do. Without one, forge opens the workspace.
     prompt: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
@@ -96,8 +92,6 @@ struct Cli {
 enum Command {
     /// List sessions and what each is doing.
     Ps,
-    /// A live fleet view of every session, with CPU and RAM. Read only.
-    Tui,
     /// Watch a session and answer its approvals. Closing this never stops it.
     Attach {
         /// The id `forge ps` shows.
@@ -201,7 +195,6 @@ async fn main() -> ExitCode {
     // None of these involve the model, so none needs a key.
     match &cli.command {
         Some(Command::Ps) => return server_flow::ps().await,
-        Some(Command::Tui) => return tui().await,
         Some(Command::Attach { id }) => return attach(id).await,
         Some(Command::Cancel { id }) => return cancel(id).await,
         Some(Command::Doctor) => return doctor::doctor().await,
@@ -212,12 +205,11 @@ async fn main() -> ExitCode {
         None => {}
     }
 
-    // Plain `forge` with no prompt opens the single-screen workspace TUI on
-    // the current folder's space (tickets #6 and #8) -- but only on a
-    // terminal. Into a pipe the old line chat (or its "nobody to chat with"
-    // error) stays, so scripts and tests keep the old behaviour. The chat
-    // pane owns sessions now, so --resume/--model/--context-window ride along
-    // to the workspace instead of keeping the old chat.
+    // Plain `forge` with no prompt opens the single-screen workspace on the
+    // current folder's space (tickets #6 and #8): the chat lives in a pane
+    // there. Into a pipe there is no screen, so that is a usage error. The
+    // chat pane owns sessions now, so --resume/--model/--context-window ride
+    // along to the workspace.
     if cli.prompt.is_none()
         && cli.command.is_none()
         && !cli.detach
@@ -227,16 +219,16 @@ async fn main() -> ExitCode {
         return workspace(cli.resume, cli.model, cli.context_window).await;
     }
 
-    // No prompt means a chat, which needs a person: approvals are typed and
-    // Ctrl-C is a keypress. Piped input is a mistake in how forge was invoked.
+    // No prompt means the workspace, which needs a person at a terminal.
+    // Piped input is a mistake in how forge was invoked.
     if cli.detach && cli.prompt.is_none() {
         eprintln!("forge: --detach needs a prompt: there is nobody to chat with in the background");
         return ExitCode::from(USAGE);
     }
-    if cli.prompt.is_none() && !std::io::stdin().is_terminal() {
+    if cli.prompt.is_none() && cli.worker.is_none() {
         eprintln!(
-            "forge: no prompt given, and stdin is not a terminal, so there is nobody to chat \
-             with. Give a prompt: forge \"...\""
+            "forge: no prompt given, and this is not a terminal, so the workspace \
+             cannot open. Give a prompt: forge \"...\""
         );
         return ExitCode::from(USAGE);
     }
@@ -258,8 +250,9 @@ async fn main() -> ExitCode {
             return ExitCode::from(USAGE);
         }
     };
-    // With a prompt there is no chat to type /connect in, so a missing key is
-    // an error. Without one the chat opens and /connect can fix it.
+    // With a prompt a missing key is an error: there is no prompt-less run
+    // left to type /connect in. Without one the workspace opens and its chat
+    // pane can fix it.
     if startup.needs_key && cli.prompt.is_some() {
         eprintln!("forge: {}", startup.missing_key_message());
         return ExitCode::from(USAGE);
@@ -410,65 +403,6 @@ impl Connection {
     }
 }
 
-/// Points the running session at whatever `/connect` or `/logout` just left on
-/// disk. Compares before and after, so cancelling a prompt, or logging out of
-/// a provider that is not in use, changes nothing.
-struct LiveAccounts<A> {
-    inner: A,
-    board: Arc<Switchboard>,
-}
-
-impl<A: Accounts> LiveAccounts<A> {
-    fn current() -> Option<Connection> {
-        startup().ok()?.connection(None)
-    }
-
-    fn apply<W: Write>(&self, before: Option<Connection>, out: &mut W) -> std::io::Result<()> {
-        let after = Self::current();
-        if after == before {
-            return Ok(());
-        }
-        match after {
-            Some(connection) => {
-                let notice = connection.data_notice();
-                let label = format!("{} / {}", connection.provider.id, connection.model);
-                match connection.attach(&self.board) {
-                    Ok(()) => writeln!(out, "now using {label}")?,
-                    Err(error) => writeln!(out, "connected, but cannot use it: {error}")?,
-                }
-                if let Some(notice) = notice {
-                    writeln!(out, "{notice}")?;
-                }
-            }
-            None => {
-                self.board.disconnect();
-                writeln!(out, "no provider connected. Type /connect to add one.")?;
-            }
-        }
-        Ok(())
-    }
-}
-
-impl<A: Accounts> Accounts for LiveAccounts<A> {
-    async fn connect<I: Input, W: Write>(
-        &mut self,
-        args: &str,
-        input: &mut I,
-        out: &mut W,
-        interrupt: &Notify,
-    ) -> std::io::Result<()> {
-        let before = Self::current();
-        self.inner.connect(args, input, out, interrupt).await?;
-        self.apply(before, out)
-    }
-
-    async fn logout<W: Write>(&mut self, args: &str, out: &mut W) -> std::io::Result<()> {
-        let before = Self::current();
-        self.inner.logout(args, out).await?;
-        self.apply(before, out)
-    }
-}
-
 fn home_sessions() -> Result<PathBuf, String> {
     let home = env::var_os("HOME").ok_or("HOME is not set")?;
     Ok(sessions_dir(Path::new(&home)))
@@ -547,34 +481,8 @@ fn sessions_dir(home: &Path) -> PathBuf {
     home.join(".forge-agent/sessions")
 }
 
-async fn tui() -> ExitCode {
-    // A full-screen view needs a screen; into a pipe it would write escape codes.
-    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        eprintln!("forge: tui needs a terminal. For a script, use: forge ps");
-        return ExitCode::from(USAGE);
-    }
-    // The view blocks on the keyboard, so it gets its own thread; it sends
-    // requests back through this runtime's handle.
-    let runtime = tokio::runtime::Handle::current();
-    let result = match home_sessions() {
-        Ok(dir) => tokio::task::spawn_blocking(move || tui::run(&dir, runtime))
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|ran| ran.map_err(|e| e.to_string())),
-        Err(error) => Err(error),
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("forge: {error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
 /// Plain `forge` on a terminal: the single-screen workspace (tickets #6 and
-/// #8) with the chat pane. Kept beside `tui()` until ticket #13 deletes the
-/// old view.
+/// #8) with the chat pane.
 async fn workspace(
     resume: Option<String>,
     model: Option<String>,
@@ -773,7 +681,8 @@ fn completion(shell: CompletionShell) -> ExitCode {
 
 async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::error::Error>> {
     // Headless prompts run on the server (ticket #4): the CLI only renders
-    // events. The chat (no prompt) and `--worker` copies stay local.
+    // events. Only `--worker` copies stay local, running what they were
+    // started with.
     if cli.prompt.is_some() && cli.worker.is_none() {
         let mode = match cli.mode {
             Mode::Plan => "plan",
@@ -820,12 +729,6 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     registry.register(Arc::new(EditFile))?;
     registry.register(Arc::new(WriteFile))?;
     registry.register(Arc::new(Bash))?;
-    // One set of terminals per session process for the old watch pane, which
-    // still reads them through `session::terminals` until ticket #13 deletes
-    // it. The model-facing `pty_*` tools are gone (ticket #7): server-hosted
-    // loops drive panes through the pane tools instead, and this local path
-    // has no spaces to bind them to.
-    let ptys = Arc::new(Ptys::default());
     registry.register(Arc::new(TodoWrite))?;
 
     let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
@@ -895,7 +798,6 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     // Only a worker has a socket, so only a worker can be told things mid-run.
     if let Some(server) = &control {
         runtime = runtime.with_inbox(server.inbox());
-        server.offer_terminals(ptys.clone());
     }
 
     // Ctrl-C stops a one-shot run. In a chat it means different things at the
@@ -928,9 +830,8 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
 
     let (sender, mut events) = mpsc::channel(64);
     // The worker prints nothing: its events are in the log, for `attach`. A
-    // closed channel is how the runtime learns nobody is watching. A chat
-    // renders in its own loop, so its output stays in order with the prompt.
-    let printer = if worker || prompt.is_none() {
+    // closed channel is how the runtime learns nobody is watching.
+    let printer = if worker {
         drop(events);
         None
     } else {
@@ -943,34 +844,9 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     };
     let reason = match prompt {
         Some(prompt) => runtime.run(&prompt, &mut session, sender, cancel).await?,
-        None => {
-            eprintln!("chat: /help for commands, Ctrl-D to leave");
-            if !board.is_connected() {
-                eprintln!("no provider connected yet. Type /connect to add one.");
-            }
-            drop(sender);
-            let mut out = std::io::stderr();
-            let mut renderer = render::Renderer::stdout();
-            let mut accounts = LiveAccounts {
-                inner: connect::Connections::new(
-                    home.join(".forge-agent"),
-                    |name: &str| env::var(name).ok(),
-                    connect::Live,
-                ),
-                board: board.clone(),
-            };
-            chat::chat(
-                &runtime,
-                &mut session,
-                &mut input::StdinInput,
-                &mut out,
-                &mut accounts,
-                &mut |event| renderer.render(event),
-                &pressed,
-            )
-            .await?;
-            StopReason::FinalResponse
-        }
+        // Only a hand-run `--worker` without its prompt gets here; `main`
+        // already refuses prompt-less runs. The line chat is deleted.
+        None => return Err("a worker needs the prompt it was started with".into()),
     };
     if let Some(printer) = printer {
         printer.await?;

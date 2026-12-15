@@ -7,7 +7,6 @@ pub mod grep;
 pub mod list_directory;
 mod listing;
 pub mod load_skill;
-pub mod pty;
 pub mod read_file;
 pub mod registry;
 pub mod todo_write;
