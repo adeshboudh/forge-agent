@@ -125,6 +125,11 @@ pub enum Request {
         force: bool,
     },
     Status,
+    /// Re-read the config file without restarting. The server owns no
+    /// config-driven state yet (ticket #12): this re-validates the file so
+    /// a typo fails here instead of at the next TUI start, and later
+    /// tickets (#9 mouse, #10 agents) hook their state onto it.
+    ReloadConfig,
     CreateTab {
         space: String,
     },
@@ -278,6 +283,8 @@ pub enum Reply {
         spaces: usize,
         panes: usize,
     },
+    /// The config file re-read cleanly.
+    ConfigReloaded,
     TabCreated {
         space: String,
         tab: String,
@@ -429,8 +436,9 @@ const DEFAULT_TERMINAL: (u16, u16) = (24, 80);
 /// live here too: each loop runs as a task behind a catch boundary (ticket
 /// #4), so one panicking loop cannot take the shells or the other loops down.
 struct State {
-    /// The state directory, for the `[agents]` config kind detection reads on
-    /// every `PaneKinds` call (ticket #10).
+    /// The state directory (`~/.forge-agent`): where the socket, the sessions and
+    /// the config file live. Read per call for the `[agents]` table (`PaneKinds`,
+    /// ticket #10) and re-validated by `ReloadConfig` (ticket #12).
     dir: PathBuf,
     spaces: Mutex<HashMap<String, Space>>,
     next_space: AtomicU64,
@@ -1184,6 +1192,14 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
                 },
                 false,
             )
+        }
+        Request::ReloadConfig => {
+            // Warnings (unknown keys from parallel tickets) do not fail a
+            // reload; only an invalid entry does, naming file, line and key.
+            match crate::config_cmd::check(&state.dir) {
+                Ok(_) => (Reply::ConfigReloaded, false),
+                Err(message) => failed(message),
+            }
         }
         Request::CreateTab { space } => {
             let mut spaces = lock(&state.spaces);
@@ -1965,6 +1981,15 @@ impl Client {
         match self.roundtrip(&Request::Status).await? {
             Reply::Status { pid, spaces, panes } => Ok(StatusInfo { pid, spaces, panes }),
             reply => Err(Self::unexpected(reply, "a status")),
+        }
+    }
+
+    /// Ask the running server to re-read the config file without
+    /// restarting. Fails naming file, line and key when it is invalid.
+    pub async fn reload_config(&self) -> Result<(), ServerError> {
+        match self.roundtrip(&Request::ReloadConfig).await? {
+            Reply::ConfigReloaded => Ok(()),
+            reply => Err(Self::unexpected(reply, "a reloaded config")),
         }
     }
 

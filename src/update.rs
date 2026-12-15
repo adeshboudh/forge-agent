@@ -20,7 +20,7 @@ use tokio::process::Command;
 
 const INSTALLER: &str = include_str!("../scripts/install.sh");
 const LATEST: &str = "https://api.github.com/repos/adeshboudh/forge-agent/releases/latest";
-const CURRENT: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const USAGE: u8 = 2;
 
 pub async fn update() -> ExitCode {
@@ -83,8 +83,9 @@ fn managed_elsewhere(exe: &Path) -> Option<&'static str> {
 }
 
 /// The newest release's tag. `FORGE_UPDATE_URL` replaces the address so tests
-/// need no network.
-async fn latest_tag() -> Result<String, String> {
+/// need no network. `pub(crate)` so `doctor` reuses this instead of its own
+/// release lookup.
+pub(crate) async fn latest_tag() -> Result<String, String> {
     let url = std::env::var("FORGE_UPDATE_URL").unwrap_or_else(|_| LATEST.into());
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -127,8 +128,9 @@ fn parse(version: &str) -> Option<[u64; 3]> {
 }
 
 /// Strictly newer. A tag that cannot be read is never newer: better to do
-/// nothing than to "update" to something unknown.
-fn is_newer(latest: &str, current: &str) -> bool {
+/// nothing than to "update" to something unknown. `pub(crate)` so `doctor`
+/// reuses the same comparison as `update`.
+pub(crate) fn is_newer(latest: &str, current: &str) -> bool {
     match (parse(latest), parse(current)) {
         (Some(latest), Some(current)) => latest > current,
         _ => false,
