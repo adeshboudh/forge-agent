@@ -107,6 +107,22 @@ pub enum Request {
         space: String,
         pane: String,
     },
+    /// The scrolled view for the mouse wheel (ticket #9): the screen
+    /// `offset` rows up in the scrollback. Additive: `ReadFormatted` is
+    /// untouched. The emulator's scroll position is shared state, so this
+    /// is served the way `Pane::snapshot` does it (move, copy, move back,
+    /// under one lock).
+    ReadPaneView {
+        space: String,
+        pane: String,
+        offset: usize,
+    },
+    /// The mouse tracking a pane's program asked for (ticket #9): the mode
+    /// and encoding the TUI must re-encode forwarded events in.
+    PaneMouse {
+        space: String,
+        pane: String,
+    },
     ClosePane {
         space: String,
         pane: String,
@@ -244,6 +260,19 @@ pub enum Reply {
     Formatted {
         rows: Vec<Vec<FormattedCell>>,
         cursor: (u16, u16),
+    },
+    /// The scrolled view: cells `offset` rows up, plus the total history
+    /// and the clamped offset so the client snaps back to live on output.
+    PaneView {
+        rows: Vec<Vec<FormattedCell>>,
+        cursor: (u16, u16),
+        total: usize,
+        offset: usize,
+    },
+    /// The mouse tracking a pane's program asked for.
+    PaneMouse {
+        mode: crate::mouse::MouseMode,
+        encoding: crate::mouse::MouseEncoding,
     },
     PaneClosed,
     SpaceClosed,
@@ -751,6 +780,44 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
                 },
                 false,
             )
+        }
+        Request::ReadPaneView {
+            space,
+            pane,
+            offset,
+        } => {
+            let found = lock(&state.spaces)
+                .get(&space)
+                .and_then(|open| open.panes.get(&pane).cloned());
+            let Some(target) = found else {
+                return failed(match lock(&state.spaces).contains_key(&space) {
+                    true => format!("no such pane {pane:?} in {space:?}"),
+                    false => format!("no such space {space:?}"),
+                });
+            };
+            let (drawn, total, at) = target.formatted_at(offset);
+            (
+                Reply::PaneView {
+                    rows: drawn.rows,
+                    cursor: drawn.cursor,
+                    total,
+                    offset: at,
+                },
+                false,
+            )
+        }
+        Request::PaneMouse { space, pane } => {
+            let found = lock(&state.spaces)
+                .get(&space)
+                .and_then(|open| open.panes.get(&pane).cloned());
+            let Some(target) = found else {
+                return failed(match lock(&state.spaces).contains_key(&space) {
+                    true => format!("no such pane {pane:?} in {space:?}"),
+                    false => format!("no such space {space:?}"),
+                });
+            };
+            let (mode, encoding) = target.mouse_mode();
+            (Reply::PaneMouse { mode, encoding }, false)
         }
         Request::ClosePane { space, pane } => {
             let mut spaces = lock(&state.spaces);
@@ -1515,6 +1582,54 @@ impl Client {
                 Ok(crate::pane::FormattedSnapshot { rows, cursor })
             }
             reply => Err(Self::unexpected(reply, "a formatted screen")),
+        }
+    }
+
+    /// The scrolled view `offset` rows up, for the mouse wheel. Returns the
+    /// cells plus the total history and the clamped offset.
+    pub async fn pane_view(
+        &self,
+        space: &str,
+        pane: &str,
+        offset: usize,
+    ) -> Result<(crate::pane::FormattedSnapshot, usize, usize), ServerError> {
+        match self
+            .roundtrip(&Request::ReadPaneView {
+                space: space.into(),
+                pane: pane.into(),
+                offset,
+            })
+            .await?
+        {
+            Reply::PaneView {
+                rows,
+                cursor,
+                total,
+                offset,
+            } => Ok((
+                crate::pane::FormattedSnapshot { rows, cursor },
+                total,
+                offset,
+            )),
+            reply => Err(Self::unexpected(reply, "a scrolled view")),
+        }
+    }
+
+    /// The mouse tracking a pane's program asked for.
+    pub async fn pane_mouse(
+        &self,
+        space: &str,
+        pane: &str,
+    ) -> Result<(crate::mouse::MouseMode, crate::mouse::MouseEncoding), ServerError> {
+        match self
+            .roundtrip(&Request::PaneMouse {
+                space: space.into(),
+                pane: pane.into(),
+            })
+            .await?
+        {
+            Reply::PaneMouse { mode, encoding } => Ok((mode, encoding)),
+            reply => Err(Self::unexpected(reply, "a mouse mode")),
         }
     }
 
