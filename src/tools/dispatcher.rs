@@ -7,6 +7,8 @@
 //! Every failure becomes a `ToolOutcome`. Providers reject a history with an
 //! unanswered call, and the model learns from a failure it can read.
 
+use std::sync::Arc;
+
 use super::registry::ToolRegistry;
 use super::tool::{Invocation, ToolContext, ToolOutcome, ToolRisk, truncate};
 use crate::providers::provider::ModelToolCall;
@@ -35,11 +37,23 @@ pub fn check(
         )));
     };
     let risk = tool.risk();
-    let invocation = tool.prepare(call.args.clone()).map_err(ToolOutcome::fail)?;
+    let invocation = Arc::clone(&tool)
+        .prepare(call.args.clone())
+        .map_err(ToolOutcome::fail)?;
+    let mut decision = decide(mode, risk);
+    // A tool may name what the person is agreeing to (ticket #11: an agent
+    // program forge cannot govern). The rule still decides allow/ask/deny;
+    // this only extends the question, never the answer.
+    if let PermissionDecision::Ask { reason } = &mut decision
+        && let Some(note) = tool.approval_note(&call.args)
+    {
+        reason.push_str("; ");
+        reason.push_str(&note);
+    }
     Ok(Checked {
         invocation,
         risk,
-        decision: decide(mode, risk),
+        decision,
     })
 }
 

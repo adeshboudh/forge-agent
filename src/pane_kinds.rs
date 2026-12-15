@@ -104,6 +104,11 @@ pub struct PaneKindInfo {
     /// The starting agent's label, if it set one. Present means the kind was
     /// overridden to `Agent` (or the pane exited since).
     pub label: Option<String>,
+    /// Permanent sub-agent marker (ticket #11): true once the pane ran an
+    /// agent-table program or carried a starter's label. Never cleared, so an
+    /// old reply without this field reads as "not marked".
+    #[serde(default)]
+    pub ungoverned: bool,
 }
 
 /// The observable facts `classify` needs. The server's reader fills these from
@@ -121,8 +126,16 @@ pub struct PaneFacts {
     /// Basename of its `argv[0]`, if read. Catches interpreters whose comm is
     /// truncated and wrappers whose comm differs from the command.
     pub fg_argv0: Option<String>,
+    /// Basename of its script argument, if it runs one: when `argv[0]` is an
+    /// interpreter (a shell, `python3`, `node`), the program's real name is
+    /// `argv[1]` (a shebang script, `sh /tmp/x/codex`). `None` otherwise.
+    pub fg_script: Option<String>,
     /// The pane root program's comm, for when the foreground is gone.
     pub root_comm: Option<String>,
+    /// Basename of the root's script argument, same rule as `fg_script`.
+    /// Catches a pane whose root is `sh` running a script named `codex` while
+    /// a `sleep` child holds the foreground.
+    pub root_script: Option<String>,
     /// Listening ports owned by sockets in the pane's process tree.
     pub listening_ports: Vec<u16>,
     /// Time since the pane last produced output.
@@ -162,6 +175,80 @@ fn shell_names() -> &'static [&'static str] {
     ]
 }
 
+/// Basename of a program name for table matching: the path stripped, a leading
+/// `-` (login shells) dropped, lowercased. `true` when it names an agent.
+pub fn is_agent_name(raw: &str, agent_names: &[String]) -> bool {
+    let want = short_name(raw);
+    agent_names.iter().any(|n| n.to_lowercase() == want)
+}
+
+/// Programs whose `argv[1]` names the real program: shells plus the usual
+/// script interpreters. `env` covers `#!/usr/bin/env node` shims (the script
+/// is `argv[2]` there, handled in `script_arg`).
+fn interpreter_names() -> &'static [&'static str] {
+    &[
+        "sh",
+        "bash",
+        "dash",
+        "zsh",
+        "fish",
+        "ksh",
+        "ash",
+        "tcsh",
+        "csh",
+        "nu",
+        "elvish",
+        "pwsh",
+        "powershell",
+        "xonsh",
+        "ion",
+        "python",
+        "python3",
+        "node",
+        "deno",
+        "bun",
+        "ruby",
+        "perl",
+        "env",
+    ]
+}
+
+/// The script a process runs, if `cmdline` shows an interpreter up front:
+/// `argv[1]`, or `argv[2]` behind `env` (`env node script.js`). Flags are
+/// never a script, so `-c` and friends yield `None`.
+///
+/// NAIVE: a data file handed to an interpreter reads as a program
+/// (`python3 codex` where `codex` is not code). The name has to collide with
+/// the agent table for that to bite, and the starter's label cannot fix a
+/// false negative the other way -- observation is heuristic by design, and
+/// the marker is permanent either way.
+fn script_arg(cmdline: &[String]) -> Option<String> {
+    let (first, rest) = cmdline.split_first()?;
+    let interp = short_name(first);
+    if !interpreter_names().contains(&interp.as_str()) {
+        return None;
+    }
+    // `env` names its program in argv[1] and the script after it.
+    let rest = if interp == "env" {
+        let (_, rest) = rest.split_first()?;
+        // `env VAR=x prog` puts assignments first; the script is the first
+        // word that is neither an assignment nor a flag.
+        let pos = rest
+            .iter()
+            .position(|w| !w.contains('=') && !w.starts_with('-'))
+            .unwrap_or(0);
+        &rest[pos..]
+    } else {
+        rest
+    };
+    let (script, _) = rest.split_first()?;
+    // `sh -c '...'` runs inline text, not a program under our table.
+    if script.starts_with('-') {
+        return None;
+    }
+    Some(short_name(script))
+}
+
 /// Basename of a path or argv[0], without a leading `-` (login shells exec as
 /// `-bash`). Lowercased for matching.
 fn short_name(raw: &str) -> String {
@@ -195,7 +282,15 @@ pub fn classify(facts: &PaneFacts, agent_names: &[String], idle_after: Duration)
     }
     let table: Vec<String> = agent_names.iter().map(|n| n.to_lowercase()).collect();
     let is_agent = |name: &str| table.iter().any(|n| n == name);
-    for candidate in [&facts.fg_comm, &facts.fg_argv0].into_iter().flatten() {
+    for candidate in [
+        &facts.fg_comm,
+        &facts.fg_argv0,
+        &facts.fg_script,
+        &facts.root_script,
+    ]
+    .into_iter()
+    .flatten()
+    {
         if is_agent(&short_name(candidate)) {
             return Classified {
                 kind: PaneKind::Agent,
@@ -454,6 +549,21 @@ fn strip_comment(line: &str) -> String {
     out
 }
 
+/// Whole `argv` words of one process, split on NUL. `None` when the process
+/// raced away or its command line is not UTF-8 text.
+#[cfg(target_os = "linux")]
+fn read_cmdline(pid: u32) -> Option<Vec<String>> {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .ok()
+        .and_then(|bytes| {
+            let words: Vec<String> = bytes
+                .split(|b| *b == 0)
+                .filter(|w| !w.is_empty())
+                .map(|w| String::from_utf8_lossy(w).into_owned())
+                .collect();
+            (!words.is_empty()).then_some(words)
+        })
+}
 /// Gather the facts for one pane from `/proc`. Every lookup is best-effort --
 /// processes exit and file descriptors vanish mid-scan, so a missing row means
 /// "unknown", never an error.
@@ -473,7 +583,9 @@ pub fn read_facts(
             fg_is_root: false,
             fg_comm: None,
             fg_argv0: None,
+            fg_script: None,
             root_comm: None,
+            root_script: None,
             listening_ports: Vec::new(),
             quiet_for,
             exited,
@@ -514,19 +626,14 @@ pub fn read_facts(
             .or_else(|| members.into_iter().next())
     });
     let fg_comm = fg_pid.and_then(|pid| procs.get(&pid).map(|(comm, _, _)| comm.clone()));
-    let fg_argv0 = fg_pid.and_then(|pid| {
-        std::fs::read(format!("/proc/{pid}/cmdline"))
-            .ok()
-            .and_then(|bytes| {
-                bytes
-                    .split(|b| *b == 0)
-                    .next()
-                    .filter(|first| !first.is_empty())
-                    .and_then(|first| String::from_utf8(first.to_vec()).ok())
-            })
-            .map(|argv0| short_name(&argv0))
-    });
+    let fg_cmdline = fg_pid.and_then(read_cmdline);
+    let fg_argv0 = fg_cmdline
+        .as_deref()
+        .and_then(|words| words.first().map(|argv0| short_name(argv0)));
+    let fg_script = fg_cmdline.as_deref().and_then(script_arg);
+    let root_cmdline = root_pid.and_then(read_cmdline);
     let root_comm = root_pid.and_then(|root| procs.get(&root).map(|(comm, _, _)| comm.clone()));
+    let root_script = root_cmdline.as_deref().and_then(script_arg);
     // Sockets owned by the pane's tree, matched against the kernel's listener
     // tables by inode.
     let mut inodes: HashSet<u64> = HashSet::new();
@@ -557,7 +664,9 @@ pub fn read_facts(
         fg_is_root: matches!((fg_pid, root_pid), (Some(fg), Some(root)) if fg == root),
         fg_comm,
         fg_argv0,
+        fg_script,
         root_comm,
+        root_script,
         listening_ports: ports,
         quiet_for,
         exited,
@@ -576,7 +685,9 @@ mod tests {
             fg_is_root: true,
             fg_comm: Some("bash".into()),
             fg_argv0: Some("bash".into()),
+            fg_script: None,
             root_comm: Some("bash".into()),
+            root_script: None,
             listening_ports: vec![],
             quiet_for: Duration::from_secs(1),
             exited: false,
@@ -753,6 +864,49 @@ mod tests {
         let tree = descendants(1, &map);
         assert!(tree.contains(&1) && tree.contains(&2) && tree.contains(&3));
         assert!(!tree.contains(&9));
+    }
+
+    #[test]
+    fn script_behind_an_interpreter_is_an_agent() {
+        // `sh /tmp/x/codex` with a `sleep` child in front: the foreground
+        // names are the interpreter and the sleeper, but the root runs the
+        // agent-table script.
+        let mut f = facts();
+        f.fg_pid = Some(101);
+        f.fg_is_root = false;
+        f.fg_comm = Some("sleep".into());
+        f.fg_argv0 = Some("sleep".into());
+        f.fg_script = None;
+        f.root_comm = Some("sh".into());
+        f.root_script = Some("codex".into());
+        let out = classify(&f, &agents(), DEFAULT_IDLE_AFTER);
+        assert_eq!(out.kind, PaneKind::Agent);
+    }
+
+    #[test]
+    fn inline_shell_text_is_not_a_script() {
+        // `sh -c '...'` has no script argument: the flag is never a program.
+        assert_eq!(
+            script_arg(&["sh".into(), "-c".into(), "codex".into()]),
+            None
+        );
+        assert_eq!(
+            script_arg(&["/bin/sh".into(), "/tmp/x/codex".into()]),
+            Some("codex".into())
+        );
+        assert_eq!(
+            script_arg(&["/usr/bin/env".into(), "node".into(), "/tmp/x/pi".into()]),
+            Some("pi".into())
+        );
+        assert_eq!(script_arg(&["sleep".into(), "30".into()]), None);
+    }
+
+    #[test]
+    fn program_names_match_by_basename() {
+        assert!(is_agent_name("/usr/local/bin/codex", &agents()));
+        assert!(is_agent_name("Claude", &agents()));
+        assert!(!is_agent_name("sleep", &agents()));
+        assert!(!is_agent_name("", &agents()));
     }
 
     #[test]

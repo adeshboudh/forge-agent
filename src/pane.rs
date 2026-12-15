@@ -167,6 +167,10 @@ pub struct Pane {
     /// forge's control, so the main agent's writes there are never refused
     /// for typing priority. Off unless something marks it.
     agent_exempt: AtomicBool,
+    /// Ticket #11's permanent marker: once a sub-agent pane, always one. Set
+    /// together with `agent_exempt` by `mark_ungoverned` and never cleared,
+    /// so clearing a label cannot unmark the pane.
+    ungoverned: AtomicBool,
     /// Held so the PTY stays open for the pane's life; `resize` goes through
     /// it. Dropping it hangs up the terminal.
     ///
@@ -250,6 +254,7 @@ impl Pane {
             child: Mutex::new(child),
             last_person: Mutex::new(None),
             agent_exempt: AtomicBool::new(false),
+            ungoverned: AtomicBool::new(false),
             _master: Mutex::new(pair.master),
         })
     }
@@ -456,9 +461,24 @@ impl Pane {
         self.agent_exempt.store(exempt, Ordering::Relaxed);
     }
 
-    /// Whether typing priority skips this pane.
+    /// Whether typing priority skips this pane. A permanently marked pane
+    /// stays exempt even if someone hands `set_agent_exempt(false)` a stale
+    /// reason to clear it: ungoverned is sticky, exemption follows it.
     pub fn is_agent_exempt(&self) -> bool {
-        self.agent_exempt.load(Ordering::Relaxed)
+        self.agent_exempt.load(Ordering::Relaxed) || self.ungoverned.load(Ordering::Relaxed)
+    }
+
+    /// Permanently mark this pane as running a sub-agent program forge does
+    /// not govern. One way: nothing here, and no model tool, ever clears it.
+    pub fn mark_ungoverned(&self) {
+        self.ungoverned.store(true, Ordering::Relaxed);
+        self.agent_exempt.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether this pane was marked as a sub-agent pane. Reported by the
+    /// server so the TUI can show it; the model has no tool that changes it.
+    pub fn is_ungoverned(&self) -> bool {
+        self.ungoverned.load(Ordering::Relaxed)
     }
 }
 

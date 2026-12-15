@@ -49,6 +49,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::pane::{Pane, Snapshot};
+use crate::pane_kinds::is_agent_name;
+use crate::sub_agents::ungoverned_note;
 use crate::tools::registry::ToolRegistry;
 use crate::tools::tool::{ToolContext, ToolOutcome, ToolRisk, TypedTool};
 use crate::tree::Direction;
@@ -142,6 +144,12 @@ pub trait AgentPanes: Send + Sync {
         ratio: f64,
     ) -> Result<(String, String), String>;
     fn close_pane(&self, space: &str, pane: &str) -> Result<(), String>;
+    /// Agent-table names for the approval note and creation-time marking.
+    /// Defaults to the built-in table; the server overrides it with its
+    /// `[agents]` config file.
+    fn agent_names(&self) -> Vec<String> {
+        crate::pane_kinds::default_agent_names()
+    }
 }
 
 fn no_such_pane(space: &str, pane: &str) -> String {
@@ -154,6 +162,13 @@ fn program_args(program: &str, args: &[String]) -> String {
     } else {
         format!("{program} {}", args.join(" "))
     }
+}
+
+/// The approval sentence when `program` names an agent-table program, else
+/// none. The permission rule still decides; this only names the missing
+/// governance in the question.
+fn agent_note(panes: &Arc<dyn AgentPanes>, program: &str) -> Option<String> {
+    is_agent_name(program, &panes.agent_names()).then(|| ungoverned_note(program))
 }
 
 // --- pane_list --------------------------------------------------------------
@@ -475,6 +490,9 @@ impl TypedTool for PaneCreate {
         // external effect like bash.
         ToolRisk::ExternalEffect
     }
+    fn approval_note(&self, args: &PaneCreateArgs) -> Option<String> {
+        agent_note(&self.panes, &args.program)
+    }
     fn validate(&self, args: &PaneCreateArgs) -> Result<(), String> {
         if args.program.trim().is_empty() {
             return Err("program: must not be empty".into());
@@ -533,6 +551,9 @@ impl TypedTool for PaneRun {
     }
     fn risk(&self) -> ToolRisk {
         ToolRisk::ExternalEffect
+    }
+    fn approval_note(&self, args: &PaneRunArgs) -> Option<String> {
+        agent_note(&self.panes, &args.program)
     }
     fn validate(&self, args: &PaneRunArgs) -> Result<(), String> {
         if args.program.trim().is_empty() {
@@ -607,6 +628,9 @@ impl TypedTool for PaneSplit {
     }
     fn risk(&self) -> ToolRisk {
         ToolRisk::ExternalEffect
+    }
+    fn approval_note(&self, args: &PaneSplitArgs) -> Option<String> {
+        agent_note(&self.panes, &args.program)
     }
     fn validate(&self, args: &PaneSplitArgs) -> Result<(), String> {
         if args.pane.trim().is_empty() {

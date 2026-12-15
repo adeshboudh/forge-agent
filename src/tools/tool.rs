@@ -97,6 +97,12 @@ pub trait Tool: Send + Sync {
     fn parameters(&self) -> Value;
     /// Parse and validate. Runs nothing.
     fn prepare(self: Arc<Self>, args: Value) -> Result<Box<dyn Invocation>, String>;
+    /// An extra sentence for the approval prompt, from the call's arguments
+    /// (ticket #11: starting an agent program names the missing governance).
+    /// Best-effort: `None` (or a failed parse inside) keeps the stock reason.
+    fn approval_note(&self, _args: &Value) -> Option<String> {
+        None
+    }
 }
 
 /// A validated call, ready to run once permitted.
@@ -118,6 +124,13 @@ pub trait TypedTool: Send + Sync + 'static {
     /// limit to the model; it does not enforce it.
     fn validate(&self, _args: &Self::Args) -> Result<(), String> {
         Ok(())
+    }
+
+    /// An extra sentence for the approval prompt, from validated arguments.
+    /// The blanket `Tool` impl parses the JSON and delegates here, so authors
+    /// write this, not the untyped version above.
+    fn approval_note(&self, _args: &Self::Args) -> Option<String> {
+        None
     }
 
     fn run(&self, args: Self::Args, ctx: ToolContext) -> impl Future<Output = ToolOutcome> + Send;
@@ -171,5 +184,12 @@ impl<T: TypedTool> Tool for T {
             serde_path_to_error::deserialize(args).map_err(|e| invalid(e.to_string()))?;
         self.validate(&args).map_err(invalid)?;
         Ok(Box::new(Prepared { tool: self, args }))
+    }
+
+    fn approval_note(&self, args: &Value) -> Option<String> {
+        // A call that would not validate has no note; `prepare` reports the
+        // real error and the stock reason stands.
+        let parsed: T::Args = serde_path_to_error::deserialize(args).ok()?;
+        TypedTool::approval_note(self, &parsed)
     }
 }

@@ -48,6 +48,7 @@ use crate::pane::{FormattedCell, InputSource, Pane, PaneSpec, Snapshot};
 use crate::pane_kinds::{self, AgentConfig, PaneKindInfo};
 use crate::pane_tools::{AgentPanes, TabSummary, check_agent_write};
 use crate::server_sessions::{SessionHost, SessionInfo};
+use crate::sub_agents::mark_if_agent;
 use crate::tree::{Direction, Node, SpaceLayout};
 
 /// A request fits on one line; this bounds what a confused client can make
@@ -658,6 +659,15 @@ impl ServerPanes {
             .cloned()
             .ok_or_else(|| crate::pane_tools::scoped_no_such_pane(space, pane))
     }
+
+    /// The `[agents]` table for creation-time marking. Falls back to the
+    /// defaults when the server is gone: kinds are lenient the same way.
+    fn agent_config(&self) -> AgentConfig {
+        self.state
+            .upgrade()
+            .map(|state| pane_kinds::load_agent_config(&state.dir))
+            .unwrap_or_default()
+    }
 }
 
 impl AgentPanes for ServerPanes {
@@ -665,6 +675,10 @@ impl AgentPanes for ServerPanes {
         self.state
             .upgrade()
             .is_some_and(|state| lock(&state.spaces).contains_key(space))
+    }
+
+    fn agent_names(&self) -> Vec<String> {
+        self.agent_config().names
     }
 
     fn summarize(&self, space: &str) -> Result<(Vec<TabSummary>, Option<String>), String> {
@@ -711,6 +725,7 @@ impl AgentPanes for ServerPanes {
         let Some(state) = self.state.upgrade() else {
             return Err("the server is gone".into());
         };
+        let agent_config = self.agent_config();
         let mut spaces = lock(&state.spaces);
         let Some(open) = spaces.get_mut(space) else {
             return Err(format!("no such space {space:?}"));
@@ -735,6 +750,9 @@ impl AgentPanes for ServerPanes {
             .expect("tab just created")
             .place(&id)
             .map_err(|e| e.to_string())?;
+        // Starting an agent program marks the pane before the first write, so
+        // the main agent's next keystroke is already exempt.
+        mark_if_agent(&shell, &spec.program, &agent_config);
         open.panes.insert(id.clone(), shell);
         if let Err(error) = resize_tab_panes(open, &tab) {
             open.panes.remove(&id);
@@ -811,6 +829,7 @@ impl AgentPanes for ServerPanes {
                 .map_err(|e| e.to_string())
         };
         placed?;
+        mark_if_agent(&shell, &spec.program, &self.agent_config());
         open.panes.insert(id.clone(), shell);
         if let Err(error) = resize_tab_panes(open, &tab_id) {
             open.panes.remove(&id);
@@ -864,6 +883,7 @@ impl AgentPanes for ServerPanes {
                 Err(error) => return Err(error.to_string()),
             }
         };
+        mark_if_agent(&shell, &spec.program, &self.agent_config());
         open.panes.insert(id.clone(), shell);
         if let Err(error) = resize_tab_panes(open, &tab_id) {
             open.panes.remove(&id);
@@ -906,11 +926,17 @@ fn failed(message: impl Into<String>) -> (Reply, bool) {
     )
 }
 
-/// Observe every pane in a space: kind, port, state and label (ticket #10).
-/// Runs on request, inline: each pane contributes one `/proc` scan on Linux
-/// (unknown elsewhere), which is cheap beside the screen grids the TUI polls
-/// at the same rate. Best-effort throughout -- a process that exits mid-scan
-/// reads as exited, never as an error.
+/// Observe every pane in a space: kind, port, state, label and the permanent
+/// sub-agent marker (ticket #11). Runs on request, inline: each pane
+/// contributes one `/proc` scan on Linux (unknown elsewhere), which is cheap
+/// beside the screen grids the TUI polls at the same rate. Best-effort
+/// throughout -- a process that exits mid-scan reads as exited, never as an
+/// error.
+///
+/// Marking is sticky: a pane observed as an agent, or carrying a starter's
+/// label, is marked ungoverned here (late discovery: the pane may have
+/// started as a shell and `exec`'d into an agent since). The marker never
+/// clears, so the report is monotonic within a pane's life.
 fn pane_kinds(space: &Space, config: &AgentConfig) -> Vec<PaneKindInfo> {
     let mut ids: Vec<&String> = space.panes.keys().collect();
     ids.sort();
@@ -921,6 +947,7 @@ fn pane_kinds(space: &Space, config: &AgentConfig) -> Vec<PaneKindInfo> {
         };
         let exited = !pane.is_running();
         let label = pane.label();
+        let labelled = label.as_deref().is_some_and(|l| !l.is_empty());
         #[cfg(target_os = "linux")]
         let classified = {
             let facts = pane_kinds::read_facts(
@@ -938,12 +965,18 @@ fn pane_kinds(space: &Space, config: &AgentConfig) -> Vec<PaneKindInfo> {
             port: None,
             state: pane_kinds::unknown_state(pane.quiet_for(), exited, config.idle_after),
         };
+        // Either signal -- observed agent program or starter's label -- marks
+        // the pane for life. Clearing the label later cannot unmark it.
+        if classified.kind == pane_kinds::PaneKind::Agent || labelled {
+            pane.mark_ungoverned();
+        }
         out.push(PaneKindInfo {
             pane: (*id).clone(),
             kind: classified.kind,
             port: classified.port,
             state: classified.state,
             label,
+            ungoverned: pane.is_ungoverned(),
         });
     }
     out
@@ -1057,6 +1090,14 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
             if let Err(error) = placed {
                 return failed(error);
             }
+            // Same creation-time mark as the agent pane tools: a pane born
+            // running an agent-table program is ungoverned from its first
+            // keystroke, even before the first kinds poll observes it.
+            mark_if_agent(
+                &pane,
+                &spec.program,
+                &pane_kinds::load_agent_config(&state.dir),
+            );
             open.panes.insert(id.clone(), pane);
             if let Err(error) = resize_tab_panes(open, &tab_id) {
                 open.panes.remove(&id);
@@ -1350,6 +1391,11 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
                     Err(error) => return failed(error.to_string()),
                 }
             };
+            mark_if_agent(
+                &shell,
+                &spec.program,
+                &pane_kinds::load_agent_config(&state.dir),
+            );
             open.panes.insert(id.clone(), shell);
             if let Err(error) = resize_tab_panes(open, &tab) {
                 open.panes.remove(&id);
@@ -1573,7 +1619,15 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
                     false => format!("no such space {space:?}"),
                 });
             };
-            target.set_label(if label.is_empty() { None } else { Some(label) });
+            // Any starter's label marks the pane as a sub-agent for life;
+            // clearing it back to observation cannot unmark it. The model has
+            // no tool that reaches this op with a label, and none that clears
+            // the marker.
+            let marked = !label.is_empty();
+            target.set_label(if marked { Some(label) } else { None });
+            if marked {
+                target.mark_ungoverned();
+            }
             (Reply::LabelSet, false)
         }
     }
