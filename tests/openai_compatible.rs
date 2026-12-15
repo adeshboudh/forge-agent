@@ -213,3 +213,75 @@ async fn cancellation_interrupts_a_silent_server() {
         .unwrap_err();
     assert_eq!(error, ProviderError::Cancelled);
 }
+
+// --- any provider, not just Meta ---------------------------------------------
+
+#[tokio::test]
+async fn the_models_endpoint_is_read_sorted_and_asked_with_the_key() {
+    let list = json!({"object": "list", "data": [
+        {"id": "zeta"}, {"id": "alpha", "owned_by": "x"}, {"id": "zeta"}
+    ]})
+    .to_string();
+    let mock = support::serve(vec![(200, list)]).await;
+    let ids = provider(&mock.url).list_models().await.unwrap();
+    assert_eq!(ids, ["alpha", "zeta"]);
+    let seen = mock.seen.lock().unwrap()[0].clone();
+    assert!(seen.head.starts_with("get /v1/models"), "{}", seen.head);
+    assert!(seen.head.contains("authorization: bearer llm_1_secret"));
+}
+
+#[tokio::test]
+async fn a_rejected_key_on_the_models_endpoint_is_an_auth_error_that_does_not_repeat_it() {
+    let mock = support::serve(vec![(401, r#"{"error":{"message":"bad key"}}"#.into())]).await;
+    let error = provider(&mock.url).list_models().await.unwrap_err();
+    assert!(matches!(error, ProviderError::Auth(_)), "{error:?}");
+    assert!(!format!("{error:?}").contains(KEY));
+}
+
+#[tokio::test]
+async fn a_server_without_a_models_list_or_with_a_strange_one_is_an_error_not_a_panic() {
+    for (status, body) in [
+        (404, "not found"),
+        (200, r#"{"models": []}"#),
+        (200, "<html>"),
+    ] {
+        let mock = support::serve(vec![(status, body.into())]).await;
+        assert!(
+            provider(&mock.url).list_models().await.is_err(),
+            "{status} {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_provider_with_no_key_sends_no_authorization_header() {
+    let mock = support::serve(vec![(
+        200,
+        reply(json!({"role": "assistant", "content": "ok"}), "stop"),
+    )])
+    .await;
+    let local = OpenAiCompatible::new("ollama", &mock.url, None).unwrap();
+    assert_eq!(local.id(), "ollama");
+    local
+        .generate(request(user()), CancellationToken::new())
+        .await
+        .unwrap();
+    let seen = mock.seen.lock().unwrap()[0].clone();
+    assert!(!seen.head.contains("authorization"), "{}", seen.head);
+}
+
+#[tokio::test]
+async fn a_trailing_slash_on_the_base_url_does_not_double_up() {
+    let mock = support::serve(vec![(200, json!({"data": []}).to_string())]).await;
+    let slashed = format!("{}/", mock.url);
+    OpenAiCompatible::new("x", &slashed, None)
+        .unwrap()
+        .list_models()
+        .await
+        .unwrap();
+    assert!(
+        mock.seen.lock().unwrap()[0]
+            .head
+            .starts_with("get /v1/models ")
+    );
+}

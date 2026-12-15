@@ -25,21 +25,72 @@ pub const META_DEFAULT_MODEL: &str = "muse-spark-1.3-contributor";
 /// Not `Debug`: it holds the API key.
 pub struct OpenAiCompatible {
     client: Client,
+    /// Recorded in `run.start`, so a log says which provider answered.
+    id: String,
     base_url: String,
-    api_key: String,
+    /// `None` for a server that wants no key (a local Ollama): no header is
+    /// sent at all, rather than an empty one some servers reject.
+    api_key: Option<String>,
 }
 
 impl OpenAiCompatible {
     pub fn meta(api_key: impl Into<String>) -> Result<Self, ProviderError> {
+        Self::new("meta", META_BASE_URL, Some(api_key.into()))
+    }
+
+    /// Any server that speaks this protocol. The key is sent to `base_url`, so
+    /// a caller takes the URL from the catalog, never from model output.
+    pub fn new(id: &str, base_url: &str, api_key: Option<String>) -> Result<Self, ProviderError> {
         let client = Client::builder()
             .timeout(Duration::from_secs(600))
             .build()
             .map_err(|e| ProviderError::Other(format!("cannot build HTTP client: {e}")))?;
         Ok(Self {
             client,
-            base_url: META_BASE_URL.into(),
-            api_key: api_key.into(),
+            id: id.into(),
+            base_url: base_url.trim_end_matches('/').into(),
+            api_key,
         })
+    }
+
+    fn authorized(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.api_key {
+            Some(key) => request.bearer_auth(key),
+            None => request,
+        }
+    }
+
+    /// The model ids the server offers. NAIVE: ids only. `/models` says
+    /// nothing reliable about tool support or context size, which is why
+    /// `qualify` exists. A server with no such endpoint answers 404 and the
+    /// caller falls back to asking for an id.
+    pub async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+        let response = self
+            .authorized(self.client.get(format!("{}/models", self.base_url)))
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(transport)?;
+        let status = response.status();
+        let body = response.bytes().await.map_err(transport)?;
+        if !status.is_success() {
+            return Err(failure(status, &body));
+        }
+        #[derive(Deserialize)]
+        struct List {
+            data: Vec<Entry>,
+        }
+        #[derive(Deserialize)]
+        struct Entry {
+            id: String,
+        }
+        let list: List = serde_json::from_slice(&body).map_err(|_| {
+            ProviderError::Other("the model list was not in the usual shape".into())
+        })?;
+        let mut ids: Vec<String> = list.data.into_iter().map(|e| e.id).collect();
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
     }
 
     /// The key is sent to whatever host this names.
@@ -60,9 +111,10 @@ impl OpenAiCompatible {
             wire["stream_options"] = json!({"include_usage": true});
         }
         let response = self
-            .client
-            .post(format!("{}/chat/completions", self.base_url))
-            .bearer_auth(&self.api_key)
+            .authorized(
+                self.client
+                    .post(format!("{}/chat/completions", self.base_url)),
+            )
             .json(&wire)
             .send()
             .await
@@ -90,7 +142,7 @@ impl OpenAiCompatible {
 
 impl LlmProvider for OpenAiCompatible {
     fn id(&self) -> &str {
-        "meta"
+        &self.id
     }
 
     fn capabilities(&self) -> ProviderCapabilities {

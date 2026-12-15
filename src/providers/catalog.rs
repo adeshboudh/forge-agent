@@ -85,3 +85,12 @@ pub const CATALOG: &[ProviderInfo] = &[
 pub fn find(id: &str) -> Option<&'static ProviderInfo> {
     CATALOG.iter().find(|p| p.id == id)
 }
+
+/// Ids become JSON keys and are typed by people, so keep them boring.
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 40
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}

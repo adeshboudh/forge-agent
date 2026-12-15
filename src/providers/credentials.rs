@@ -15,14 +15,14 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::catalog::ProviderInfo;
+use super::catalog::{ProviderInfo, valid_id};
+use crate::private_file::write_atomic;
 
 const FILE: &str = "credentials.json";
 const VERSION: u32 = 1;
@@ -116,42 +116,15 @@ impl Credentials {
         Ok(file.keys)
     }
 
-    /// Write a temp file, flush it to disk, then rename it over the real one.
-    /// The old file is whole until the instant the new one replaces it, so a
-    /// crash cannot leave half a key file. The temp file is created 0600, so
-    /// there is no moment when the key sits in a readable file.
-    ///
-    /// NAIVE: two `forge login`s at once can each read the old file and the
-    /// second rename drops the first's key. A lock file would fix it; nothing
-    /// here runs concurrently yet.
+    /// See `private_file::write_atomic` for why this is a rename and not an
+    /// in-place write.
     fn save(&self, keys: &BTreeMap<String, String>) -> Result<(), CredentialError> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.dir)
-            .map_err(|e| failed("cannot create", &self.dir, e))?;
         let body = serde_json::to_vec_pretty(&File {
             version: VERSION,
             keys: keys.clone(),
         })
         .map_err(|e| CredentialError(format!("cannot encode credentials: {e}")))?;
-
-        let temp = self.dir.join(format!("{FILE}.tmp{}", std::process::id()));
-        let written = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)?;
-            file.write_all(&body)?;
-            file.sync_all()?;
-            fs::rename(&temp, self.path())
-        })();
-        if let Err(e) = written {
-            let _ = fs::remove_file(&temp);
-            return Err(failed("cannot write", &self.path(), e));
-        }
-        Ok(())
+        write_atomic(&self.dir, FILE, &body).map_err(|e| failed("cannot write", &self.path(), e))
     }
 
     pub fn get(&self, provider: &str) -> Result<Option<Secret>, CredentialError> {
@@ -159,7 +132,11 @@ impl Credentials {
     }
 
     pub fn set(&self, provider: &str, key: &str) -> Result<(), CredentialError> {
-        check_id(provider)?;
+        if !valid_id(provider) {
+            return Err(CredentialError(
+                "a provider id is lowercase letters, digits and -".into(),
+            ));
+        }
         let key = clean_key(key)?;
         let mut keys = self.load()?;
         keys.insert(provider.to_owned(), key);
@@ -179,22 +156,6 @@ impl Credentials {
     /// Which providers have a stored key. Names only, never keys.
     pub fn providers(&self) -> Result<Vec<String>, CredentialError> {
         Ok(self.load()?.into_keys().collect())
-    }
-}
-
-/// Provider ids become JSON keys and are typed by people.
-fn check_id(id: &str) -> Result<(), CredentialError> {
-    let ok = !id.is_empty()
-        && id.len() <= 40
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    if ok {
-        Ok(())
-    } else {
-        Err(CredentialError(
-            "a provider id is lowercase letters, digits and -".into(),
-        ))
     }
 }
 
