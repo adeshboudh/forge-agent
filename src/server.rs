@@ -124,6 +124,11 @@ pub enum Request {
         force: bool,
     },
     Status,
+    /// Re-read the config file without restarting. The server owns no
+    /// config-driven state yet (ticket #12): this re-validates the file so
+    /// a typo fails here instead of at the next TUI start, and later
+    /// tickets (#9 mouse, #10 agents) hook their state onto it.
+    ReloadConfig,
     CreateTab {
         space: String,
     },
@@ -263,6 +268,8 @@ pub enum Reply {
         spaces: usize,
         panes: usize,
     },
+    /// The config file re-read cleanly.
+    ConfigReloaded,
     TabCreated {
         space: String,
         tab: String,
@@ -408,6 +415,9 @@ const DEFAULT_TERMINAL: (u16, u16) = (24, 80);
 /// live here too: each loop runs as a task behind a catch boundary (ticket
 /// #4), so one panicking loop cannot take the shells or the other loops down.
 struct State {
+    /// The state directory (`~/.forge-agent`): where the socket, the
+    /// sessions and the config file live. `ReloadConfig` re-reads from it.
+    dir: PathBuf,
     spaces: Mutex<HashMap<String, Space>>,
     next_space: AtomicU64,
     next_pane: AtomicU64,
@@ -1118,6 +1128,14 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
                 false,
             )
         }
+        Request::ReloadConfig => {
+            // Warnings (unknown keys from parallel tickets) do not fail a
+            // reload; only an invalid entry does, naming file, line and key.
+            match crate::config_cmd::check(&state.dir) {
+                Ok(_) => (Reply::ConfigReloaded, false),
+                Err(message) => failed(message),
+            }
+        }
         Request::CreateTab { space } => {
             let mut spaces = lock(&state.spaces);
             let Some(open) = spaces.get_mut(&space) else {
@@ -1477,6 +1495,7 @@ pub fn serve(dir: &Path) -> Result<RunningServer, ServerError> {
         .map_err(|e| ServerError(format!("cannot protect {}: {e}", path.display())))?;
 
     let state = Arc::new(State {
+        dir: dir.to_owned(),
         spaces: Mutex::new(HashMap::new()),
         next_space: AtomicU64::new(1),
         next_pane: AtomicU64::new(1),
@@ -1518,6 +1537,7 @@ pub fn serve_with_fake(
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
         .map_err(|e| ServerError(format!("cannot protect {}: {e}", path.display())))?;
     let state = Arc::new(State {
+        dir: dir.to_owned(),
         spaces: Mutex::new(HashMap::new()),
         next_space: AtomicU64::new(1),
         next_pane: AtomicU64::new(1),
@@ -1870,6 +1890,15 @@ impl Client {
         match self.roundtrip(&Request::Status).await? {
             Reply::Status { pid, spaces, panes } => Ok(StatusInfo { pid, spaces, panes }),
             reply => Err(Self::unexpected(reply, "a status")),
+        }
+    }
+
+    /// Ask the running server to re-read the config file without
+    /// restarting. Fails naming file, line and key when it is invalid.
+    pub async fn reload_config(&self) -> Result<(), ServerError> {
+        match self.roundtrip(&Request::ReloadConfig).await? {
+            Reply::ConfigReloaded => Ok(()),
+            reply => Err(Self::unexpected(reply, "a reloaded config")),
         }
     }
 
