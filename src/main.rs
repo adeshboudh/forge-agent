@@ -8,6 +8,7 @@ mod connect;
 mod detach;
 mod input;
 mod render;
+mod server_flow;
 mod tui;
 mod update;
 
@@ -16,7 +17,6 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use chat::{Accounts, Input};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -30,8 +30,7 @@ use forge::providers::openai_compatible::OpenAiCompatible;
 use forge::providers::selection::Selection;
 use forge::providers::switchboard::Switchboard;
 use forge::security::permissions::{Approver, PermissionMode};
-use forge::session::control::{self, Request};
-use forge::session::list::list;
+use forge::session::control;
 use forge::session::store::JsonlSession;
 use forge::session::{EventLog, last_cwd};
 use forge::skills;
@@ -162,7 +161,7 @@ async fn main() -> ExitCode {
 
     // None of these involve the model, so none needs a key.
     match &cli.command {
-        Some(Command::Ps) => return ps(),
+        Some(Command::Ps) => return server_flow::ps().await,
         Some(Command::Tui) => return tui().await,
         Some(Command::Attach { id }) => return attach(id).await,
         Some(Command::Cancel { id }) => return cancel(id).await,
@@ -210,8 +209,27 @@ async fn main() -> ExitCode {
     }
     let worker = cli.worker.is_some();
     // The worker is the detached copy; this is the command that started it.
+    // Headless prompts run on the server now (ticket #4); the old worker
+    // path below stays for sessions it already started.
     let outcome = if cli.detach && !worker {
-        detach(&cli).await.map(|()| StopReason::FinalResponse)
+        let mode = match cli.mode {
+            Mode::Plan => "plan",
+            Mode::Work => "work",
+            Mode::Full => "full",
+        };
+        let model = cli.model.clone().or_else(|| env::var("FORGE_MODEL").ok());
+        match server_flow::detach(
+            cli.prompt.as_deref().unwrap_or(""),
+            cli.resume.clone(),
+            model,
+            mode,
+            cli.context_window,
+        )
+        .await
+        {
+            Ok(_) => Ok(StopReason::FinalResponse),
+            Err(error) => Err(error),
+        }
     } else {
         run(cli, startup).await
     };
@@ -399,7 +417,9 @@ fn home_sessions() -> Result<PathBuf, String> {
     Ok(sessions_dir(Path::new(&home)))
 }
 
-/// What the worker is run with: this command's own options, minus `--detach`.
+/// What the `--worker` copy is run with: this command's own options, minus
+/// `--detach`. Kept for sessions the old path already started.
+#[allow(dead_code)]
 fn worker_args(cli: &Cli) -> Vec<String> {
     let mut args = Vec::new();
     if let Some(model) = &cli.model {
@@ -418,6 +438,9 @@ fn worker_args(cli: &Cli) -> Vec<String> {
     args
 }
 
+/// The old detached start (per-session worker). Kept for sessions it already
+/// started; new `--detach` runs go to the server (see `server_flow`).
+#[allow(dead_code)]
 async fn detach(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let sessions = home_sessions()?;
     // A resumed session keeps its id; a new one gets a fresh one.
@@ -429,13 +452,7 @@ async fn detach(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn attach(id: &str) -> ExitCode {
-    let result = match home_sessions() {
-        Ok(sessions) => attach::attach(&sessions, id)
-            .await
-            .map_err(|e| e.to_string()),
-        Err(error) => Err(error),
-    };
-    match result {
+    match server_flow::attach(id).await {
         Ok(StopReason::FinalResponse) => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
         Err(error) => {
@@ -446,13 +463,7 @@ async fn attach(id: &str) -> ExitCode {
 }
 
 async fn cancel(id: &str) -> ExitCode {
-    let sent = match home_sessions() {
-        Ok(sessions) => control::send(&sessions, id, &Request::Cancel)
-            .await
-            .map_err(|e| e.to_string()),
-        Err(error) => Err(error),
-    };
-    match sent {
+    match server_flow::cancel(id).await {
         Ok(()) => {
             eprintln!("forge: asked {id} to stop");
             ExitCode::SUCCESS
@@ -465,7 +476,8 @@ async fn cancel(id: &str) -> ExitCode {
 }
 
 /// NAIVE: unique enough for one user, but a long number to copy. `forge ps`
-/// lists them, so nobody has to.
+/// lists them, so nobody has to. Kept for the old worker path.
+#[allow(dead_code)]
 fn new_session_id() -> String {
     format!(
         "{}-{}",
@@ -586,23 +598,25 @@ async fn server_command(command: &ServerCommand) -> ExitCode {
     }
 }
 
-fn ps() -> ExitCode {
-    let listed = env::var_os("HOME")
-        .ok_or_else(|| "HOME is not set".to_owned())
-        .and_then(|home| list(&sessions_dir(Path::new(&home))).map_err(|e| e.to_string()));
-    match listed {
-        Ok(sessions) => {
-            print!("{}", render::session_table(&sessions, SystemTime::now()));
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("forge: {error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
 async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::error::Error>> {
+    // Headless prompts run on the server (ticket #4): the CLI only renders
+    // events. The chat (no prompt) and `--worker` copies stay local.
+    if cli.prompt.is_some() && cli.worker.is_none() {
+        let mode = match cli.mode {
+            Mode::Plan => "plan",
+            Mode::Work => "work",
+            Mode::Full => "full",
+        };
+        let model = cli.model.clone().or_else(|| env::var("FORGE_MODEL").ok());
+        return server_flow::headless(
+            cli.prompt.as_deref().unwrap_or(""),
+            cli.resume.clone(),
+            model,
+            mode,
+            cli.context_window,
+        )
+        .await;
+    }
     let prompt = cli.prompt.clone();
     let workspace = env::current_dir()?;
     // The runtime holds one provider for the whole session. A first-time user
