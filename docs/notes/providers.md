@@ -54,8 +54,13 @@ refused and the refusal does not repeat the word.
   record it as proven.
 - **A key pasted into `/logout` was echoed back** by my first version: `valid_id` accepts lowercase letters, digits and
   dashes, which is the shape of many keys. A word is now repeated only if it is a catalog provider or one we hold a key for.
-- **Applies from the next session.** The running session already built its provider. Rejected: swapping the provider
-  mid-run, since the history was written for the old one and tool-call formats differ.
+- **Applies at once** (changed after a first-run bug). I first made a choice apply "from the next session" and rejected
+  swapping mid-run. That left a new user stuck: `forge` with no key refused to start, so `/connect` was unreachable.
+  Now the runtime holds a `Switchboard` (`src/providers/switchboard.rs`) and `/connect` or `/logout` points it at the
+  provider, key and model now on disk (`LiveAccounts` in `main.rs`, which acts only if they changed). With no provider the
+  chat still opens and a message says "type /connect". NAIVE: after a switch the history written for the old provider is
+  sent to the new one as it is. Messages are provider-neutral, so it works, but a vendor may reject ids or lengths another
+  accepted. Restricting or re-validating on a switch is not done.
 - **Startup** (`main.rs`): provider = what was selected, else Meta. Key = the provider's env var, else the stored key.
   Model = `--model`, then `FORGE_MODEL`, then the selected model, then the provider's default. A damaged selection file is
   an error, not a fallback to Meta, which would send a user's code to a provider they did not choose.

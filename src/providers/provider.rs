@@ -128,6 +128,12 @@ pub type GenerateFuture<'a> =
 pub trait LlmProvider: Send + Sync {
     fn id(&self) -> &str;
     fn capabilities(&self) -> ProviderCapabilities;
+    /// The model this provider wants used, when the choice is not the run's
+    /// to make. Only the `Switchboard` answers: `/connect` picks the model
+    /// together with the provider, after the run was configured.
+    fn model(&self) -> Option<String> {
+        None
+    }
     /// Must return `ProviderError::Cancelled` promptly once `cancel` fires.
     fn generate(&self, request: ModelRequest, cancel: CancellationToken) -> GenerateFuture<'_>;
 

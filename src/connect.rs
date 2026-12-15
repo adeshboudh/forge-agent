@@ -8,10 +8,9 @@
 //! (`/connect sk-...` is refused, and the refusal does not repeat it).
 //!
 //! Nothing is saved until the model has passed `qualify`, so a mistyped key or
-//! an unfit model leaves no trace. What this changes is what is *stored*: a
-//! running session already built its provider, so a new choice applies from
-//! the next session. Switching provider mid-session is a different problem
-//! (the history was written for the old one) and is not attempted.
+//! an unfit model leaves no trace. This module only changes what is *stored*.
+//! `main.rs` then points the running session at it (`LiveAccounts`), so a first
+//! run can type `/connect` and carry on in the same chat.
 //!
 //! NAIVE: line prompts, a flat numbered list, no paging. `forge tui` would want
 //! a proper picker with a masked input box.

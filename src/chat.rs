@@ -55,7 +55,7 @@ pub const HELP: &str = "\
 commands:
   /help      show this
   /connect   add a provider: pick one, paste its key (hidden), choose a model
-             (/login is the same). Applies from the next session.
+             (/login is the same). Takes effect at once.
   /logout    forget a provider's stored key
   /exit      leave (so does Ctrl-D, or Ctrl-C at the prompt)
 anything else is sent to the agent. Ctrl-C while it works stops that run, not the session.";

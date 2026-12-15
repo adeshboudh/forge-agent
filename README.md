@@ -1,10 +1,6 @@
 # forge
 
-An educational reimplementation of a production coding-agent harness, in Rust. The aim is to understand the loop, the tool layer, the permission boundary and the session model by building them.
-
-## Status
-
-Checkpoint 3 is complete. `forge` can answer a prompt by exploring, changing and testing your code through Meta's Model API. Its tools are `list_directory`, `find_files`, `grep` and `read_file`, plus `edit_file`, `write_file` and `bash`. There is no sandbox yet, so every command asks, and an approved command can do anything you can. Changes ask before happening (`--mode plan` forbids changes, `--mode full` skips the question). It loads `AGENTS.md` from the current directory, keeps a TODO list, and offers skills from `.forge-agent/skills/` (in the project or your home directory). The adapter is tested against a local mock server and has been checked against the live API. Replies stream when the output is a terminal.
+A coding agent for your terminal, written in Rust. It explores your code, edits it, runs commands and tests, and asks before anything that changes your machine.
 
 ## Install
 
@@ -12,23 +8,38 @@ Linux or macOS (Windows: use WSL). This downloads a prebuilt binary from the lat
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/adeshboudh/forge-agent/main/scripts/install.sh | sh
-forge            # then type /connect to add a provider key
 ```
 
-Read the script before piping it to a shell. The checksum catches a corrupted download, not a compromised release. Or build it yourself: `cargo install --git https://github.com/adeshboudh/forge-agent`. Releases are built by `.github/workflows/release.yml` when a `v*` tag is pushed.
+To update later, run `forge update`. It checks for a newer release and replaces the installed binary (it leaves a cargo-installed or development build alone and says so).
 
-## Run
+Read the script before piping it to a shell. The checksum catches a corrupted download, not a compromised release. Or build it yourself: `cargo install --git https://github.com/adeshboudh/forge-agent`.
+
+## Use
 
 ```bash
-export MODEL_API_KEY=...            # from the Meta Model API dashboard; forge does not read .env itself
-cargo run -- "read Cargo.toml and explain what this project does"
+forge                               # start a chat
+forge "read Cargo.toml and explain what this project does"
 ```
 
-> **Data terms.** The default model, `muse-spark-1.3-contributor`, is discounted in exchange for [permission to train future Meta models](https://dev.meta.ai/docs/pricing-rate-limits) on your prompts, code, files and replies. For work that must not be shared, use `--model muse-spark-1.3` or set `FORGE_MODEL`.
->
-> `read_file` contents are sent to the model. Files that look like secrets by name (`.env`, `*.pem`, `*.key`, SSH keys and similar) are refused, but a secret inside any other file is not detected.
+The first time, run `forge` with no prompt and type `/connect`. Pick a provider, paste its key (it is not shown), and choose a model. forge checks that the model can drive the agent before saving anything. `/logout` forgets a stored key.
 
-`FORGE_BASE_URL` points the adapter at another OpenAI-compatible server. `MODEL_API_KEY` is sent to whatever it names. Sessions are logged to `~/.forge-agent/sessions/`.
+Chat commands: `/help`, `/connect` (alias `/login`), `/logout`, `/exit`. Ctrl-C stops the current run; Ctrl-D leaves.
+
+A key set in the provider's environment variable is used in preference to a stored one. Stored keys live in `~/.forge-agent/credentials.json`, readable by you only. Sessions are logged to `~/.forge-agent/sessions/`.
+
+`--model` or `FORGE_MODEL` override the chosen model for one run. `FORGE_BASE_URL` points forge at a different server.
+
+## What it can do
+
+Tools: `list_directory`, `find_files`, `grep`, `read_file`, `edit_file`, `write_file`, `bash`, long-running terminals, and a TODO list. It loads `AGENTS.md` from the current directory and offers skills from `.forge-agent/skills/` (in the project or your home directory). Replies stream when the output is a terminal.
+
+Permissions: changes and commands ask first. `--mode plan` forbids changes; `--mode full` skips the question. `--detach` runs a session in the background; `forge tui` watches and steers sessions.
+
+## Know before you run it
+
+- There is no sandbox yet. An approved command can do anything you can.
+- `read_file` contents are sent to the model. Files that look like secrets by name (`.env`, `*.pem`, `*.key`, SSH keys and similar) are refused, but a secret inside any other file is not detected.
+- Check your provider's terms for how it uses your prompts and files. Some discounted models are offered in exchange for training on them; forge tells you when it knows a model is one.
 
 ## Develop
 
@@ -41,11 +52,7 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-## Read next
-
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): the spec
-- [`AGENTS.md`](AGENTS.md): rules, study corpus, conventions
-- [`docs/notes/`](docs/notes/): how other harnesses solve each piece, and what we chose
+Design: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Contributor rules: [`AGENTS.md`](AGENTS.md). Design notes: [`docs/notes/`](docs/notes/). Releases are built by `.github/workflows/release.yml` when a `v*` tag is pushed.
 
 ## License
 

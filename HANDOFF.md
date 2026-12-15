@@ -22,7 +22,7 @@ git fetch origin && git checkout feat/rust-core && git pull
 - Check it is healthy:
   ```
   cargo fmt --check
-  cargo test            # expect 44 suites, 445 tests, 0 failed
+  cargo test            # expect 46 suites, 460 tests, 0 failed
   cargo clippy --all-targets   # expect 0 warnings
   ```
 - Line endings: the working copy had CRLF in some files on Windows, with git `autocrlf` warnings ("LF will be replaced by

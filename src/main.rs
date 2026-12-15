@@ -9,14 +9,16 @@ mod detach;
 mod input;
 mod render;
 mod tui;
+mod update;
 
 use std::env;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use chat::{Accounts, Input};
 use clap::{Parser, Subcommand, ValueEnum};
 use forge::agent::compaction::CompactionConfig;
 use forge::agent::events::StopReason;
@@ -26,6 +28,7 @@ use forge::providers::catalog::{ProviderInfo, find};
 use forge::providers::credentials::{Credentials, Resolved, resolve_key};
 use forge::providers::openai_compatible::OpenAiCompatible;
 use forge::providers::selection::Selection;
+use forge::providers::switchboard::Switchboard;
 use forge::security::permissions::{Approver, PermissionMode};
 use forge::session::control::{self, Request};
 use forge::session::list::list;
@@ -101,6 +104,8 @@ enum Command {
         /// The id `forge ps` shows.
         id: String,
     },
+    /// Replace this forge with the latest release.
+    Update,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -136,6 +141,7 @@ async fn main() -> ExitCode {
         Some(Command::Tui) => return tui().await,
         Some(Command::Attach { id }) => return attach(id).await,
         Some(Command::Cancel { id }) => return cancel(id).await,
+        Some(Command::Update) => return update::update().await,
         None => {}
     }
 
@@ -170,6 +176,12 @@ async fn main() -> ExitCode {
             return ExitCode::from(USAGE);
         }
     };
+    // With a prompt there is no chat to type /connect in, so a missing key is
+    // an error. Without one the chat opens and /connect can fix it.
+    if startup.needs_key && cli.prompt.is_some() {
+        eprintln!("forge: {}", startup.missing_key_message());
+        return ExitCode::from(USAGE);
+    }
     let worker = cli.worker.is_some();
     // The worker is the detached copy; this is the command that started it.
     let outcome = if cli.detach && !worker {
@@ -191,6 +203,9 @@ async fn main() -> ExitCode {
 struct Startup {
     provider: &'static ProviderInfo,
     key: Option<String>,
+    /// The provider wants a key and there is none. Not an error by itself: a
+    /// chat can still open and `/connect` can supply one.
+    needs_key: bool,
     /// What `/connect` chose, used when no flag or variable names a model.
     chosen_model: Option<String>,
 }
@@ -216,22 +231,141 @@ fn startup() -> Result<Startup, String> {
         &Credentials::in_dir(&dir),
     )
     .map_err(|e| e.to_string())?;
+    let needs_key = matches!(resolved, Resolved::Missing);
     let key = match resolved {
         Resolved::Key(key, _) => Some(key.expose().to_owned()),
-        Resolved::NoKeyNeeded => None,
-        Resolved::Missing => {
-            let var = provider.key_env.unwrap_or("the provider's key variable");
-            return Err(format!(
-                "set {var} to your {} key, or run forge with no prompt and use /connect.",
-                provider.name
-            ));
-        }
+        Resolved::NoKeyNeeded | Resolved::Missing => None,
     };
     Ok(Startup {
         provider,
         key,
+        needs_key,
         chosen_model: selected.map(|s| s.model),
     })
+}
+
+impl Startup {
+    fn missing_key_message(&self) -> String {
+        let var = self
+            .provider
+            .key_env
+            .unwrap_or("the provider's key variable");
+        format!(
+            "set {var} to your {} key, or run forge with no prompt and use /connect.",
+            self.provider.name
+        )
+    }
+
+    /// What to talk to, or `None` when there is no key or no model yet.
+    /// `named` is a model asked for on the command line or in `FORGE_MODEL`.
+    fn connection(self, named: Option<String>) -> Option<Connection> {
+        if self.needs_key {
+            return None;
+        }
+        let model = named
+            .or(self.chosen_model)
+            .or_else(|| self.provider.default_model.map(str::to_owned))?;
+        Some(Connection {
+            provider: self.provider,
+            key: self.key,
+            model,
+        })
+    }
+}
+
+/// A provider, its key and a model: everything needed to make requests.
+/// No `Debug`, because the key is in it.
+struct Connection {
+    provider: &'static ProviderInfo,
+    key: Option<String>,
+    model: String,
+}
+
+impl PartialEq for Connection {
+    fn eq(&self, other: &Self) -> bool {
+        self.provider.id == other.provider.id && self.key == other.key && self.model == other.model
+    }
+}
+
+impl Connection {
+    /// Send the session's requests here from now on.
+    fn attach(self, board: &Switchboard) -> Result<(), Box<dyn std::error::Error>> {
+        let endpoint = self.provider.endpoint(|name| env::var(name).ok());
+        let adapter = OpenAiCompatible::new(self.provider.id, &endpoint, self.key)?;
+        board.connect(self.provider.id, Arc::new(adapter), self.model);
+        Ok(())
+    }
+
+    /// Meta's discounted models are paid for with data, so say so each time
+    /// one is picked.
+    fn data_notice(&self) -> Option<String> {
+        self.model.ends_with("-contributor").then(|| {
+            format!(
+                "{} lets Meta train on your prompts, files and replies. \
+                 Use a model without -contributor to opt out.",
+                self.model
+            )
+        })
+    }
+}
+
+/// Points the running session at whatever `/connect` or `/logout` just left on
+/// disk. Compares before and after, so cancelling a prompt, or logging out of
+/// a provider that is not in use, changes nothing.
+struct LiveAccounts<A> {
+    inner: A,
+    board: Arc<Switchboard>,
+}
+
+impl<A: Accounts> LiveAccounts<A> {
+    fn current() -> Option<Connection> {
+        startup().ok()?.connection(None)
+    }
+
+    fn apply<W: Write>(&self, before: Option<Connection>, out: &mut W) -> std::io::Result<()> {
+        let after = Self::current();
+        if after == before {
+            return Ok(());
+        }
+        match after {
+            Some(connection) => {
+                let notice = connection.data_notice();
+                let label = format!("{} / {}", connection.provider.id, connection.model);
+                match connection.attach(&self.board) {
+                    Ok(()) => writeln!(out, "now using {label}")?,
+                    Err(error) => writeln!(out, "connected, but cannot use it: {error}")?,
+                }
+                if let Some(notice) = notice {
+                    writeln!(out, "{notice}")?;
+                }
+            }
+            None => {
+                self.board.disconnect();
+                writeln!(out, "no provider connected. Type /connect to add one.")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<A: Accounts> Accounts for LiveAccounts<A> {
+    async fn connect<I: Input, W: Write>(
+        &mut self,
+        args: &str,
+        input: &mut I,
+        out: &mut W,
+        interrupt: &Notify,
+    ) -> std::io::Result<()> {
+        let before = Self::current();
+        self.inner.connect(args, input, out, interrupt).await?;
+        self.apply(before, out)
+    }
+
+    async fn logout<W: Write>(&mut self, args: &str, out: &mut W) -> std::io::Result<()> {
+        let before = Self::current();
+        self.inner.logout(args, out).await?;
+        self.apply(before, out)
+    }
 }
 
 fn home_sessions() -> Result<PathBuf, String> {
@@ -362,26 +496,26 @@ fn ps() -> ExitCode {
 async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::error::Error>> {
     let prompt = cli.prompt.clone();
     let workspace = env::current_dir()?;
-    let model = cli
-        .model
-        .or_else(|| env::var("FORGE_MODEL").ok())
-        .or(startup.chosen_model)
-        .or_else(|| startup.provider.default_model.map(str::to_owned))
-        .ok_or("no model chosen: pass --model, or run forge with no prompt and use /connect")?;
-
-    // Meta's discounted models are paid for with data, so say so every time.
-    if model.ends_with("-contributor") {
-        eprintln!(
-            "forge: {model} lets Meta train on your prompts, files and replies. \
-             Use --model without -contributor to opt out."
-        );
+    // The runtime holds one provider for the whole session. A first-time user
+    // has none yet, so it holds this, and /connect points it somewhere.
+    let board = Arc::new(Switchboard::new());
+    let named = cli.model.clone().or_else(|| env::var("FORGE_MODEL").ok());
+    let needs_key = startup.needs_key;
+    match startup.connection(named) {
+        Some(connection) => {
+            if let Some(notice) = connection.data_notice() {
+                eprintln!("forge: {notice}");
+            }
+            connection.attach(&board)?;
+        }
+        None if needs_key => {}
+        None => {
+            return Err(
+                "no model chosen: pass --model, or run forge with no prompt and use /connect"
+                    .into(),
+            );
+        }
     }
-
-    let provider = OpenAiCompatible::new(
-        startup.provider.id,
-        &startup.provider.endpoint(|name| env::var(name).ok()),
-        startup.key,
-    )?;
     let mut registry = ToolRegistry::default();
     registry.register(Arc::new(ReadFile))?;
     registry.register(Arc::new(ListDirectory))?;
@@ -438,7 +572,8 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     }
 
     let instructions = instructions::load(&workspace);
-    let mut config = RunConfig::new(model, workspace);
+    // Only a fallback: the board names the model once something is connected.
+    let mut config = RunConfig::new(String::new(), workspace);
     config.instructions = instructions;
     config.skill_manifest = skill_manifest;
     config.artifacts_dir = Some(sessions.join(&id).join("artifacts"));
@@ -459,7 +594,7 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
         (Arc::new(approval::Terminal), None)
     };
     let mut runtime =
-        Runtime::new(Arc::new(provider), Arc::new(registry), config).with_approver(approver);
+        Runtime::new(board.clone(), Arc::new(registry), config).with_approver(approver);
     // Only a worker has a socket, so only a worker can be told things mid-run.
     if let Some(server) = &control {
         runtime = runtime.with_inbox(server.inbox());
@@ -513,14 +648,20 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
         Some(prompt) => runtime.run(&prompt, &mut session, sender, cancel).await?,
         None => {
             eprintln!("chat: /help for commands, Ctrl-D to leave");
+            if !board.is_connected() {
+                eprintln!("no provider connected yet. Type /connect to add one.");
+            }
             drop(sender);
             let mut out = std::io::stderr();
             let mut renderer = render::Renderer::stdout();
-            let mut accounts = connect::Connections::new(
-                home.join(".forge-agent"),
-                |name: &str| env::var(name).ok(),
-                connect::Live,
-            );
+            let mut accounts = LiveAccounts {
+                inner: connect::Connections::new(
+                    home.join(".forge-agent"),
+                    |name: &str| env::var(name).ok(),
+                    connect::Live,
+                ),
+                board: board.clone(),
+            };
             chat::chat(
                 &runtime,
                 &mut session,

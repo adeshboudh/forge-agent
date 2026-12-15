@@ -5,3 +5,4 @@ pub mod openai_compatible;
 pub mod provider;
 pub mod qualify;
 pub mod selection;
+pub mod switchboard;

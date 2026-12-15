@@ -127,6 +127,15 @@ impl Runtime {
         self
     }
 
+    /// The model for the next request: the provider's own choice when it has
+    /// one, else what the run was configured with. Read each time, because
+    /// `/connect` can change it between turns.
+    fn model(&self) -> String {
+        self.provider
+            .model()
+            .unwrap_or_else(|| self.config.model.clone())
+    }
+
     /// Run one user turn to a stopping condition. `Err` only when the log
     /// itself fails; every other problem is recorded and ends in a reason.
     pub async fn run<L: EventLog>(
@@ -145,7 +154,7 @@ impl Runtime {
             input: input.into(),
             cwd: self.config.workspace_root.display().to_string(),
             provider: self.provider.id().into(),
-            model: self.config.model.clone(),
+            model: self.model(),
             context_window: self.config.compaction.as_ref().map(|c| c.context_window),
         };
         out.emit(0, start).await?;
@@ -203,7 +212,7 @@ impl Runtime {
                     Some(Compaction::Checkpoint(first_kept_seq)) => {
                         let written = write_checkpoint(
                             self.provider.as_ref(),
-                            &self.config.model,
+                            &self.model(),
                             out.log.events(),
                             first_kept_seq,
                             cancel.clone(),
@@ -354,7 +363,7 @@ impl Runtime {
         let request = ModelRequest {
             messages: build_messages(out.log.events()),
             tools: self.registry.schemas(),
-            model: self.config.model.clone(),
+            model: self.model(),
             max_tokens: None,
         };
         let (sender, mut deltas) = mpsc::channel(64);
