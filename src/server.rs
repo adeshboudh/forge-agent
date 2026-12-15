@@ -28,7 +28,7 @@
 //! the controlling-client check so the ticket #3 tests keep passing without
 //! taking control; the TUI (ticket #6) uses the tab ops, which are gated.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -123,6 +123,14 @@ pub enum Request {
         space: String,
     },
     CloseTab {
+        space: String,
+        tab: String,
+    },
+    /// A chat pane (ticket #8): a layout leaf with no PTY. It sits in the
+    /// tree like a shell, so moving, splitting or closing it is the same ops,
+    /// but there is no program to start or kill, and the live-shell guards
+    /// ignore it. Closing one never touches the space's session.
+    CreateChatPane {
         space: String,
         tab: String,
     },
@@ -337,6 +345,10 @@ pub struct LayoutPane {
     pub cols: u16,
     pub focused: bool,
     pub running: bool,
+    /// Shell or chat (ticket #8). Defaults so an older server's reply still
+    /// decodes; unknown kinds from the future would fail, which is intended.
+    #[serde(default)]
+    pub kind: PaneKind,
 }
 
 /// The decoded answer to `GetLayout` and `SetSize`, shared by tests and CLI.
@@ -368,6 +380,19 @@ pub struct StatusInfo {
     pub panes: usize,
 }
 
+/// What a layout leaf is: a shell on a PTY, or the chat (ticket #8).
+/// The tree itself holds only ids (`crate::tree` is untouched); the kind lives
+/// in the server's per-space `chat_panes` set, so this stays additive for the
+/// parallel pane-tools (#7) and pane-kinds (#10) work.
+/// NAIVE: only two kinds. Observed kinds (command/server/agent) are ticket #10.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneKind {
+    #[default]
+    Shell,
+    Chat,
+}
+
 /// The socket lives directly under the state directory (`~/.forge-agent`),
 /// beside `sessions/`. Tests pass a temp directory instead and never touch
 /// the real home.
@@ -381,6 +406,10 @@ pub fn socket_path(dir: &Path) -> PathBuf {
 struct Space {
     folder: PathBuf,
     panes: HashMap<String, Arc<Pane>>,
+    /// Layout leaves with no PTY: chat panes (ticket #8). They sit in the
+    /// tree like shells, but have no entry in `panes`, so closing or moving
+    /// one never touches a program, and the live-shell guards ignore them.
+    chat_panes: HashSet<String>,
     layout: SpaceLayout,
     /// The controlling client's terminal size. Every tab fills it, so every
     /// pane's PTY is a rectangle cut from this.
@@ -502,7 +531,15 @@ fn layout_info(space_id: &str, tab_id: &str, space: &Space) -> Result<LayoutInfo
         .layout(rows, cols)
         .into_iter()
         .map(|rect| {
-            let running = space.panes.get(&rect.pane).is_some_and(|p| p.is_running());
+            let is_chat = space.chat_panes.contains(&rect.pane);
+            let running = if is_chat {
+                // A chat pane is always drawable; it has no program to die.
+                // The live-shell guards look only at `panes`, so this never
+                // blocks CloseSpace/Shutdown.
+                true
+            } else {
+                space.panes.get(&rect.pane).is_some_and(|p| p.is_running())
+            };
             LayoutPane {
                 id: rect.pane.clone(),
                 row: rect.row,
@@ -511,6 +548,11 @@ fn layout_info(space_id: &str, tab_id: &str, space: &Space) -> Result<LayoutInfo
                 cols: rect.cols,
                 focused: tab.focused.as_deref() == Some(rect.pane.as_str()),
                 running,
+                kind: if is_chat {
+                    PaneKind::Chat
+                } else {
+                    PaneKind::Shell
+                },
             }
         })
         .collect();
@@ -526,14 +568,18 @@ fn layout_info(space_id: &str, tab_id: &str, space: &Space) -> Result<LayoutInfo
     })
 }
 
-/// Resize every pane of one tab to its layout rectangle. The tree is already
-/// updated when this runs; a PTY that refuses to resize fails the request.
+/// Resize every shell pane of one tab to its layout rectangle. The tree is
+/// already updated when this runs; a PTY that refuses to resize fails the
+/// request. Chat panes have no PTY, so they are skipped.
 fn resize_tab_panes(space: &Space, tab_id: &str) -> Result<(), String> {
     let Some(tab) = space.layout.get(tab_id) else {
         return Err(format!("no such tab {tab_id:?}"));
     };
     let (rows, cols) = space.terminal;
     for rect in tab.layout(rows, cols) {
+        if space.chat_panes.contains(&rect.pane) {
+            continue;
+        }
         let Some(pane) = space.panes.get(&rect.pane) else {
             return Err(format!(
                 "pane {:?} is in the tree but has no shell",
@@ -595,6 +641,7 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
                 Space {
                     folder: folder.into(),
                     panes: HashMap::new(),
+                    chat_panes: HashSet::new(),
                     layout,
                     terminal: DEFAULT_TERMINAL,
                     current_session: None,
@@ -690,9 +737,16 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
             (Reply::PaneCreated { space, pane: id }, false)
         }
         Request::SendInput { space, pane, data } => {
-            let found = lock(&state.spaces)
-                .get(&space)
-                .and_then(|open| open.panes.get(&pane).cloned());
+            let (found, is_chat) = {
+                let spaces = lock(&state.spaces);
+                let open = spaces.get(&space);
+                let found = open.and_then(|o| o.panes.get(&pane).cloned());
+                let is_chat = open.is_some_and(|o| o.chat_panes.contains(&pane));
+                (found, is_chat)
+            };
+            if is_chat {
+                return failed(format!("pane {pane:?} is a chat pane, not a shell"));
+            }
             let Some(target) = found else {
                 return failed(match lock(&state.spaces).contains_key(&space) {
                     true => format!("no such pane {pane:?} in {space:?}"),
@@ -714,9 +768,16 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
             pane,
             tail_lines,
         } => {
-            let found = lock(&state.spaces)
-                .get(&space)
-                .and_then(|open| open.panes.get(&pane).cloned());
+            let (found, is_chat) = {
+                let spaces = lock(&state.spaces);
+                let open = spaces.get(&space);
+                let found = open.and_then(|o| o.panes.get(&pane).cloned());
+                let is_chat = open.is_some_and(|o| o.chat_panes.contains(&pane));
+                (found, is_chat)
+            };
+            if is_chat {
+                return failed(format!("pane {pane:?} is a chat pane, not a shell"));
+            }
             let Some(target) = found else {
                 return failed(match lock(&state.spaces).contains_key(&space) {
                     true => format!("no such pane {pane:?} in {space:?}"),
@@ -734,9 +795,16 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
             )
         }
         Request::ReadFormatted { space, pane } => {
-            let found = lock(&state.spaces)
-                .get(&space)
-                .and_then(|open| open.panes.get(&pane).cloned());
+            let (found, is_chat) = {
+                let spaces = lock(&state.spaces);
+                let open = spaces.get(&space);
+                let found = open.and_then(|o| o.panes.get(&pane).cloned());
+                let is_chat = open.is_some_and(|o| o.chat_panes.contains(&pane));
+                (found, is_chat)
+            };
+            if is_chat {
+                return failed(format!("pane {pane:?} is a chat pane, not a shell"));
+            }
             let Some(target) = found else {
                 return failed(match lock(&state.spaces).contains_key(&space) {
                     true => format!("no such pane {pane:?} in {space:?}"),
@@ -757,20 +825,36 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
             let Some(open) = spaces.get_mut(&space) else {
                 return failed(format!("no such space {space:?}"));
             };
-            if !open.panes.contains_key(&pane) {
-                return failed(format!("no such pane {pane:?} in {space:?}"));
-            }
-            // Drop the shell first so a failing tree update cannot strand it.
-            open.panes.remove(&pane);
-            // Dropping the last `Arc` kills the program (see `Pane`).
-            match open.layout.remove_pane(&pane) {
-                Ok((tab_id, tab_closed)) => {
-                    if !tab_closed && let Err(error) = resize_tab_panes(open, &tab_id) {
-                        return failed(error);
+            // Chat panes have no program: forgetting the id and collapsing
+            // the tree is the whole close. The session stays; it belongs to
+            // the space, not the pane.
+            if open.chat_panes.contains(&pane) {
+                open.chat_panes.remove(&pane);
+                match open.layout.remove_pane(&pane) {
+                    Ok((tab_id, tab_closed)) => {
+                        if !tab_closed && let Err(error) = resize_tab_panes(open, &tab_id) {
+                            return failed(error);
+                        }
+                        (Reply::PaneClosed, false)
                     }
-                    (Reply::PaneClosed, false)
+                    Err(error) => failed(error.to_string()),
                 }
-                Err(error) => failed(error.to_string()),
+            } else {
+                if !open.panes.contains_key(&pane) {
+                    return failed(format!("no such pane {pane:?} in {space:?}"));
+                }
+                // Drop the shell first so a failing tree update cannot strand it.
+                open.panes.remove(&pane);
+                // Dropping the last `Arc` kills the program (see `Pane`).
+                match open.layout.remove_pane(&pane) {
+                    Ok((tab_id, tab_closed)) => {
+                        if !tab_closed && let Err(error) = resize_tab_panes(open, &tab_id) {
+                            return failed(error);
+                        }
+                        (Reply::PaneClosed, false)
+                    }
+                    Err(error) => failed(error.to_string()),
+                }
             }
         }
         Request::CloseSpace { space, force } => {
@@ -828,7 +912,10 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
                 Reply::Status {
                     pid: std::process::id(),
                     spaces: spaces.len(),
-                    panes: spaces.values().map(|s| s.panes.len()).sum(),
+                    panes: spaces
+                        .values()
+                        .map(|s| s.panes.len() + s.chat_panes.len())
+                        .sum(),
                 },
                 false,
             )
@@ -851,14 +938,64 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
             };
             match open.layout.close_tab(&tab) {
                 Ok(removed) => {
-                    // Dropping the last `Arc` kills each program.
+                    // Dropping the last `Arc` kills each program. Chat ids
+                    // have no program; forgetting them is the whole close.
                     for pane in removed {
                         open.panes.remove(&pane);
+                        open.chat_panes.remove(&pane);
                     }
                     (Reply::TabClosed, false)
                 }
                 Err(error) => failed(error.to_string()),
             }
+        }
+        Request::CreateChatPane { space, tab } => {
+            let mut spaces = lock(&state.spaces);
+            let Some(open) = spaces.get_mut(&space) else {
+                return failed(format!("no such space {space:?}"));
+            };
+            if open.layout.get(&tab).is_none() {
+                return failed(format!("no such tab {tab:?}"));
+            }
+            let id = format!("pane-{}", state.next_pane.fetch_add(1, Ordering::Relaxed));
+            // Like the legacy shell path: an empty tab takes the pane,
+            // otherwise the focused pane (or the first leaf) splits.
+            let (empty, focused, first) = open
+                .layout
+                .get(&tab)
+                .map(|t| {
+                    (
+                        t.is_empty(),
+                        t.focused.clone(),
+                        t.leaves().into_iter().next(),
+                    )
+                })
+                .unwrap_or((true, None, None));
+            let placed = if empty {
+                open.layout
+                    .get_mut(&tab)
+                    .expect("tab just found")
+                    .place(&id)
+                    .map_err(|e| e.to_string())
+            } else {
+                let target = focused.or(first).unwrap_or_default();
+                open.layout
+                    .get_mut(&tab)
+                    .expect("tab just found")
+                    .split(&target, &id, Direction::Vertical, 0.5)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            };
+            if let Err(error) = placed {
+                return failed(error);
+            }
+            open.chat_panes.insert(id.clone());
+            if let Err(error) = resize_tab_panes(open, &tab) {
+                open.chat_panes.remove(&id);
+                let _ = open.layout.remove_pane(&id);
+                return failed(error);
+            }
+            (Reply::PaneCreated { space, pane: id }, false)
         }
         Request::SplitPane {
             space,
@@ -1453,6 +1590,20 @@ impl Client {
         {
             Reply::PaneCreated { pane, .. } => Ok(pane),
             reply => Err(Self::unexpected(reply, "a pane")),
+        }
+    }
+
+    /// A chat pane in `tab`: a layout leaf with no PTY (ticket #8).
+    pub async fn create_chat_pane(&self, space: &str, tab: &str) -> Result<String, ServerError> {
+        match self
+            .roundtrip(&Request::CreateChatPane {
+                space: space.into(),
+                tab: tab.into(),
+            })
+            .await?
+        {
+            Reply::PaneCreated { pane, .. } => Ok(pane),
+            reply => Err(Self::unexpected(reply, "a chat pane")),
         }
     }
 

@@ -171,21 +171,18 @@ async fn main() -> ExitCode {
     }
 
     // Plain `forge` with no prompt opens the single-screen workspace TUI on
-    // the current folder's space (ticket #6) -- but only on a terminal. Into
-    // a pipe the old line chat (or its "nobody to chat with" error) stays, so
-    // scripts and tests keep the old behaviour. Flags that belong to a
-    // session or a run (--resume, --model, --context-window) also keep the
-    // old behaviour: the workspace grows its own session UI in ticket #8.
+    // the current folder's space (tickets #6 and #8) -- but only on a
+    // terminal. Into a pipe the old line chat (or its "nobody to chat with"
+    // error) stays, so scripts and tests keep the old behaviour. The chat
+    // pane owns sessions now, so --resume/--model/--context-window ride along
+    // to the workspace instead of keeping the old chat.
     if cli.prompt.is_none()
         && cli.command.is_none()
         && !cli.detach
         && cli.worker.is_none()
-        && cli.resume.is_none()
-        && cli.model.is_none()
-        && cli.context_window.is_none()
         && std::io::stdout().is_terminal()
     {
-        return workspace().await;
+        return workspace(cli.resume, cli.model, cli.context_window).await;
     }
 
     // No prompt means a chat, which needs a person: approvals are typed and
@@ -533,9 +530,14 @@ async fn tui() -> ExitCode {
     }
 }
 
-/// Plain `forge` on a terminal: the single-screen workspace (ticket #6).
-/// Kept beside `tui()` until ticket #13 deletes the old view.
-async fn workspace() -> ExitCode {
+/// Plain `forge` on a terminal: the single-screen workspace (tickets #6 and
+/// #8) with the chat pane. Kept beside `tui()` until ticket #13 deletes the
+/// old view.
+async fn workspace(
+    resume: Option<String>,
+    model: Option<String>,
+    context_window: Option<u64>,
+) -> ExitCode {
     if !std::io::stdin().is_terminal() {
         eprintln!("forge: the workspace needs a terminal. For a script, use: forge ps");
         return ExitCode::from(USAGE);
@@ -546,12 +548,21 @@ async fn workspace() -> ExitCode {
             .map(|cwd| (dir, cwd))
             .map_err(|e| format!("cannot read the current folder: {e}"))
     }) {
-        Ok((dir, cwd)) => {
-            tokio::task::spawn_blocking(move || forge::workspace_tui::run(&dir, &cwd, runtime))
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|ran| ran.map_err(|e| e.to_string()))
-        }
+        Ok((dir, cwd)) => tokio::task::spawn_blocking(move || {
+            forge::workspace_tui::run(
+                &dir,
+                &cwd,
+                runtime,
+                forge::workspace_tui::WorkspaceOptions {
+                    resume,
+                    model,
+                    context_window,
+                },
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|ran| ran.map_err(|e| e.to_string())),
         Err(error) => Err(error),
     };
     match result {
