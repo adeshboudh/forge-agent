@@ -78,7 +78,8 @@ loop, and closing it must not kill the session.
   auto-grows chat + shell, so old workspace tests still pass).
 - Old code stays: `forge tui`, the fleet/watch views and the line chat still
   build and pass; plain `forge` with piped stdout keeps the old chat.
-  Ticket #13 deletes them.
+  Ticket #13 deletes them. (2026-12-16, ticket #13: deleted, see
+  `docs/notes/old-tui-parity.md`.)
 - Next to break: per-pane PTY size reads, restoring layout after the server
   stops (parent spec: out of scope), and the agents list (#10) which will show
   sessions beside shells.

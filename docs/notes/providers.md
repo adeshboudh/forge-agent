@@ -81,3 +81,5 @@ chosen provider, key and model. Breaking echo, the save order, or the stored-key
 - No paging; the list is narrowed by typing part of a name.
 - Ctrl-C during the probe cancels the request, but the server may still have billed it.
 - `forge login` on the command line, and a picker with a masked box in `forge tui`.
+  (2026-12-16, ticket #13: the TUI picker is gone with the old TUI; `/connect`
+  in the workspace chat pane covers it.)

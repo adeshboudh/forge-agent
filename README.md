@@ -17,11 +17,22 @@ Read the script before piping it to a shell. The checksum catches a corrupted do
 ## Use
 
 ```bash
-forge                               # start a chat
+forge                               # open the workspace for this folder
 forge "read Cargo.toml and explain what this project does"
+forge ps                            # list sessions and what each is doing
+forge attach <id>                   # watch a session, answer its approvals
+forge cancel <id>                   # stop a running session
+forge server start|stop|status      # manage the per-user server
+forge doctor                        # diagnose config, server, credentials
+forge config check|default|reset-keys
 ```
 
-The first time, run `forge` with no prompt and type `/connect`. Pick a provider, paste its key (it is not shown), and choose a model. forge checks that the model can drive the agent before saving anything. `/logout` forgets a stored key.
+Plain `forge` opens the single-screen workspace: spaces, tabs and panes, with
+the chat as a pane. `forge "prompt"` stays headless and prints events, so
+scripts and tests keep working. `forge attach` is the plain line-based client
+for watching a session from another terminal.
+
+The first time, run `forge` and type `/connect` in the chat pane. Pick a provider, paste its key (it is not shown), and choose a model. forge checks that the model can drive the agent before saving anything. `/logout` forgets a stored key.
 
 Chat commands: `/help`, `/connect` (alias `/login`), `/logout`, `/exit`. Ctrl-C stops the current run; Ctrl-D leaves.
 
@@ -31,9 +42,9 @@ A key set in the provider's environment variable is used in preference to a stor
 
 ## What it can do
 
-Tools: `list_directory`, `find_files`, `grep`, `read_file`, `edit_file`, `write_file`, `bash`, long-running terminals, and a TODO list. It loads `AGENTS.md` from the current directory and offers skills from `.forge-agent/skills/` (in the project or your home directory). Replies stream when the output is a terminal.
+Tools: `list_directory`, `find_files`, `grep`, `read_file`, `edit_file`, `write_file`, `bash`, pane tools for long-running programs, and a TODO list. It loads `AGENTS.md` from the current directory and offers skills from `.forge-agent/skills/` (in the project or your home directory). Replies stream when the output is a terminal.
 
-Permissions: changes and commands ask first. `--mode plan` forbids changes; `--mode full` skips the question. `--detach` runs a session in the background; `forge tui` watches and steers sessions.
+Permissions: changes and commands ask first. `--mode plan` forbids changes; `--mode full` skips the question. `--detach` runs a session in the background; `forge ps` lists sessions and `forge attach` watches one.
 
 ## Know before you run it
 

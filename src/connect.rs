@@ -1,18 +1,14 @@
-//! `/connect` and `/logout` in the line chat (ticket #8 keeps this working).
+//! `/connect` and `/logout` (ticket #13: the line chat is deleted; the flow
+//! lives in `forge::chat_shared`, shared with the workspace chat pane).
 //!
-//! The flow itself lives in `forge::chat_shared`, shared with the workspace
-//! chat pane. This module re-exports it so existing imports keep working,
-//! and keeps the line-chat tests here, running against the shared code.
-
-pub use forge::chat_shared::{Connections, Live};
+//! This module keeps the flow's tests here, running against the shared code.
 
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
-    use super::*;
-    use forge::chat_shared::{Accounts, Backend, Input};
+    use forge::chat_shared::{Accounts, Backend, Connections, Input};
     use forge::providers::catalog::ProviderInfo;
     use forge::providers::provider::ProviderError;
     use forge::providers::qualify::{Check, Status, Verdict};

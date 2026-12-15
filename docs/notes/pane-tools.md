@@ -69,7 +69,8 @@ legitimate agent layout work.
   server-hosted and local paths). The module stays compiled, marked
   `NAIVE: dead until ticket #13`, because the old watch/TUI still reads
   terminals through `session::terminals` and deleting it now would force
-  edits into ticket #6's files.
+  edits into ticket #6's files. (2026-12-16, ticket #13: deleted, see
+  `docs/notes/old-tui-parity.md`.)
 
 Rejected: tools calling back over the socket (`Client` loopback). It would
 keep `server.rs` smaller still, but splits would hit the controlling-client

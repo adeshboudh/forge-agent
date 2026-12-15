@@ -60,7 +60,8 @@ vim. Closing it must change nothing that runs.
   with no prompt keep the old line chat.
 - Old code stays: `forge tui`, the fleet/watch views and the line chat all
   still build and pass; plain `forge` opens them only when stdout is not a
-  terminal. Ticket #13 deletes them.
+  terminal. Ticket #13 deletes them. (2026-12-16, ticket #13: deleted, see
+  `docs/notes/old-tui-parity.md`.)
 
 ## Verification
 
