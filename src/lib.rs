@@ -11,6 +11,7 @@ pub mod server;
 pub mod server_sessions;
 pub mod session;
 pub mod skills;
+pub mod sub_agents;
 pub mod tools;
 pub mod tree;
 pub mod workspace_keys;
