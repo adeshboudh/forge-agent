@@ -22,7 +22,7 @@ git fetch origin && git checkout feat/rust-core && git pull
 - Check it is healthy:
   ```
   cargo fmt --check
-  cargo test            # expect 40 suites, 384 tests, 0 failed
+  cargo test            # expect 44 suites, 445 tests, 0 failed
   cargo clippy --all-targets   # expect 0 warnings
   ```
 - Line endings: the working copy had CRLF in some files on Windows, with git `autocrlf` warnings ("LF will be replaced by
@@ -116,3 +116,14 @@ A working Python AI developer, new to Rust. They want each component explained, 
 systems read first, the toy versions labelled, a note written to `docs/notes/`, evidence shown (output, traces), and one
 component at a time. They answer with short messages ("next", "go ahead"); when a real decision is theirs, put it to
 them in plain terms with a recommendation. Do not push, delete or publish anything without them asking.
+
+## Providers and `/connect` (added 2026-12-15, after the PTY steps)
+
+Read `docs/notes/providers.md`. In short: `forge` with no prompt, then `/connect` (or `/login`) picks a provider from a small
+catalog, takes the key with terminal echo off, lists the models, **probes the chosen model with a real tool call**
+(`qualify`), and only then stores the key (`~/.forge-agent/credentials.json`, 0600) and selects the model
+(`selection.json`). `/logout` removes it. A new session starts with what was selected; the env var still wins over the stored key.
+
+The first thing to do on the other laptop: **try it against a real provider.** Nothing in this area has touched one. The
+catalog's base URLs are recalled from memory and unverified; a wrong one shows up as a failed model list or probe. Fix it in
+`src/providers/catalog.rs`.

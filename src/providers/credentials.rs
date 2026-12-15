@@ -163,7 +163,7 @@ impl Credentials {
 /// key with anything else invisible inside is a bad paste, and would otherwise
 /// become a mysterious "unauthorized" from the server. The key itself is never
 /// quoted in the error.
-fn clean_key(raw: &str) -> Result<String, CredentialError> {
+pub fn clean_key(raw: &str) -> Result<String, CredentialError> {
     let key = raw.trim();
     if key.is_empty() {
         return Err(CredentialError("the key is empty".into()));

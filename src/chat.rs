@@ -21,12 +21,43 @@ use tokio_util::sync::CancellationToken;
 pub trait Input {
     /// The next line, or `None` at end of input.
     async fn next_line(&mut self) -> Option<String>;
+
+    /// A line the terminal must not show: an API key. `Err` means it could
+    /// not be hidden, and the caller must not read one anyway. No default:
+    /// an implementor that forgot would echo keys.
+    ///
+    /// The prompt is passed in, not printed first by the caller, because the
+    /// order matters: echo must be off *before* the prompt appears, or a key
+    /// typed (or pasted) the instant it shows would be echoed.
+    async fn next_secret(&mut self, prompt: &str) -> Result<Option<String>, String>;
+}
+
+/// What `/connect` and `/logout` do. A trait so the loop stays ignorant of
+/// providers, keys and files (boundary 1: the loop is not the agent), and so
+/// tests can watch what it is asked.
+///
+/// These commands never reach the runtime. That is the point: a line typed
+/// in chat becomes a `user.message` in the log and goes to the model, and a
+/// key must do neither.
+pub trait Accounts {
+    async fn connect<I: Input, W: Write>(
+        &mut self,
+        args: &str,
+        input: &mut I,
+        out: &mut W,
+        interrupt: &Notify,
+    ) -> std::io::Result<()>;
+
+    async fn logout<W: Write>(&mut self, args: &str, out: &mut W) -> std::io::Result<()>;
 }
 
 pub const HELP: &str = "\
 commands:
-  /help   show this
-  /exit   leave (so does Ctrl-D, or Ctrl-C at the prompt)
+  /help      show this
+  /connect   add a provider: pick one, paste its key (hidden), choose a model
+             (/login is the same). Applies from the next session.
+  /logout    forget a provider's stored key
+  /exit      leave (so does Ctrl-D, or Ctrl-C at the prompt)
 anything else is sent to the agent. Ctrl-C while it works stops that run, not the session.";
 
 /// Run lines until input ends, `/exit`, or Ctrl-C at the prompt. `Err` only
@@ -39,11 +70,12 @@ anything else is sent to the agent. Ctrl-C while it works stops that run, not th
 /// `show` renders each event. The loop calls it itself, in this task, and
 /// drains what a run left queued before it prints the next prompt. A separate
 /// printer task let the prompt overtake the end of a cancelled run's output.
-pub async fn chat<I: Input, L: EventLog, W: Write>(
+pub async fn chat<I: Input, L: EventLog, W: Write, A: Accounts>(
     runtime: &Runtime,
     log: &mut L,
     input: &mut I,
     out: &mut W,
+    accounts: &mut A,
     show: &mut impl FnMut(&Event),
     interrupt: &Notify,
 ) -> Result<(), SessionError> {
@@ -66,9 +98,17 @@ pub async fn chat<I: Input, L: EventLog, W: Write>(
             continue;
         }
         if let Some(command) = line.strip_prefix('/') {
-            match command.split_whitespace().next().unwrap_or("") {
+            let (name, args) = command
+                .split_once(char::is_whitespace)
+                .map_or((command, ""), |(name, args)| (name, args.trim()));
+            match name {
                 "exit" | "quit" => return Ok(()),
                 "help" => writeln!(out, "{HELP}").map_err(say)?,
+                "connect" | "login" => accounts
+                    .connect(args, input, out, interrupt)
+                    .await
+                    .map_err(say)?,
+                "logout" => accounts.logout(args, out).await.map_err(say)?,
                 other => writeln!(out, "unknown command /{other}. Try /help.").map_err(say)?,
             }
             continue;
@@ -134,6 +174,33 @@ mod tests {
         async fn next_line(&mut self) -> Option<String> {
             self.0.pop_front()
         }
+        async fn next_secret(&mut self, _: &str) -> Result<Option<String>, String> {
+            Ok(self.0.pop_front())
+        }
+    }
+
+    /// Records what the loop handed over, and answers nothing.
+    #[derive(Default)]
+    struct Recorder {
+        connects: Vec<String>,
+        logouts: Vec<String>,
+    }
+
+    impl Accounts for Recorder {
+        async fn connect<I: Input, W: Write>(
+            &mut self,
+            args: &str,
+            _: &mut I,
+            out: &mut W,
+            _: &Notify,
+        ) -> std::io::Result<()> {
+            self.connects.push(args.to_owned());
+            writeln!(out, "[connect called]")
+        }
+        async fn logout<W: Write>(&mut self, args: &str, out: &mut W) -> std::io::Result<()> {
+            self.logouts.push(args.to_owned());
+            writeln!(out, "[logout called]")
+        }
     }
 
     /// Never answers: the user is still waiting at the prompt.
@@ -141,6 +208,9 @@ mod tests {
 
     impl Input for Silence {
         async fn next_line(&mut self) -> Option<String> {
+            std::future::pending().await
+        }
+        async fn next_secret(&mut self, _: &str) -> Result<Option<String>, String> {
             std::future::pending().await
         }
     }
@@ -207,6 +277,16 @@ mod tests {
         input: &mut I,
         interrupt: &Notify,
     ) -> (MemoryLog, String) {
+        let (log, screen, _) = drive_full(provider, input, interrupt).await;
+        (log, screen)
+    }
+
+    async fn drive_full<I: Input>(
+        provider: Arc<dyn LlmProvider>,
+        input: &mut I,
+        interrupt: &Notify,
+    ) -> (MemoryLog, String, Recorder) {
+        let mut accounts = Recorder::default();
         let mut log = MemoryLog::default();
         let screen = Screen::default();
         let mut shown = screen.clone();
@@ -220,12 +300,13 @@ mod tests {
             &mut log,
             input,
             &mut out,
+            &mut accounts,
             &mut show,
             interrupt,
         )
         .await
         .unwrap();
-        (log, screen.text())
+        (log, screen.text(), accounts)
     }
 
     fn user_messages(log: &MemoryLog) -> Vec<String> {
@@ -325,6 +406,41 @@ mod tests {
             out.contains("unknown command") && out.contains("/nonsense"),
             "{out}"
         );
+    }
+
+    #[tokio::test]
+    async fn connect_and_logout_go_to_the_accounts_and_never_to_the_model() {
+        let provider = Arc::new(FakeProvider::new(vec![says("never")]));
+        let (log, out, accounts) = drive_full(
+            provider.clone(),
+            &mut Script::new(&[
+                "/connect openai --force",
+                "/login",
+                "/logout groq",
+                "/logout",
+            ]),
+            &Notify::new(),
+        )
+        .await;
+        assert_eq!(
+            accounts.connects,
+            ["openai --force", ""],
+            "/login is /connect"
+        );
+        assert_eq!(accounts.logouts, ["groq", ""]);
+        assert!(out.contains("[connect called]") && out.contains("[logout called]"));
+        // The point: nothing typed after the slash is a message to the model.
+        assert!(user_messages(&log).is_empty(), "{:?}", user_messages(&log));
+        assert!(provider.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn help_lists_the_account_commands() {
+        let provider = Arc::new(FakeProvider::new(vec![]));
+        let (_, out) = drive(provider, &mut Script::new(&["/help"]), &Notify::new()).await;
+        for name in ["/connect", "/login", "/logout"] {
+            assert!(out.contains(name), "{name}: {out}");
+        }
     }
 
     #[tokio::test]

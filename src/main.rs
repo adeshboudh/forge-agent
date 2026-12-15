@@ -4,6 +4,7 @@
 mod approval;
 mod attach;
 mod chat;
+mod connect;
 mod detach;
 mod input;
 mod render;
@@ -21,7 +22,10 @@ use forge::agent::compaction::CompactionConfig;
 use forge::agent::events::StopReason;
 use forge::agent::instructions;
 use forge::agent::runtime::{RunConfig, Runtime};
-use forge::providers::openai_compatible::{META_DEFAULT_MODEL, OpenAiCompatible};
+use forge::providers::catalog::{ProviderInfo, find};
+use forge::providers::credentials::{Credentials, Resolved, resolve_key};
+use forge::providers::openai_compatible::OpenAiCompatible;
+use forge::providers::selection::Selection;
 use forge::security::permissions::{Approver, PermissionMode};
 use forge::session::control::{self, Request};
 use forge::session::list::list;
@@ -159,16 +163,19 @@ async fn main() -> ExitCode {
         tracing::warn!(%error, "cannot hide this process from the commands it runs");
     }
 
-    let Ok(api_key) = env::var("MODEL_API_KEY") else {
-        eprintln!("forge: set MODEL_API_KEY to your Meta Model API key.");
-        return ExitCode::from(USAGE);
+    let startup = match startup() {
+        Ok(startup) => startup,
+        Err(error) => {
+            eprintln!("forge: {error}");
+            return ExitCode::from(USAGE);
+        }
     };
     let worker = cli.worker.is_some();
     // The worker is the detached copy; this is the command that started it.
     let outcome = if cli.detach && !worker {
         detach(&cli).await.map(|()| StopReason::FinalResponse)
     } else {
-        run(cli, api_key).await
+        run(cli, startup).await
     };
     match outcome {
         Ok(StopReason::FinalResponse) => ExitCode::SUCCESS,
@@ -178,6 +185,53 @@ async fn main() -> ExitCode {
             ExitCode::from(if worker { WORKER_ERROR } else { 1 })
         }
     }
+}
+
+/// Which provider, key and model this process starts with.
+struct Startup {
+    provider: &'static ProviderInfo,
+    key: Option<String>,
+    /// What `/connect` chose, used when no flag or variable names a model.
+    chosen_model: Option<String>,
+}
+
+/// The provider is what `/connect` selected, else Meta (the only one before
+/// `/connect` existed). The key is the provider's environment variable if set,
+/// else the stored one. A damaged settings file is an error, not a quiet
+/// fallback to Meta: that would send a user's code to a provider they did
+/// not choose.
+fn startup() -> Result<Startup, String> {
+    let home = env::var_os("HOME").ok_or("HOME is not set")?;
+    let dir = Path::new(&home).join(".forge-agent");
+    let selected = Selection::in_dir(&dir)
+        .selected()
+        .map_err(|e| e.to_string())?;
+    let id = selected.as_ref().map_or("meta", |s| s.provider.as_str());
+    let provider = find(id).ok_or_else(|| {
+        format!("the selected provider {id:?} is not one this forge knows; run /connect again")
+    })?;
+    let resolved = resolve_key(
+        provider,
+        |name| env::var(name).ok(),
+        &Credentials::in_dir(&dir),
+    )
+    .map_err(|e| e.to_string())?;
+    let key = match resolved {
+        Resolved::Key(key, _) => Some(key.expose().to_owned()),
+        Resolved::NoKeyNeeded => None,
+        Resolved::Missing => {
+            let var = provider.key_env.unwrap_or("the provider's key variable");
+            return Err(format!(
+                "set {var} to your {} key, or run forge with no prompt and use /connect.",
+                provider.name
+            ));
+        }
+    };
+    Ok(Startup {
+        provider,
+        key,
+        chosen_model: selected.map(|s| s.model),
+    })
 }
 
 fn home_sessions() -> Result<PathBuf, String> {
@@ -305,13 +359,15 @@ fn ps() -> ExitCode {
     }
 }
 
-async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error::Error>> {
+async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::error::Error>> {
     let prompt = cli.prompt.clone();
     let workspace = env::current_dir()?;
     let model = cli
         .model
         .or_else(|| env::var("FORGE_MODEL").ok())
-        .unwrap_or_else(|| META_DEFAULT_MODEL.into());
+        .or(startup.chosen_model)
+        .or_else(|| startup.provider.default_model.map(str::to_owned))
+        .ok_or("no model chosen: pass --model, or run forge with no prompt and use /connect")?;
 
     // Meta's discounted models are paid for with data, so say so every time.
     if model.ends_with("-contributor") {
@@ -321,10 +377,11 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
         );
     }
 
-    let mut provider = OpenAiCompatible::meta(api_key)?;
-    if let Ok(url) = env::var("FORGE_BASE_URL") {
-        provider = provider.with_base_url(&url);
-    }
+    let provider = OpenAiCompatible::new(
+        startup.provider.id,
+        &startup.provider.endpoint(|name| env::var(name).ok()),
+        startup.key,
+    )?;
     let mut registry = ToolRegistry::default();
     registry.register(Arc::new(ReadFile))?;
     registry.register(Arc::new(ListDirectory))?;
@@ -459,11 +516,17 @@ async fn run(cli: Cli, api_key: String) -> Result<StopReason, Box<dyn std::error
             drop(sender);
             let mut out = std::io::stderr();
             let mut renderer = render::Renderer::stdout();
+            let mut accounts = connect::Connections::new(
+                home.join(".forge-agent"),
+                |name: &str| env::var(name).ok(),
+                connect::Live,
+            );
             chat::chat(
                 &runtime,
                 &mut session,
                 &mut input::StdinInput,
                 &mut out,
+                &mut accounts,
                 &mut |event| renderer.render(event),
                 &pressed,
             )

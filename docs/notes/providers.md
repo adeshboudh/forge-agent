@@ -1,7 +1,8 @@
 # Providers: catalog, key store, qualification
 
-Status: three pieces built (`src/providers/{catalog,credentials,qualify}.rs`). `forge login`, the config that records the
-chosen provider and model, and wiring into `main.rs` are **not built**. Nothing here has run against a live server.
+Status: built and wired: catalog, key store, `qualify`, a selection store, and `/connect` / `/login` / `/logout` in the chat
+REPL. A new session starts with the selected provider, key and model. **Nothing here has run against a live provider.**
+Not built: a `forge login` command-line form, `/models`, switching provider inside a running session, a TUI picker.
 
 ## The three pieces
 
@@ -33,3 +34,45 @@ chosen provider and model, and wiring into `main.rs` are **not built**. Nothing 
 - `qualify` is a floor: it proves the format works once, not that the model uses tools well.
 - Streaming is not probed (only usage), so a server that ignores `stream` is found at first real use.
 - Unix only (file modes).
+
+## The REPL commands (`src/connect.rs`)
+
+`/connect [provider] [--force]` (alias `/login`) and `/logout [provider]`.
+
+**The rule that shapes it: a key must never become an event.** A line typed in chat is recorded as `user.message` and sent
+to the model. The commands are handled in the chat loop *before* the runtime, and the key is read with
+`Input::next_secret`, a separate path with terminal echo off. Never on the command line either: `/connect sk-...` is
+refused and the refusal does not repeat the word.
+
+- **Echo off, then the prompt.** The prompt is printed by `next_secret` after echo is disabled. My first version printed the
+  prompt and then turned echo off, so a key pasted the instant the prompt showed would have been echoed. Found while writing
+  the terminal test, not by reading the code. If the terminal's echo cannot be turned off the key is not read at all. A
+  guard restores echo even when Ctrl-C cancels the read.
+- **Nothing is saved until the model has passed `qualify`.** Order: key (hidden) -> `GET /models` (also proves the key) ->
+  choose a model -> probe -> only then store the key, record the model as proven, select it. A mistyped key or an unfit model
+  leaves no trace (a mutation that saves the key early fails a test). `--force` keeps a model that failed, but does not
+  record it as proven.
+- **A key pasted into `/logout` was echoed back** by my first version: `valid_id` accepts lowercase letters, digits and
+  dashes, which is the shape of many keys. A word is now repeated only if it is a catalog provider or one we hold a key for.
+- **Applies from the next session.** The running session already built its provider. Rejected: swapping the provider
+  mid-run, since the history was written for the old one and tool-call formats differ.
+- **Startup** (`main.rs`): provider = what was selected, else Meta. Key = the provider's env var, else the stored key.
+  Model = `--model`, then `FORGE_MODEL`, then the selected model, then the provider's default. A damaged selection file is
+  an error, not a fallback to Meta, which would send a user's code to a provider they did not choose.
+- **`FORGE_BASE_URL`** now overrides the selected provider's URL for both runs and `/connect`. Whoever controls the
+  environment already controls where the key goes; model output cannot reach it.
+
+### Verified
+
+Unit tests with a scripted backend (21), plus the real binary in a pseudo-terminal against a mock provider (4): the key is not
+on the screen (with a control that the terminal does echo ordinary typing), `credentials.json` is 0600, the key and the
+command are in no session log, the key is sent as the bearer token on all three requests, and a later session uses the
+chosen provider, key and model. Breaking echo, the save order, or the stored-key lookup each fails a test.
+
+### Not handled
+
+- Chosen models must appear in the provider's list (or the list must be unavailable). A model the server does not list but
+  accepts cannot be typed in.
+- No paging; the list is narrowed by typing part of a name.
+- Ctrl-C during the probe cancels the request, but the server may still have billed it.
+- `forge login` on the command line, and a picker with a masked box in `forge tui`.

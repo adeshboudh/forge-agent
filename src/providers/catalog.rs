@@ -82,6 +82,18 @@ pub const CATALOG: &[ProviderInfo] = &[
     },
 ];
 
+impl ProviderInfo {
+    /// Where requests go. `FORGE_BASE_URL` overrides it, for a proxy or a test
+    /// server; the key is sent wherever this says, so only the user's own
+    /// environment may change it, never anything the model wrote.
+    pub fn endpoint(&self, env: impl Fn(&str) -> Option<String>) -> String {
+        env("FORGE_BASE_URL")
+            .map(|url| url.trim().to_owned())
+            .filter(|url| !url.is_empty())
+            .unwrap_or_else(|| self.base_url.to_owned())
+    }
+}
+
 pub fn find(id: &str) -> Option<&'static ProviderInfo> {
     CATALOG.iter().find(|p| p.id == id)
 }
