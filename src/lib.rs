@@ -6,6 +6,7 @@ pub mod private_file;
 pub mod providers;
 pub mod security;
 pub mod server;
+pub mod server_sessions;
 pub mod session;
 pub mod skills;
 pub mod tools;

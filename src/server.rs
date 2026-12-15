@@ -43,7 +43,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::events::Event;
 use crate::pane::{Pane, PaneSpec, Snapshot};
+use crate::server_sessions::{SessionHost, SessionInfo};
 use crate::tree::{Direction, Node, SpaceLayout};
 
 /// A request fits on one line; this bounds what a confused client can make
@@ -174,6 +176,39 @@ pub enum Request {
         space: String,
         session: String,
     },
+    /// Run the agent loop inside the server (ticket #4). The CLI renders the
+    /// events it gets back; the loop itself never touches the terminal.
+    StartSession {
+        prompt: String,
+        resume: Option<String>,
+        model: Option<String>,
+        mode: Option<String>,
+        context_window: Option<u64>,
+        cwd: String,
+        /// `FORGE_BASE_URL` from the client's environment, so a test proxy or
+        /// mock server set per invocation reaches the loop. The key still
+        /// comes from the server's own files and environment and never
+        /// crosses the socket.
+        base_url: Option<String>,
+    },
+    ListSessions,
+    /// Poll new events since `from` (a count of already-seen events).
+    Subscribe {
+        session: String,
+        from: u64,
+    },
+    ApproveSession {
+        session: String,
+        id: String,
+        allow: bool,
+    },
+    SaySession {
+        session: String,
+        text: String,
+    },
+    CancelSession {
+        session: String,
+    },
 }
 
 /// One server answer. `Error` carries request-level failures (no such space,
@@ -236,6 +271,19 @@ pub enum Reply {
     /// Answers a `WatchControl` once another client takes over.
     Detached,
     SessionSet,
+    SessionStarted {
+        session: String,
+    },
+    Sessions {
+        sessions: Vec<SessionInfo>,
+    },
+    SessionEvents {
+        events: Vec<Event>,
+        done: bool,
+    },
+    SessionApproved,
+    SessionSaid,
+    SessionCancelled,
     Error {
         message: String,
     },
@@ -335,7 +383,9 @@ struct Space {
 const DEFAULT_TERMINAL: (u16, u16) = (24, 80);
 
 /// Everything the accept loop and the handlers share. Panes live here, in
-/// no connection task, which is why a pane outlives every client.
+/// no connection task, which is why a pane outlives every client. Sessions
+/// live here too: each loop runs as a task behind a catch boundary (ticket
+/// #4), so one panicking loop cannot take the shells or the other loops down.
 struct State {
     spaces: Mutex<HashMap<String, Space>>,
     next_space: AtomicU64,
@@ -345,6 +395,7 @@ struct State {
     controller: Mutex<Option<String>>,
     /// Woken on every takeover so `WatchControl` handlers can answer.
     control_changed: tokio::sync::Notify,
+    sessions: Arc<SessionHost>,
 }
 
 impl State {
@@ -976,6 +1027,55 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
             }
             (Reply::SessionSet, false)
         }
+        Request::StartSession {
+            prompt,
+            resume,
+            model,
+            mode,
+            context_window,
+            cwd,
+            base_url,
+        } => {
+            // The host owns an `Arc` to itself through `state.sessions`; pass
+            // that, not `state`, so the task can remove itself when it ends.
+            let params = crate::server_sessions::StartParams {
+                prompt,
+                resume,
+                model,
+                mode,
+                context_window,
+                cwd,
+                base_url,
+            };
+            match state.sessions.start(&state.sessions, params).await {
+                Ok(session) => (Reply::SessionStarted { session }, false),
+                Err(message) => failed(message),
+            }
+        }
+        Request::ListSessions => match state.sessions.list().await {
+            Ok(sessions) => (Reply::Sessions { sessions }, false),
+            Err(message) => failed(message),
+        },
+        Request::Subscribe { session, from } => {
+            match state.sessions.subscribe(&session, from).await {
+                Ok((events, done)) => (Reply::SessionEvents { events, done }, false),
+                Err(message) => failed(message),
+            }
+        }
+        Request::ApproveSession { session, id, allow } => {
+            match state.sessions.approve(&session, &id, allow).await {
+                Ok(()) => (Reply::SessionApproved, false),
+                Err(message) => failed(message),
+            }
+        }
+        Request::SaySession { session, text } => match state.sessions.say(&session, text).await {
+            Ok(()) => (Reply::SessionSaid, false),
+            Err(message) => failed(message),
+        },
+        Request::CancelSession { session } => match state.sessions.cancel(&session).await {
+            Ok(()) => (Reply::SessionCancelled, false),
+            Err(message) => failed(message),
+        },
     }
 }
 
@@ -1059,7 +1159,53 @@ pub fn serve(dir: &Path) -> Result<RunningServer, ServerError> {
         next_tab: AtomicU64::new(1),
         controller: Mutex::new(None),
         control_changed: tokio::sync::Notify::new(),
+        sessions: Arc::new(SessionHost::real(dir)),
     });
+    serve_on(state, path, listener)
+}
+
+/// Tests: a server whose loops use this provider instead of a real model.
+/// Same socket, same logs, same protocol; only the provider differs.
+pub fn serve_with_fake(
+    dir: &Path,
+    provider: Arc<dyn crate::providers::provider::LlmProvider>,
+) -> Result<RunningServer, ServerError> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| ServerError(format!("cannot create {}: {e}", dir.display())))?;
+    let path = socket_path(dir);
+    if fs::symlink_metadata(&path).is_ok() {
+        if std::os::unix::net::UnixStream::connect(&path).is_ok() {
+            return Err(ServerError(format!(
+                "a server is already running on {}",
+                path.display()
+            )));
+        }
+        let _ = fs::remove_file(&path);
+    }
+    let listener = UnixListener::bind(&path)
+        .map_err(|e| ServerError(format!("cannot listen on {}: {e}", path.display())))?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| ServerError(format!("cannot protect {}: {e}", path.display())))?;
+    let state = Arc::new(State {
+        spaces: Mutex::new(HashMap::new()),
+        next_space: AtomicU64::new(1),
+        next_pane: AtomicU64::new(1),
+        next_tab: AtomicU64::new(1),
+        controller: Mutex::new(None),
+        control_changed: tokio::sync::Notify::new(),
+        sessions: Arc::new(SessionHost::fake(dir, provider)),
+    });
+    serve_on(state, path, listener)
+}
+
+fn serve_on(
+    state: Arc<State>,
+    path: PathBuf,
+    listener: UnixListener,
+) -> Result<RunningServer, ServerError> {
     let cancel = CancellationToken::new();
     let task = {
         let state = state.clone();
@@ -1555,6 +1701,95 @@ impl Client {
         {
             Reply::SessionSet => Ok(()),
             reply => Err(Self::unexpected(reply, "a session")),
+        }
+    }
+
+    pub async fn start_session(
+        &self,
+        params: crate::server_sessions::StartParams,
+    ) -> Result<String, ServerError> {
+        match self
+            .roundtrip(&Request::StartSession {
+                prompt: params.prompt,
+                resume: params.resume,
+                model: params.model,
+                mode: params.mode,
+                context_window: params.context_window,
+                cwd: params.cwd,
+                base_url: params.base_url,
+            })
+            .await?
+        {
+            Reply::SessionStarted { session } => Ok(session),
+            reply => Err(Self::unexpected(reply, "a session")),
+        }
+    }
+
+    pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>, ServerError> {
+        match self.roundtrip(&Request::ListSessions).await? {
+            Reply::Sessions { sessions } => Ok(sessions),
+            reply => Err(Self::unexpected(reply, "a session list")),
+        }
+    }
+
+    pub async fn subscribe(
+        &self,
+        session: &str,
+        from: u64,
+    ) -> Result<(Vec<Event>, bool), ServerError> {
+        match self
+            .roundtrip(&Request::Subscribe {
+                session: session.into(),
+                from,
+            })
+            .await?
+        {
+            Reply::SessionEvents { events, done } => Ok((events, done)),
+            reply => Err(Self::unexpected(reply, "session events")),
+        }
+    }
+
+    pub async fn approve_session(
+        &self,
+        session: &str,
+        id: &str,
+        allow: bool,
+    ) -> Result<(), ServerError> {
+        match self
+            .roundtrip(&Request::ApproveSession {
+                session: session.into(),
+                id: id.into(),
+                allow,
+            })
+            .await?
+        {
+            Reply::SessionApproved => Ok(()),
+            reply => Err(Self::unexpected(reply, "an approval")),
+        }
+    }
+
+    pub async fn say_session(&self, session: &str, text: &str) -> Result<(), ServerError> {
+        match self
+            .roundtrip(&Request::SaySession {
+                session: session.into(),
+                text: text.into(),
+            })
+            .await?
+        {
+            Reply::SessionSaid => Ok(()),
+            reply => Err(Self::unexpected(reply, "a message")),
+        }
+    }
+
+    pub async fn cancel_session(&self, session: &str) -> Result<(), ServerError> {
+        match self
+            .roundtrip(&Request::CancelSession {
+                session: session.into(),
+            })
+            .await?
+        {
+            Reply::SessionCancelled => Ok(()),
+            reply => Err(Self::unexpected(reply, "a cancellation")),
         }
     }
 }
