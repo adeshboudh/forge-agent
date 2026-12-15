@@ -7,8 +7,9 @@
 //! must read the *same* interpretation. That something is `vt100::Parser`; this
 //! type is the glue that feeds it from a real PTY.
 //!
-//! NAIVE: this is the library piece only. There is no server, no resize, no
-//! scrollback reading and no rendering for a client yet. Tickets #3 (server),
+//! NAIVE: this is the library piece only. There is no server, no scrollback
+//! reading and no rendering for a client yet. Resize is here so the server
+//! (ticket #5) can match PTY sizes to its layout; tickets #3 (server),
 //! #6 (TUI) and #7 (agent tools) add those, each on top of `screen_text`.
 
 use std::ffi::OsString;
@@ -97,8 +98,8 @@ pub struct Pane {
     screen: Arc<Mutex<vt100::Parser>>,
     writer: Mutex<Box<dyn Write + Send>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
-    /// Held so the PTY stays open for the pane's life; resizing (a later
-    /// ticket) goes through it. Dropping it hangs up the terminal.
+    /// Held so the PTY stays open for the pane's life; `resize` goes through
+    /// it. Dropping it hangs up the terminal.
     ///
     /// Behind a lock so a pane can be shared across threads: the server
     /// (ticket #3) holds every pane in one map while each connection task
@@ -203,6 +204,44 @@ impl Pane {
             screen: text,
             cursor,
         }
+    }
+
+    /// The current screen size as `(rows, columns)`.
+    ///
+    /// Why expose it: the server (ticket #5) computes a rectangle per pane
+    /// from its layout tree and then resizes each PTY to match; tests check
+    /// the rectangles line up by reading this back.
+    pub fn size(&self) -> (u16, u16) {
+        let parser = lock(&self.screen);
+        let (rows, cols) = parser.screen().size();
+        (rows.get(), cols.get())
+    }
+
+    /// Resize the PTY and the emulator together.
+    ///
+    /// Both change, or neither does: a PTY the kernel sized but the emulator
+    /// did not would show the program's new lines in the wrong places, and
+    /// the reverse would wrap them wrongly. A program that cares gets
+    /// `SIGWINCH` from the PTY resize and redraws itself.
+    pub fn resize(&self, rows: u16, cols: u16) -> Result<(), PaneError> {
+        let (Some(want_rows), Some(want_cols)) = (NonZeroU16::new(rows), NonZeroU16::new(cols))
+        else {
+            return Err(PaneError(
+                "a pane needs at least one row and one column".into(),
+            ));
+        };
+        // The kernel side first: if it fails the emulator keeps describing
+        // the old size, so the two never disagree.
+        lock(&self._master)
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| failed("cannot resize the terminal", e))?;
+        lock(&self.screen).set_size(want_rows, want_cols);
+        Ok(())
     }
 
     /// Whether the program is still alive.
