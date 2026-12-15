@@ -83,6 +83,10 @@ struct Cli {
     /// `forge attach` answers them; `forge cancel` stops the session.
     #[arg(long)]
     detach: bool,
+    /// Internal: this process is the per-user server, started by
+    /// `forge server start`.
+    #[arg(long, hide = true)]
+    server_daemon: bool,
     /// Internal: this process is the detached session with this id.
     #[arg(long, hide = true, value_name = "ID")]
     worker: Option<String>,
@@ -104,6 +108,11 @@ enum Command {
         /// The id `forge ps` shows.
         id: String,
     },
+    /// Manage the per-user server that owns spaces and shells.
+    Server {
+        #[command(subcommand)]
+        command: ServerCommand,
+    },
     /// Replace this forge with the latest release.
     Update,
 }
@@ -116,6 +125,17 @@ enum Mode {
     Work,
     /// Edit files without asking.
     Full,
+}
+
+/// What `forge server` should do.
+#[derive(Subcommand)]
+enum ServerCommand {
+    /// Start the server, or do nothing if it is already running.
+    Start,
+    /// Stop the server and everything it owns.
+    Stop,
+    /// Show whether the server is running and what it owns.
+    Status,
 }
 
 /// A problem with how forge was invoked, as opposed to a failed run.
@@ -135,12 +155,18 @@ async fn main() -> ExitCode {
         .init();
     let cli = Cli::parse();
 
+    // The per-user server, started detached by `forge server start`.
+    if cli.server_daemon {
+        return server_daemon().await;
+    }
+
     // None of these involve the model, so none needs a key.
     match &cli.command {
         Some(Command::Ps) => return ps(),
         Some(Command::Tui) => return tui().await,
         Some(Command::Attach { id }) => return attach(id).await,
         Some(Command::Cancel { id }) => return cancel(id).await,
+        Some(Command::Server { command }) => return server_command(command).await,
         Some(Command::Update) => return update::update().await,
         None => {}
     }
@@ -474,6 +500,89 @@ async fn tui() -> ExitCode {
             eprintln!("forge: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// The server, its socket and its log live here. Sessions stay where they are
+/// (`sessions/`), so this ticket changes nothing about them.
+fn state_dir() -> Result<PathBuf, String> {
+    let home = env::var_os("HOME").ok_or("HOME is not set")?;
+    Ok(Path::new(&home).join(".forge-agent"))
+}
+
+/// The detached server process itself.
+async fn server_daemon() -> ExitCode {
+    let dir = match state_dir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("forge: {error}");
+            return ExitCode::from(USAGE);
+        }
+    };
+    match forge::server::run_until_shutdown(&dir).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("forge: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn server_command(command: &ServerCommand) -> ExitCode {
+    let dir = match state_dir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("forge: {error}");
+            return ExitCode::from(USAGE);
+        }
+    };
+    let client = forge::server::Client::new(&dir);
+    match command {
+        // `ensure_running` is idempotent, so starting twice is fine.
+        ServerCommand::Start => match forge::server::ensure_running(&dir).await {
+            Ok(true) => {
+                println!("server started");
+                ExitCode::SUCCESS
+            }
+            Ok(false) => {
+                println!("server already running");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("forge: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        // Stopping is "stop everything on purpose": force, no questions.
+        ServerCommand::Stop => {
+            if !forge::server::is_running(&dir).await {
+                eprintln!("server is not running");
+                return ExitCode::SUCCESS;
+            }
+            match client.shutdown(true).await {
+                Ok(()) => {
+                    eprintln!("server stopped");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("forge: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        ServerCommand::Status => match client.status().await {
+            Ok(status) => {
+                println!(
+                    "running: pid {} spaces {} panes {}",
+                    status.pid, status.spaces, status.panes
+                );
+                ExitCode::SUCCESS
+            }
+            Err(_) => {
+                println!("not running");
+                ExitCode::SUCCESS
+            }
+        },
     }
 }
 
