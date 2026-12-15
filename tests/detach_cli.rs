@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-use forge::session::control::{Request, send};
+use forge::server::Client;
 use serde_json::{Value, json};
 
 fn forge(home: &Path, url: &str, key: bool) -> Command {
@@ -35,6 +35,15 @@ fn text(bytes: &[u8]) -> String {
 
 fn sessions(home: &Path) -> PathBuf {
     home.join(".forge-agent/sessions")
+}
+
+/// Approvals now go to the server that hosts the loop (ticket #4), not to a
+/// per-session socket.
+async fn approve(home: &Path, id: &str, allow: bool) {
+    Client::new(&home.join(".forge-agent"))
+        .approve_session(id, "c1", allow)
+        .await
+        .unwrap();
 }
 
 fn answer(text: &str) -> (u16, String) {
@@ -92,13 +101,6 @@ async fn ps(home: &Path) -> String {
     text(&output(command).await.stdout)
 }
 
-fn approve(allow: bool) -> Request {
-    Request::Approve {
-        id: "c1".into(),
-        allow,
-    }
-}
-
 #[tokio::test]
 async fn detach_returns_at_once_and_the_session_finishes_on_its_own() {
     let home = tempfile::tempdir().unwrap();
@@ -138,9 +140,7 @@ async fn a_detached_session_waits_for_approval_and_goes_on_when_given_it() {
         "nothing runs unapproved"
     );
 
-    send(&sessions(home.path()), &id, &approve(true))
-        .await
-        .unwrap();
+    approve(home.path(), &id, true).await;
     eventually("the run to end", || has(home.path(), &id, "run.end")).await;
 
     assert!(
@@ -160,9 +160,7 @@ async fn a_denial_means_the_command_never_runs() {
         has(home.path(), &id, "approval.required")
     })
     .await;
-    send(&sessions(home.path()), &id, &approve(false))
-        .await
-        .unwrap();
+    approve(home.path(), &id, false).await;
     eventually("the run to end", || has(home.path(), &id, "run.end")).await;
 
     assert!(!home.path().join("ran-marker").exists());
@@ -267,9 +265,7 @@ async fn a_piped_attach_follows_a_live_session_but_never_answers_for_you() {
     );
     assert!(!home.path().join("ran-marker").exists());
 
-    send(&sessions(home.path()), &id, &approve(true))
-        .await
-        .unwrap();
+    approve(home.path(), &id, true).await;
     let done = tokio::time::timeout(
         Duration::from_secs(15),
         tokio::task::spawn_blocking(move || attached.wait_with_output().unwrap()),
