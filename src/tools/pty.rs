@@ -1,5 +1,12 @@
 //! Interactive commands in a terminal (docs/notes/pty.md).
 //!
+//! NAIVE: dead until ticket #13. The model-facing tools below (`pty_start`,
+//! `pty_write`, `pty_close`) are unregistered: server-hosted loops drive
+//! panes through the pane tools instead (ticket #7). This module stays
+//! compiled only because the old watch/TUI code still reads terminals through
+//! `session::terminals` and `main.rs` still offers a `Ptys` to the control
+//! server; ticket #13 deletes it with the old TUI.
+//!
 //! `bash` runs a command once, on pipes. Programs that ask questions, check
 //! `isatty` or keep running need a pseudo-terminal and a model that can come
 //! back to them: `pty_start` runs a command and returns what it printed,

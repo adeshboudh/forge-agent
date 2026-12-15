@@ -50,7 +50,6 @@ use crate::tools::find_files::FindFiles;
 use crate::tools::grep::Grep;
 use crate::tools::list_directory::ListDirectory;
 use crate::tools::load_skill::LoadSkill;
-use crate::tools::pty::{PtyClose, PtyStart, PtyWrite, Ptys};
 use crate::tools::read_file::ReadFile;
 use crate::tools::registry::ToolRegistry;
 use crate::tools::todo_write::TodoWrite;
@@ -68,6 +67,9 @@ pub struct StartParams {
     pub context_window: Option<u64>,
     pub cwd: String,
     pub base_url: Option<String>,
+    /// The space the session's pane tools are bound to (ticket #7). `None`
+    /// means no pane tools: the loop keeps the file tools only.
+    pub space: Option<String>,
 }
 
 /// What `list_sessions` shows about one session: enough for the `ps` table.
@@ -252,6 +254,13 @@ pub struct SessionHost {
     dir: PathBuf,
     live: Mutex<HashMap<String, Arc<LiveSession>>>,
     source: Arc<dyn ProviderSource>,
+    /// What the sessions' pane tools operate on (ticket #7). Set once by the
+    /// server that owns both the spaces and this host; `None` where there are
+    /// no spaces, in which case sessions simply get no pane tools.
+    panes: Mutex<Option<Arc<dyn crate::pane_tools::AgentPanes>>>,
+    /// Which space each session is bound to, from `StartSession { space }`.
+    /// A resumed run keeps its original space: the binding outlives the run.
+    session_spaces: Mutex<HashMap<String, String>>,
 }
 
 impl SessionHost {
@@ -260,7 +269,15 @@ impl SessionHost {
             dir: dir.to_owned(),
             live: Mutex::new(HashMap::new()),
             source,
+            panes: Mutex::new(None),
+            session_spaces: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Plug in the server's panes. Called once by the server that owns both;
+    /// sessions started before it (none, in practice) run without pane tools.
+    pub fn set_panes(&self, panes: Arc<dyn crate::pane_tools::AgentPanes>) {
+        *Self::lock(&self.panes) = Some(panes);
     }
 
     pub fn real(dir: &Path) -> Self {
@@ -290,6 +307,7 @@ impl SessionHost {
             context_window,
             cwd,
             base_url,
+            space,
         } = params;
         if prompt.trim().is_empty() {
             return Err("a session needs a prompt".into());
@@ -316,6 +334,32 @@ impl SessionHost {
                 return Err(format!("session {id} is running"));
             }
         }
+        // Which space this session's pane tools may touch (ticket #7). New
+        // sessions bind (or run spaceless); a resumed run keeps its original
+        // space unless the caller names the same one again.
+        let bound_space: Option<String> = match (&resume, space) {
+            (None, space) => {
+                if let Some(space) = &space {
+                    Self::lock(&self.session_spaces).insert(id.clone(), space.clone());
+                }
+                space
+            }
+            (Some(_), Some(space)) => {
+                let bound = Self::lock(&self.session_spaces).get(&id).cloned();
+                match bound {
+                    Some(bound) if bound != space => {
+                        return Err(format!(
+                            "session {id} belongs to space {bound}, not {space}"
+                        ));
+                    }
+                    _ => {
+                        Self::lock(&self.session_spaces).insert(id.clone(), space.clone());
+                    }
+                }
+                Some(space)
+            }
+            (Some(_), None) => Self::lock(&self.session_spaces).get(&id).cloned(),
+        };
         let sessions = self.sessions_dir();
         // A resumed log must exist, and a run stays in the directory it
         // started in, same rule as the CLI.
@@ -376,22 +420,25 @@ impl SessionHost {
         registry
             .register(Arc::new(Bash))
             .map_err(|e| e.to_string())?;
-        let ptys = Arc::new(Ptys::default());
-        registry
-            .register(Arc::new(PtyStart::new(ptys.clone())))
-            .map_err(|e| e.to_string())?;
-        registry
-            .register(Arc::new(PtyWrite::new(ptys.clone())))
-            .map_err(|e| e.to_string())?;
-        registry
-            .register(Arc::new(PtyClose::new(ptys)))
-            .map_err(|e| e.to_string())?;
         registry
             .register(Arc::new(TodoWrite))
             .map_err(|e| e.to_string())?;
         if !skills.is_empty() {
             registry
                 .register(Arc::new(LoadSkill::new(skills)))
+                .map_err(|e| e.to_string())?;
+        }
+        // The session's own space, if it has one: the pane tools take the
+        // space at registration, never from model arguments, so a tool
+        // cannot name another space. Without a space (older headless runs)
+        // the loop keeps the file tools only.
+        if let Some(space) = &bound_space
+            && let Some(panes) = Self::lock(&self.panes).clone()
+        {
+            if !panes.space_exists(space) {
+                return Err(format!("no such space {space:?}"));
+            }
+            crate::pane_tools::register_pane_tools(&mut registry, space, &panes)
                 .map_err(|e| e.to_string())?;
         }
 

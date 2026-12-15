@@ -186,6 +186,9 @@ pub async fn headless(
             context_window,
             cwd,
             base_url,
+            // Headless runs have no space: the loop keeps the file tools and
+            // no pane tools (ticket #7).
+            space: None,
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -228,6 +231,7 @@ pub async fn detach(
             context_window,
             cwd,
             base_url,
+            space: None,
         })
         .await
         .map_err(|e| e.to_string())?;
