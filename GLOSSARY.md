@@ -1,0 +1,31 @@
+# Glossary
+
+**Server**
+The one long-lived forge process per user. It owns every space, shell and agent. Closing the terminal does not stop it.
+
+**Space**
+A folder, its tabs and panes, and the one main agent attached to it. Several spaces can be open at once, including on the same folder.
+_Avoid_: workspace, project
+
+**Tab**
+One page inside a space. It is shown in the top bar and holds one arrangement of panes.
+_Avoid_: window
+
+**Pane**
+A rectangle inside a tab. It shows one thing: a shell, the chat, or another agent's program. The person and the agent see the same screen in it.
+
+**Pane kind**
+What a pane is running right now: a **shell** waiting at a prompt, a **command** that will finish, a **server** that is listening on a port, or an **agent**. It is observed, not declared, so it can change while the pane lives.
+
+**Controlling client**
+The one terminal attached to the server at a time. It sets the pane sizes. A second one attaching takes over.
+
+**Session**
+An agent conversation and its event log. A space has one current session. Starting a new one leaves the old one resumable.
+_Avoid_: using it for a space or a terminal
+
+**Main agent**
+The forge agent attached to a space.
+
+**Sub-agent**
+Another agent program (such as Claude Code or Codex) running in a pane that the main agent started and gave a task. Forge does not govern what it does inside its pane.

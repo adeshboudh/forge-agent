@@ -88,3 +88,17 @@ The architecture's whole point (`AGENTS.md` §4, spec §§7, 8.2, 11, 12, 15, 16
 4. **Sessions are events, not messages** — JSONL, one event per line.
 
 These are the ideas most worth internalizing from the whole project. They're also what separates a production harness from a while-loop around an API call — which is worth saying out loud to the user when it comes up.
+
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues on adeshboudh/forge-agent, through the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default vocabulary: needs-triage, needs-info, ready-for-agent, ready-for-human, wontfix. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
