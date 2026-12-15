@@ -16,9 +16,12 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use serde::{Deserialize, Serialize};
 
 use crate::tools::bash::is_credential;
 
@@ -91,6 +94,20 @@ pub struct Snapshot {
     pub cursor: (u16, u16),
 }
 
+/// Who typed bytes into a pane: the person at the keyboard or the agent.
+/// The server's input request carries this so a shell pane can tell a human
+/// keystroke (which buys typing priority) from the agent's own writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputSource {
+    /// The person, via the TUI client. This is the default so older clients
+    /// that do not name a source keep today's behavior.
+    #[default]
+    Person,
+    /// The main agent, via its pane tools.
+    Agent,
+}
+
 /// A running program and the screen it has drawn so far.
 pub struct Pane {
     /// Shared with the reader thread, which is the only writer. A `Mutex`, not
@@ -98,6 +115,14 @@ pub struct Pane {
     screen: Arc<Mutex<vt100::Parser>>,
     writer: Mutex<Box<dyn Write + Send>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
+    /// When the person last typed into this pane. Agent writes check it for
+    /// typing priority (ticket #7); the check itself lives in `pane_tools`
+    /// so the rule has one home for both the socket path and the tools.
+    last_person: Mutex<Option<Instant>>,
+    /// Ticket #11's hook: a pane running a sub-agent program is outside
+    /// forge's control, so the main agent's writes there are never refused
+    /// for typing priority. Off unless something marks it.
+    agent_exempt: AtomicBool,
     /// Held so the PTY stays open for the pane's life; `resize` goes through
     /// it. Dropping it hangs up the terminal.
     ///
@@ -171,6 +196,8 @@ impl Pane {
             screen,
             writer: Mutex::new(writer),
             child: Mutex::new(child),
+            last_person: Mutex::new(None),
+            agent_exempt: AtomicBool::new(false),
             _master: Mutex::new(pair.master),
         })
     }
@@ -270,6 +297,31 @@ impl Pane {
         let mut writer = lock(&self.writer);
         writer.write_all(bytes)?;
         writer.flush()
+    }
+
+    /// Remember that the person typed into this pane just now. The TUI client
+    /// (ticket #6) calls this through the server's input request; agent tools
+    /// never do, which is exactly how the server tells the two apart.
+    pub fn note_person_input(&self) {
+        *lock(&self.last_person) = Some(Instant::now());
+    }
+
+    /// When the person last typed here, if ever. Agent writes compare this
+    /// against the 2-second window; the comparison lives in `pane_tools`.
+    pub fn last_person_input(&self) -> Option<Instant> {
+        *lock(&self.last_person)
+    }
+
+    /// Mark this pane as running a sub-agent program (ticket #11's hook).
+    /// Writes there are never refused for typing priority. Off by default;
+    /// nothing sets it yet except tests, by hand.
+    pub fn set_agent_exempt(&self, exempt: bool) {
+        self.agent_exempt.store(exempt, Ordering::Relaxed);
+    }
+
+    /// Whether typing priority skips this pane.
+    pub fn is_agent_exempt(&self) -> bool {
+        self.agent_exempt.load(Ordering::Relaxed)
     }
 }
 
