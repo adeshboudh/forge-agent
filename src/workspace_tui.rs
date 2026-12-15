@@ -446,12 +446,16 @@ fn draw_agents(frame: &mut Frame, area: Rect, app: &App) {
     agents.sort_by(|a, b| a.pane.cmp(&b.pane));
     for info in agents {
         let name = info.label.clone().unwrap_or_else(|| info.pane.clone());
+        // A sub-agent pane is outside forge's control; say so where the
+        // person looks before typing into it (ticket #11).
+        let mark = if info.ungoverned { " ungoverned" } else { "" };
         lines.push(Line::from(Span::styled(
             format!(
-                "{} {} {}",
+                "{} {} {}{}",
                 info.state.glyph(),
                 truncate(&name, 14),
-                info.state.describe()
+                info.state.describe(),
+                mark
             ),
             Style::new(),
         )));
@@ -519,9 +523,14 @@ fn draw_panes(frame: &mut Frame, area: Rect, app: &App) {
         let kind = app
             .kinds
             .get(&pane.id)
-            .map(|info| match info.port {
-                Some(port) => format!(" [{}:{port}]", info.kind.describe()),
-                None => format!(" [{}]", info.kind.describe()),
+            .map(|info| {
+                // Permanent, so it still shows after the agent program exits
+                // and the kind falls back to a shell (ticket #11).
+                let mark = if info.ungoverned { ", ungoverned" } else { "" };
+                match info.port {
+                    Some(port) => format!(" [{}:{port}{mark}]", info.kind.describe()),
+                    None => format!(" [{}{mark}]", info.kind.describe()),
+                }
             })
             .unwrap_or_default();
         let title = if focused {
