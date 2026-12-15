@@ -99,7 +99,12 @@ pub struct Pane {
     child: Mutex<Box<dyn Child + Send + Sync>>,
     /// Held so the PTY stays open for the pane's life; resizing (a later
     /// ticket) goes through it. Dropping it hangs up the terminal.
-    _master: Box<dyn MasterPty + Send>,
+    ///
+    /// Behind a lock so a pane can be shared across threads: the server
+    /// (ticket #3) holds every pane in one map while each connection task
+    /// reads a clone. The master is never called through this lock, only
+    /// kept alive; the trait itself is `Send` but not `Sync`.
+    _master: Mutex<Box<dyn MasterPty + Send>>,
 }
 
 impl Pane {
@@ -165,7 +170,7 @@ impl Pane {
             screen,
             writer: Mutex::new(writer),
             child: Mutex::new(child),
-            _master: pair.master,
+            _master: Mutex::new(pair.master),
         })
     }
 
@@ -197,6 +202,23 @@ impl Pane {
             scrollback,
             screen: text,
             cursor,
+        }
+    }
+
+    /// Whether the program is still alive.
+    ///
+    /// Why `try_wait`: the server (ticket #3) reports which panes are live so
+    /// a client can ask before closing a space with shells in it. A wait that
+    /// finds an exit reaps the child; calling it again reports the same exit.
+    /// NAIVE: aliveness only. Whether the pane is a shell, a server or an
+    /// agent (parent spec, pane kinds) is observed in a later ticket.
+    pub fn is_running(&self) -> bool {
+        match lock(&self.child).try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) => false,
+            // An error answers nothing; assume live so a client asks first
+            // rather than killing a shell it cannot see.
+            Err(_) => true,
         }
     }
 
