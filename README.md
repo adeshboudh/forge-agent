@@ -6,6 +6,17 @@ An educational reimplementation of a production coding-agent harness, in Rust. T
 
 Checkpoint 3 is complete. `forge` can answer a prompt by exploring, changing and testing your code through Meta's Model API. Its tools are `list_directory`, `find_files`, `grep` and `read_file`, plus `edit_file`, `write_file` and `bash`. There is no sandbox yet, so every command asks, and an approved command can do anything you can. Changes ask before happening (`--mode plan` forbids changes, `--mode full` skips the question). It loads `AGENTS.md` from the current directory, keeps a TODO list, and offers skills from `.forge-agent/skills/` (in the project or your home directory). The adapter is tested against a local mock server and has been checked against the live API. Replies stream when the output is a terminal.
 
+## Install
+
+Linux or macOS (Windows: use WSL). This downloads a prebuilt binary from the latest GitHub release, checks its sha256, and puts `forge` in `~/.local/bin`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/adeshboudh/forge-agent/main/scripts/install.sh | sh
+forge            # then type /connect to add a provider key
+```
+
+Read the script before piping it to a shell. The checksum catches a corrupted download, not a compromised release. Or build it yourself: `cargo install --git https://github.com/adeshboudh/forge-agent`. Releases are built by `.github/workflows/release.yml` when a `v*` tag is pushed.
+
 ## Run
 
 ```bash
