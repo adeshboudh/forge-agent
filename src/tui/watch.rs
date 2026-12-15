@@ -80,6 +80,12 @@ pub enum Action {
         id: String,
         reason: String,
     },
+    /// Type into one of the session's terminals. The line stays until
+    /// `typed`, so a refused write is not lost.
+    Type {
+        id: u32,
+        text: String,
+    },
 }
 
 /// Rows the terminal strip takes, border included.
@@ -116,6 +122,11 @@ pub struct Watch {
     /// letter is a command, so typing "yes" cannot approve anything.
     draft: String,
     composing: bool,
+    /// The terminal keys are going to, fixed when typing started: by id, so
+    /// a terminal that closes mid-line cannot send the rest to another
+    /// program. NAIVE: a line at a time (see `on_terminal_key`).
+    typing_to: Option<u32>,
+    term_line: String,
     /// Messages the session accepted that the log has not shown yet, oldest
     /// first. They are queued, not seen by the model: it reads them when its
     /// next turn starts.
@@ -152,6 +163,8 @@ impl Watch {
             back: 0,
             draft: String::new(),
             composing: false,
+            typing_to: None,
+            term_line: String::new(),
             queued: Vec::new(),
             terms: Vec::new(),
             term_sel: 0,
@@ -274,6 +287,7 @@ impl Watch {
         }
         self.terms = kept;
         self.term_sel = self.term_sel.min(self.terms.len().saturating_sub(1));
+        self.drop_typing_if_gone();
         if self.terms.is_empty() {
             self.zoom = false;
         }
@@ -292,6 +306,7 @@ impl Watch {
         let Some(read) = read else {
             self.terms.remove(i);
             self.term_sel = self.term_sel.min(self.terms.len().saturating_sub(1));
+            self.drop_typing_if_gone();
             return;
         };
         let term = &mut self.terms[i];
@@ -309,6 +324,82 @@ impl Watch {
         term.next = read.next;
         term.running = read.running;
         term.exit = read.exit;
+    }
+
+    /// Keys while typing into a terminal. `None` means "not mine": scrolling,
+    /// zoom and cancelling the session still work the same way.
+    ///
+    /// NAIVE, on purpose: a line at a time. Enter sends the line and its
+    /// newline as one request. Sending each key would use a separate socket
+    /// connection per key, which can arrive out of order (`ls` as `sl`); a
+    /// persistent ordered stream would fix that, and is not built. Full-screen
+    /// programs do not work in these terminals anyway (`TERM=dumb`).
+    fn on_terminal_key(&mut self, key: KeyEvent) -> Option<Action> {
+        let id = self.typing_to?;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let send = |text: &str| {
+            Some(Action::Type {
+                id,
+                text: text.into(),
+            })
+        };
+        match key.code {
+            KeyCode::Esc | KeyCode::F(3) => {
+                self.stop_typing();
+                Some(Action::None)
+            }
+            // The two control keys a program expects from a terminal. Ctrl-C
+            // interrupts the program here; Esc is how you leave.
+            KeyCode::Char('c') if ctrl => send("\u{3}"),
+            KeyCode::Char('d') if ctrl => send("\u{4}"),
+            // An empty line is a real thing to send ("press Enter").
+            KeyCode::Enter => send(&format!("{}\n", self.term_line)),
+            KeyCode::Backspace => {
+                self.term_line.pop();
+                Some(Action::None)
+            }
+            // The line belongs to the terminal it was typed for.
+            KeyCode::Tab if !self.terms.is_empty() => {
+                self.term_sel = (self.term_sel + 1) % self.terms.len();
+                self.typing_to = Some(self.terms[self.term_sel].id);
+                self.term_line.clear();
+                Some(Action::None)
+            }
+            KeyCode::Char(c)
+                if !ctrl && !c.is_control() && self.term_line.chars().count() < MAX_DRAFT =>
+            {
+                self.term_line.push(c);
+                Some(Action::None)
+            }
+            // Other plain keys are text or nothing here, never commands.
+            KeyCode::Char(_) => Some(Action::None),
+            _ => None,
+        }
+    }
+
+    /// Typing for a terminal that has left ends, with its line: the rest would
+    /// otherwise be sent to whatever came to be selected instead.
+    fn drop_typing_if_gone(&mut self) {
+        if let Some(id) = self.typing_to
+            && !self.terms.iter().any(|t| t.id == id)
+        {
+            self.stop_typing();
+        }
+    }
+
+    fn stop_typing(&mut self) {
+        self.typing_to = None;
+        self.term_line.clear();
+    }
+
+    /// The loop calls this once the session has written it.
+    pub fn typed(&mut self) {
+        self.term_line.clear();
+    }
+
+    /// Typing into a terminal, as opposed to a message to the session.
+    pub fn typing_to_terminal(&self) -> bool {
+        self.typing_to.is_some()
     }
 
     pub fn has_terminals(&self) -> bool {
@@ -346,6 +437,11 @@ impl Watch {
     }
 
     pub fn on_key(&mut self, key: KeyEvent, screen: Size) -> Action {
+        if self.typing_to.is_some()
+            && let Some(action) = self.on_terminal_key(key)
+        {
+            return action;
+        }
         let ctrl_c =
             key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
@@ -394,6 +490,10 @@ impl Watch {
             KeyCode::F(4) => Action::Cancel,
             KeyCode::Tab if !self.terms.is_empty() => {
                 self.term_sel = (self.term_sel + 1) % self.terms.len();
+                Action::None
+            }
+            KeyCode::F(3) if !self.terms.is_empty() && !self.composing => {
+                self.typing_to = self.terms.get(self.term_sel).map(|t| t.id);
                 Action::None
             }
             KeyCode::F(2) if !self.terms.is_empty() => {
@@ -565,20 +665,39 @@ fn draw_terminal(frame: &mut Frame, area: Rect, watch: &Watch) {
 }
 
 fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch) {
-    let title = if watch.composing && watch.has_question() {
-        "Why? · Enter denies the request and sends this · Esc stops typing"
+    // Typing into a terminal says so first, and which one: a line typed for
+    // the wrong place is the mistake worth preventing. The model's own writes
+    // are not blocked while this is open, so it says that too.
+    let (title, text, typing) = if let Some(id) = watch.typing_to {
+        (
+            format!(
+                "Type to pty {id} · Enter sends the line · Ctrl-C interrupts · Esc stops · the model may type too"
+            ),
+            &watch.term_line,
+            true,
+        )
+    } else if watch.composing && watch.has_question() {
+        (
+            "Why? · Enter denies the request and sends this · Esc stops typing".to_owned(),
+            &watch.draft,
+            true,
+        )
     } else if watch.composing {
-        "Message · Enter sends · Esc stops typing"
+        (
+            "Message · Enter sends · Esc stops typing".to_owned(),
+            &watch.draft,
+            true,
+        )
     } else {
-        "Message · i to type"
+        ("Message · i to type".to_owned(), &watch.draft, false)
     };
     let block = Block::bordered().title(title);
     let room = block.inner(area).width.saturating_sub(1) as usize;
     // The end of the draft, which is where the cursor is.
-    let clean = one_line(&watch.draft, MAX_DRAFT);
+    let clean = one_line(text, MAX_DRAFT);
     let skip = clean.chars().count().saturating_sub(room);
     let mut shown: String = clean.chars().skip(skip).collect();
-    if watch.composing {
+    if typing {
         shown.push('▏');
     }
     frame.render_widget(Paragraph::new(shown).block(block), area);
@@ -703,6 +822,8 @@ mod tests {
             back: 0,
             draft: String::new(),
             composing: false,
+            typing_to: None,
+            term_line: String::new(),
             queued: Vec::new(),
             terms: Vec::new(),
             term_sel: 0,
@@ -1102,6 +1223,153 @@ mod tests {
         let shown = screen(&w, 100, 30);
         assert!(shown.contains("hi"));
         assert!(!shown.contains('\u{1b}') && !shown.contains('\u{202e}'));
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    fn with_terminals() -> Watch {
+        let mut w = watch();
+        w.terminals_listed(vec![info(1, "python"), info(2, "psql")]);
+        w
+    }
+
+    #[test]
+    fn f3_types_into_the_selected_terminal_a_line_at_a_time() {
+        let mut w = with_terminals();
+        assert_eq!(w.on_key(press(KeyCode::F(3)), SCREEN), Action::None);
+        assert!(w.typing_to_terminal());
+        type_text(&mut w, "print(1)");
+        // Nothing is sent until Enter: the text is a line being edited.
+        assert_eq!(w.on_key(press(KeyCode::Backspace), SCREEN), Action::None);
+        assert_eq!(
+            w.on_key(press(KeyCode::Enter), SCREEN),
+            Action::Type {
+                id: 1,
+                text: "print(1\n".into()
+            }
+        );
+        // The line stays until the session has written it.
+        let shown = screen(&w, 120, 30);
+        assert!(shown.contains("print(1"), "{shown}");
+        w.typed();
+        assert!(!screen(&w, 120, 30).contains("print(1"));
+        assert!(shown.contains("Type to pty 1"), "{shown}");
+        assert!(shown.contains("the model may type too"), "{shown}");
+    }
+
+    #[test]
+    fn while_typing_to_a_terminal_no_letter_is_a_command() {
+        let mut w = with_terminals();
+        require(&mut w, "c1", json!({"command": "rm -r build"}));
+        w.on_key(press(KeyCode::F(3)), SCREEN);
+        // y, n, q and i all end up in the line, and the question stays open.
+        type_text(&mut w, "yes no quit i");
+        assert_eq!(w.term_line, "yes no quit i");
+        assert!(w.has_question(), "typing must not answer a question");
+    }
+
+    #[test]
+    fn ctrl_c_and_ctrl_d_go_to_the_program_and_esc_is_how_you_leave() {
+        let mut w = with_terminals();
+        w.on_key(press(KeyCode::F(3)), SCREEN);
+        assert_eq!(
+            w.on_key(ctrl('c'), SCREEN),
+            Action::Type {
+                id: 1,
+                text: "\u{3}".into()
+            },
+            "Ctrl-C interrupts the program; it does not leave the pane"
+        );
+        assert_eq!(
+            w.on_key(ctrl('d'), SCREEN),
+            Action::Type {
+                id: 1,
+                text: "\u{4}".into()
+            }
+        );
+        type_text(&mut w, "half a line");
+        w.on_key(press(KeyCode::Esc), SCREEN);
+        assert!(!w.typing_to_terminal());
+        assert!(w.term_line.is_empty(), "a half-typed line does not linger");
+    }
+
+    #[test]
+    fn an_empty_line_is_a_newline() {
+        let mut w = with_terminals();
+        w.on_key(press(KeyCode::F(3)), SCREEN);
+        assert_eq!(
+            w.on_key(press(KeyCode::Enter), SCREEN),
+            Action::Type {
+                id: 1,
+                text: "\n".into()
+            }
+        );
+    }
+
+    #[test]
+    fn tab_moves_the_target_and_takes_the_line_with_it_off_the_screen() {
+        let mut w = with_terminals();
+        w.on_key(press(KeyCode::F(3)), SCREEN);
+        type_text(&mut w, "select 1");
+        w.on_key(press(KeyCode::Tab), SCREEN);
+        assert!(
+            w.term_line.is_empty(),
+            "a line for one program is not sent to another"
+        );
+        assert_eq!(
+            w.on_key(press(KeyCode::Enter), SCREEN),
+            Action::Type {
+                id: 2,
+                text: "\n".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_terminal_that_closes_mid_line_ends_the_typing() {
+        let mut w = with_terminals();
+        w.on_key(press(KeyCode::F(3)), SCREEN);
+        type_text(&mut w, "rm -rf");
+        // Terminal 1 goes away; 2 would now be selected.
+        w.terminals_listed(vec![info(2, "psql")]);
+        assert!(!w.typing_to_terminal());
+        assert!(w.term_line.is_empty());
+        // Nothing left to send to: Enter is an ordinary key again.
+        assert!(!matches!(
+            w.on_key(press(KeyCode::Enter), SCREEN),
+            Action::Type { .. }
+        ));
+    }
+
+    #[test]
+    fn f3_needs_a_terminal_and_does_not_interrupt_a_message_being_typed() {
+        let mut w = watch();
+        w.on_key(press(KeyCode::F(3)), SCREEN);
+        assert!(!w.typing_to_terminal(), "no terminals to type to");
+
+        let mut w = with_terminals();
+        w.on_key(press(KeyCode::Char('i')), SCREEN);
+        type_text(&mut w, "a message");
+        w.on_key(press(KeyCode::F(3)), SCREEN);
+        assert!(!w.typing_to_terminal());
+        assert_eq!(w.draft, "a message");
+    }
+
+    #[test]
+    fn scrolling_zoom_and_cancel_still_work_while_typing_to_a_terminal() {
+        let mut w = with_terminals();
+        for i in 0..30 {
+            w.push(Tone::Tool, &format!("> call {i}"));
+        }
+        w.on_key(press(KeyCode::F(3)), SCREEN);
+        w.on_key(press(KeyCode::PageUp), SCREEN);
+        assert!(w.back > 0, "the transcript scrolled");
+        assert_eq!(w.on_key(press(KeyCode::F(4)), SCREEN), Action::Cancel);
+        w.on_key(press(KeyCode::F(2)), SCREEN);
+        assert!(w.zoom);
+        assert!(w.typing_to_terminal(), "none of that stopped the typing");
     }
 
     fn numbered(n: usize) -> Watch {

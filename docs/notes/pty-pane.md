@@ -104,3 +104,40 @@ let it interleave (simple, and a person who types knows they are doing it); or r
 - Selection is an index, so if an earlier terminal closes the selection moves to the next one.
 - Polling: 1 + N requests per tick for N terminals.
 - Step 2 (typing into a terminal) is not built, and neither is `forge attach` showing terminals.
+
+## As built (step 2, typing)
+
+Decided with the user's default: **interleave**. A person's typing needs no approval (they are the authority) and lands
+between the model's writes. Rejected: refusing human input while the model has a `pty_write` pending. It is simple, but it
+gives the model a veto over the keyboard, and a model waiting on its own approval would block the person. Switching
+is one condition in `Ptys::type_into`.
+
+- `Terminals::write` (default: refuse, so a watch-only implementor still works) and `Request::Type { id, text }` with
+  `Reply::Typed { error }`. It is the third request that answers, and it answers *after* the write, so a client that
+  waits keeps its lines in order. The handler calls the blocking write through `spawn_blocking`, as the model's
+  `pty_write` does, because a program that is not reading can hold a write.
+- **Shared writer, one lock.** The person and the model write through the same `Mutex`, so each write lands whole. A
+  test types from both at once, 15 lines each, and checks no line mixes the two. Making the person's write release the
+  lock between two halves fails that test in 5 of 5 runs.
+- **The pane:** F3 starts typing to the selected terminal. While it is on, **no letter is a command** (`y`, `n`, `q`, `i`
+  are text, so typing "yes" cannot approve a question). Enter sends the line and its newline (an empty line sends just a
+  newline), Ctrl-C and Ctrl-D go to the program, Esc leaves, Tab changes the target and drops the line. The box says
+  which terminal it is, and that the model may type too. Scrolling, F2 zoom and F4 cancel still work.
+- **The target is an id, not a position.** If that terminal closes mid-line, the typing ends and the line is dropped,
+  so the rest cannot go to whichever terminal became selected.
+- A write that fails (no such terminal, the program has exited, more than 8000 bytes, a watch-only session) keeps the line
+  and says why in the header.
+- Verified: real PTYs against the trait; the socket's ordering and error replies; the pane model and its safety rule
+  (a mutation that lets letters through fails four tests); the real binary in a pty typing a line (10 of 10).
+
+### Not built / known limits (step 2)
+
+- **NAIVE, line mode.** One request per line. Sending each key would use one connection per key, and the server handles
+  connections in separate tasks, so keys could arrive out of order (`ls` as `sl`). A persistent ordered stream would fix
+  it. Full-screen programs do not work in these terminals anyway (`TERM=dumb`).
+- **Nothing in the log records that a person typed.** The control socket cannot write the log (one writer), and putting
+  the keystrokes in it would store passwords. The terminal's own echo shows the typing to the model through its reads
+  (unless the program does not echo, as for a password). A content-free "a person typed N bytes" event would need a path
+  from the socket to the loop, like the inbox.
+- The typed line is not shown in the terminal strip until the program echoes it back.
+- `forge attach` cannot show or type to terminals.

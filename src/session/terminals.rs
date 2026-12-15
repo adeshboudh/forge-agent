@@ -36,4 +36,18 @@ pub trait Terminals: Send + Sync {
     fn list(&self) -> Vec<TerminalInfo>;
     /// `None` when there is no such terminal.
     fn read(&self, id: u32, from: u64) -> Option<TerminalRead>;
+
+    /// A person types into a terminal. Blocking, so a caller on an async
+    /// runtime must not call it on a runtime thread: a program that is not
+    /// reading can hold a write for as long as it likes.
+    ///
+    /// This does not ask for approval, unlike the model's `pty_write`: the
+    /// person is the authority. It shares the model's writer, so each call
+    /// lands whole and the two cannot tear each other's lines; whose text
+    /// comes first is whoever gets the lock first (docs/notes/pty-pane.md).
+    ///
+    /// The default is for implementors that can only be watched.
+    fn write(&self, _id: u32, _text: &str) -> Result<(), String> {
+        Err("this session's terminals cannot be typed to".into())
+    }
 }

@@ -226,3 +226,66 @@ async fn the_watch_pane_shows_a_terminal_the_session_is_running() {
     tty.send(b"q");
     assert_eq!(tty.exit_code().await, 0);
 }
+
+/// A terminal that remembers what a person typed.
+#[derive(Default)]
+struct Records(std::sync::Mutex<Vec<String>>);
+
+impl forge::session::terminals::Terminals for Records {
+    fn list(&self) -> Vec<forge::session::terminals::TerminalInfo> {
+        vec![forge::session::terminals::TerminalInfo {
+            id: 1,
+            command: "python".into(),
+            running: true,
+        }]
+    }
+    fn read(&self, _: u32, _: u64) -> Option<forge::session::terminals::TerminalRead> {
+        Some(forge::session::terminals::TerminalRead {
+            text: String::new(),
+            next: 0,
+            lost: false,
+            running: true,
+            exit: None,
+        })
+    }
+    fn write(&self, _: u32, text: &str) -> Result<(), String> {
+        self.0.lock().unwrap().push(text.to_owned());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_line_typed_in_the_pane_arrives_at_the_terminal() {
+    let home = tempfile::tempdir().unwrap();
+    let sessions = sessions_dir(home.path());
+    waiting_session(&sessions, "s1");
+    let (server, _approver) = serve(&sessions, "s1", CancellationToken::new()).unwrap();
+    let records = std::sync::Arc::new(Records::default());
+    server.offer_terminals(records.clone());
+
+    let mut tty = Tty::forge(home.path(), &[], &["tui"]);
+    tty.wait_for("build").await;
+    tty.send(b"\r");
+    // The strip shows once the session has listed its terminals.
+    tty.wait_for("pty").await;
+    // F3 as a terminal sends it: ESC O R. Then a line, where y, n and q are
+    // only letters.
+    tty.send(b"\x1bOR");
+    tty.send(b"yes q\r");
+
+    for _ in 0..200 {
+        if !records.0.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(*records.0.lock().unwrap(), ["yes q\n"]);
+
+    // Esc stops typing (apart from the next key, or it reads as Alt+key), then
+    // `q` goes back and a second `q` leaves.
+    tty.send(b"\x1b");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    tty.send(b"q");
+    tty.send(b"q");
+    assert_eq!(tty.exit_code().await, 0);
+}

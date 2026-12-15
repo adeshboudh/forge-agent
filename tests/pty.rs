@@ -412,3 +412,75 @@ async fn there_is_nothing_to_read_from_a_terminal_that_does_not_exist() {
     assert!(rig.ptys.read(9, 0).is_none());
     assert!(rig.ptys.list().is_empty());
 }
+
+// --- a person typing (docs/notes/pty-pane.md, step 2) ---------------------------
+
+/// What a viewer has read of a terminal so far.
+fn everything(rig: &Rig, id: u32) -> String {
+    rig.ptys.read(id, 0).unwrap().text
+}
+
+#[tokio::test]
+async fn what_a_person_types_reaches_the_program() {
+    let rig = Rig::new();
+    let id = id_of(&shown(&rig.start("cat", 200).await));
+    let ptys = rig.ptys.clone();
+    tokio::task::spawn_blocking(move || ptys.write(id, "hello from a person\n"))
+        .await
+        .unwrap()
+        .unwrap();
+    eventually(|| everything(&rig, id).contains("hello from a person")).await;
+}
+
+#[tokio::test]
+async fn the_model_and_a_person_can_both_type_and_neither_line_is_torn() {
+    let rig = Rig::new();
+    let id = id_of(&shown(&rig.start("cat", 200).await));
+    for i in 0..15 {
+        let ptys = rig.ptys.clone();
+        let person =
+            tokio::task::spawn_blocking(move || ptys.write(id, &format!("HUMAN-LINE-{i}\n")));
+        let said = format!("MODEL-LINE-{i}\n");
+        let model = rig.write(id, &said, 30);
+        let (person, model) = tokio::join!(person, model);
+        person.unwrap().unwrap();
+        assert!(model.ok);
+    }
+    eventually(|| everything(&rig, id).contains("HUMAN-LINE-14")).await;
+    eventually(|| everything(&rig, id).contains("MODEL-LINE-14")).await;
+    let seen = everything(&rig, id);
+    for line in seen.lines() {
+        assert!(
+            !(line.contains("HUMAN") && line.contains("MODEL")),
+            "a line was torn: {line:?}"
+        );
+    }
+    for i in 0..15 {
+        assert!(seen.contains(&format!("HUMAN-LINE-{i}")), "{i} is missing");
+        assert!(seen.contains(&format!("MODEL-LINE-{i}")), "{i} is missing");
+    }
+}
+
+#[tokio::test]
+async fn typing_to_nothing_or_too_much_is_an_error_not_a_hang() {
+    let rig = Rig::new();
+    assert!(
+        rig.ptys
+            .write(9, "x")
+            .unwrap_err()
+            .contains("no terminal 9")
+    );
+
+    let id = id_of(&shown(&rig.start("sleep 0.3", 20).await));
+    let too_long = "x".repeat(8_001);
+    assert!(
+        rig.ptys
+            .write(id, &too_long)
+            .unwrap_err()
+            .contains("at most")
+    );
+
+    // Once the program has ended there is nobody to type to.
+    eventually(|| !rig.ptys.read(id, 0).unwrap().running).await;
+    assert!(rig.ptys.write(id, "hi\n").unwrap_err().contains("exited"));
+}

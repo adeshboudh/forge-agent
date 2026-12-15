@@ -170,7 +170,14 @@ impl App {
             }
             Screen::Watch(watch) => {
                 watch::draw(frame, body, watch);
-                if watch.composing() && watch.has_question() {
+                if watch.typing_to_terminal() {
+                    &[
+                        ("Enter", "send line"),
+                        ("Ctrl-C", "interrupt"),
+                        ("Esc", "stop typing"),
+                        ("F4", "cancel session"),
+                    ]
+                } else if watch.composing() && watch.has_question() {
                     &[
                         ("Enter", "deny + send"),
                         ("Esc", "stop typing"),
@@ -182,6 +189,7 @@ impl App {
                         ("i", "type"),
                         ("Tab", "next pty"),
                         ("F2", "zoom pty"),
+                        ("F3", "type to pty"),
                         ("F4", "cancel session"),
                         ("q", "back"),
                     ]
@@ -238,6 +246,13 @@ impl App {
                     if let (Ok(()), Screen::Watch(watch)) = (&result, &mut self.screen) {
                         watch.answered(&id);
                     }
+                }
+                self.note(result.map(|()| String::new()));
+            }
+            Action::Type { id, text } => {
+                let result = self.type_into(id, text);
+                if let (Ok(()), Screen::Watch(watch)) = (&result, &mut self.screen) {
+                    watch.typed();
                 }
                 self.note(result.map(|()| String::new()));
             }
@@ -299,6 +314,27 @@ impl App {
         };
         match self.runtime.block_on(sending) {
             Ok(result) => result.map_err(|e| e.to_string()),
+            Err(_) => Err("the session did not answer".into()),
+        }
+    }
+
+    /// Type into a terminal and wait until it has been written, so the next
+    /// line cannot overtake this one.
+    fn type_into(&self, id: u32, text: String) -> Result<(), String> {
+        let Screen::Watch(watch) = &self.screen else {
+            return Err("no session open".into());
+        };
+        let request = Request::Type { id, text };
+        let asking = async {
+            tokio::time::timeout(SEND_TIMEOUT, ask(&self.sessions, &watch.id, &request)).await
+        };
+        match self.runtime.block_on(asking) {
+            Ok(Ok(Reply::Typed { error: None })) => Ok(()),
+            Ok(Ok(Reply::Typed {
+                error: Some(reason),
+            })) => Err(reason),
+            Ok(Ok(_)) => Err("the session answered something unexpected".into()),
+            Ok(Err(error)) => Err(error.to_string()),
             Err(_) => Err("the session did not answer".into()),
         }
     }
@@ -618,6 +654,97 @@ mod tests {
         app.tick();
         assert!(app.next_terms > Instant::now() + Duration::from_secs(1));
         assert_eq!(render(&app), before);
+    }
+
+    /// A terminal that remembers what a person typed to it.
+    #[derive(Default)]
+    struct Typing(std::sync::Mutex<Vec<(u32, String)>>);
+
+    impl forge::session::terminals::Terminals for Typing {
+        fn list(&self) -> Vec<forge::session::terminals::TerminalInfo> {
+            vec![forge::session::terminals::TerminalInfo {
+                id: 1,
+                command: "python".into(),
+                running: true,
+            }]
+        }
+        fn read(&self, _: u32, _: u64) -> Option<forge::session::terminals::TerminalRead> {
+            Some(forge::session::terminals::TerminalRead {
+                text: String::new(),
+                next: 0,
+                lost: false,
+                running: true,
+                exit: None,
+            })
+        }
+        fn write(&self, id: u32, text: &str) -> Result<(), String> {
+            self.0.lock().unwrap().push((id, text.to_owned()));
+            Ok(())
+        }
+    }
+
+    fn type_line(app: &mut App, line: &str) {
+        for c in line.chars() {
+            app.on_key(press(KeyCode::Char(c)), SCREEN);
+        }
+        app.on_key(press(KeyCode::Enter), SCREEN);
+    }
+
+    #[test]
+    fn a_line_typed_in_the_pane_reaches_the_terminal_in_order_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let (server, _approver) = rt
+            .block_on(async { serve(dir.path(), "s1", CancellationToken::new()) })
+            .unwrap();
+        let typing = std::sync::Arc::new(Typing::default());
+        server.offer_terminals(typing.clone());
+        let mut app = watching(dir.path(), &rt);
+        // The strip has to be there before it can be typed to.
+        app.next_terms = Instant::now();
+        app.tick();
+        app.on_key(press(KeyCode::F(3)), SCREEN);
+        type_line(&mut app, "x = 1");
+        type_line(&mut app, "print(x)");
+
+        // Each request is answered after the write, so by now both are in.
+        assert_eq!(
+            *typing.0.lock().unwrap(),
+            [(1, "x = 1\n".to_owned()), (1, "print(x)\n".to_owned())]
+        );
+        let Screen::Watch(watch) = &app.screen else {
+            panic!("left the watch")
+        };
+        assert!(watch.notice.is_none(), "{:?}", watch.notice);
+        assert!(!render(&app).contains("print(x)"), "the line cleared");
+    }
+
+    #[test]
+    fn a_terminal_that_cannot_be_typed_to_keeps_the_line_and_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let (server, _approver) = rt
+            .block_on(async { serve(dir.path(), "s1", CancellationToken::new()) })
+            .unwrap();
+        // `Printing` can only be watched.
+        server.offer_terminals(std::sync::Arc::new(Printing));
+        let mut app = watching(dir.path(), &rt);
+        app.next_terms = Instant::now();
+        app.tick();
+        app.on_key(press(KeyCode::F(3)), SCREEN);
+        type_line(&mut app, "important");
+        let Screen::Watch(watch) = &app.screen else {
+            panic!("left the watch")
+        };
+        assert!(
+            watch
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("cannot be typed to")),
+            "{:?}",
+            watch.notice
+        );
+        assert!(render(&app).contains("important"), "the line is kept");
     }
 
     #[test]

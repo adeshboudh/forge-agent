@@ -291,6 +291,35 @@ impl Terminals for Ptys {
             exit,
         })
     }
+
+    fn write(&self, id: u32, text: &str) -> Result<(), String> {
+        self.type_into(id, text)
+    }
+}
+
+impl Ptys {
+    /// What a person typed. The same writer as `pty_write`, under its lock.
+    fn type_into(&self, id: u32, text: &str) -> Result<(), String> {
+        if text.len() > MAX_TYPED_BYTES {
+            return Err(format!("at most {MAX_TYPED_BYTES} bytes at once"));
+        }
+        let terminal = self
+            .registry
+            .lock()
+            .unwrap()
+            .live
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| format!("no terminal {id}"))?;
+        if terminal.exit_code().is_some() {
+            return Err(format!("terminal {id} has exited"));
+        }
+        let mut writer = terminal.writer.lock().unwrap();
+        writer
+            .write_all(text.as_bytes())
+            .and_then(|()| writer.flush())
+            .map_err(|e| failed(&format!("could not type into terminal {id}"), e))
+    }
 }
 
 /// How many leading bytes end on a character boundary.

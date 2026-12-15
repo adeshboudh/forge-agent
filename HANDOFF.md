@@ -1,6 +1,6 @@
 # Handoff: resuming forge-agent on another machine
 
-Written 2026-12-14 at commit `6993f6a` on branch `feat/rust-core`. Delete or rewrite this file when you pick the work up;
+Written 2026-12-14 at commit `6993f6a`, updated 2026-12-15 for the typing step on branch `feat/rust-core`. Delete or rewrite this file when you pick the work up;
 it is a snapshot, not documentation. The conversation that produced the code does not travel (Claude Code's memory and
 transcripts live under `~/.claude` on the old machine), so this file and `docs/notes/` are the memory.
 
@@ -22,7 +22,7 @@ git fetch origin && git checkout feat/rust-core && git pull
 - Check it is healthy:
   ```
   cargo fmt --check
-  cargo test            # expect 40 suites, 367 tests, 0 failed
+  cargo test            # expect 40 suites, 384 tests, 0 failed
   cargo clippy --all-targets   # expect 0 warnings
   ```
 - Line endings: the working copy had CRLF in some files on Windows, with git `autocrlf` warnings ("LF will be replaced by
@@ -49,8 +49,8 @@ are unpushed until you push**; see the git log):
   - **typing to a running session** (`i`, Enter sends, Esc stops typing): the message is queued and read at the start of the
     session's next turn (`docs/notes/steering.md`);
   - **deny with a reason**: with a question open, `i`, type, Enter queues the reason and then denies;
-  - **terminals strip** (step 1 of the PTY pane, read only): the session's terminals under the events, Tab cycles, F2
-    zooms (`docs/notes/pty-pane.md`).
+  - **terminals strip**: the session's terminals under the events, Tab cycles, F2 zooms, **F3 types a line into the
+    selected terminal** (`docs/notes/pty-pane.md`).
 
 Every design decision has a note in `docs/notes/` with what real systems do (pi, Codex CLI) and what was rejected. Notes
 that matter for what is next: `steering.md`, `pty-pane.md`, `pty.md`, `tui.md`.
@@ -65,30 +65,20 @@ that happened), and queued messages are **not** in the log until the model reads
 
 ## 3. Where to resume
 
-**The next piece is step 2 of the PTY pane: typing into a terminal.** It was blocked on one decision for the user:
+**Step 2 of the PTY pane (typing into a terminal) is done.** The open question was settled with interleaving: a
+person's typing needs no approval and lands between the model's writes (`pty-pane.md`, "As built (step 2)"). The pane
+types a line at a time with F3. The honest gaps are the line mode (no per-key typing), and that nothing in the log
+records that a person typed (see the note for why).
 
-> Every *model* `pty_write` asks for approval in work mode, because typing into a program is as powerful as `bash`.
-> A person typing is the authority, so it should not ask. But the model and the person would then write into the same
-> program with nothing ordering them. **Interleave** (recommended: simple, and a person who types knows they are doing
-> it; the pane should say so), or **refuse human input while the model has a `pty_write` pending**?
+**Next, nothing is chosen yet; ask the user.** The natural follow-ons to the terminals work:
 
-Ask the user which. The plan once decided:
-
-- `Request::Type { id, text }` on the control socket (one-way, like `Say`), implemented through the `Terminals` trait
-  (`src/session/terminals.rs`, implemented by `Ptys` in `src/tools/pty.rs`). It needs a `write` method there that
-  goes through the terminal's existing writer, which is already used from `spawn_blocking` because a program that is not
-  reading can block a write. Respect `MAX_TYPED_BYTES` (8000).
-- In the pane: focus on the strip (a key that does not collide with the message box's `i`; remember that while a
-  terminal has focus every plain key belongs to the program, which is why cancel is `F4` and zoom is `F2`).
-- Record that a person typed (the session log or a notice), since typed input bypasses the approval the model would face.
-  Decide whether that is an event. Do not write the keystrokes themselves into the log without thinking about secrets
-  (a password typed into `ssh`).
-- Follow the project's turn shape: problem, how real systems do it, our choice and the rejected alternative, code, what
-  breaks next. Codex appears to have **no** human stdin (inferred; see `pty-pane.md`), so there is little to copy.
+- A content-free "a person typed into pty N" event (needs a path from the socket to the loop, like the inbox).
+- Per-key typing over a persistent ordered stream, if full-screen programs are ever wanted (also needs a real `TERM`
+  and a terminal emulator such as `vt100`; today terminals run with `TERM=dumb`).
 
 **Other candidates, in rough order of value** (none confirmed with the user):
 
-1. `forge attach` showing terminals (same `Request::Terminals` reads).
+1. `forge attach` showing and typing to terminals (same `Request::Terminals` / `Type`).
 2. A chat pane in the TUI (the design artboard "Chat").
 3. A live-model smoke test, and fixing what it shows. This is the biggest unknown in the project.
 4. `/compact` as a command, and steering for a foreground run or chat (today only `--detach` workers have a socket).
