@@ -288,12 +288,15 @@ mod tests {
     }
 
     #[test]
-    fn bad_value_for_a_known_switch_warns() {
+    fn bad_value_for_a_known_switch_is_an_error_naming_file_line_and_key() {
+        // A known key with a value that cannot work is an error, not a warning:
+        // the TUI would refuse to start on it (ticket #9's loader), so
+        // `config check` must say so too. Only unknown keys merely warn.
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "mouse_capture = maybe\n");
-        let warnings = check(dir.path()).unwrap();
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("mouse_capture"), "{warnings:?}");
+        let error = check(dir.path()).unwrap_err();
+        assert!(error.contains("config.toml:1"), "{error}");
+        assert!(error.contains("mouse_capture"), "{error}");
     }
 
     #[test]

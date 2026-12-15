@@ -10,12 +10,20 @@
 //! pressed twice sends the prefix itself through. All commands live in ONE
 //! table (`workspace_keys`), so the help overlay and the dispatcher agree.
 //!
+//! Mouse (ticket #9): click focuses panes, tabs and spaces; dragging a pane
+//! border resizes it (as a split ratio); the wheel scrolls a pane's history
+//! (client-side offset, back to live on new output); dragging selects text
+//! and copies it through OSC 52; Shift-drag is ignored so the terminal keeps
+//! its native selection. Events are forwarded to programs that asked for
+//! them (vim, htop, less); the emulator knows the requested mode/encoding.
+//! `mouse_capture = false` turns all of this off; scrolling keeps keyboard
+//! equivalents (prefix PageUp/PageDown).
+//!
 //! NAIVE, labeled where it bites: pane borders steal a row/column the PTY
 //! does not know about (the tree hands out full totals, `tree.rs`); a full
 //! formatted screen per pane per tick, no diffs; focus next/prev cycles the
 //! tree's leaf order but the pane list the client draws is id-sorted;
-//! double-width characters overrun by a cell; no mouse (ticket #9), no chat
-//! pane (ticket #8).
+//! double-width characters overrun by a cell; no chat pane (ticket #8).
 
 use std::collections::HashMap;
 use std::io;
@@ -25,13 +33,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ratatui::Frame;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use tokio::runtime::Handle;
 
+use crate::mouse::{self, BorderHit, ScreenRect};
 use crate::pane::{FormattedSnapshot, TermColor};
 use crate::pane_kinds::{PaneKind, PaneKindInfo};
 use crate::server::{Client, LayoutInfo, SpaceInfo};
@@ -55,6 +67,35 @@ pub enum Outcome {
     TypeBytes(Vec<u8>),
     /// A prefix command for the loop to run against the server.
     Command(Action),
+}
+
+/// What `on_mouse` asks the loop to do. Scrolling, selection state and the
+/// clipboard copy are already done; the loop carries out anything touching
+/// the server. `Forward` needs one server read first (the program's mouse
+/// mode), so the loop queries it and falls back to a click/scroll when the
+/// program did not ask for the event.
+#[derive(Debug, Clone)]
+pub enum MouseAction {
+    None,
+    FocusPane {
+        tab: String,
+        pane: String,
+    },
+    FocusTab {
+        tab: String,
+    },
+    SwitchSpace {
+        space: String,
+    },
+    Resize {
+        tab: String,
+        split: String,
+        ratio: f64,
+    },
+    Forward {
+        pane: String,
+        event: MouseEvent,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,10 +224,28 @@ pub struct App {
     /// Last observed kinds for the current space's panes (ticket #10),
     /// refreshed every tick from the server. Clicking here is ticket #9's.
     pub kinds: HashMap<String, PaneKindInfo>,
+    pub mouse_capture: bool,
+    /// Scrollback offset per pane, in rows above live. Client-side only;
+    /// new output returns the view to live (see the refresh in `run_loop`).
+    pub scroll: HashMap<String, usize>,
+    /// Last history total seen per pane, to notice new output while scrolled.
+    pub scroll_total: HashMap<String, usize>,
+    /// In-progress text selection: the pane and its press cell (pane-inner).
+    pub select_start: Option<(String, u16, u16)>,
+    pub select_end: Option<(u16, u16)>,
+    /// An in-progress border drag.
+    pub drag_border: Option<BorderHit>,
+    /// A press that went to a mouse-aware program: drags and the release
+    /// keep going to it until the button comes up.
+    pub mouse_down_pane: Option<String>,
+    /// The main area's rectangle on the last frame, kept so the mouse
+    /// fallback can place selections after a server roundtrip.
+    pub last_main: Option<ScreenRect>,
 }
 
 impl App {
     pub fn new(space: String, client_id: String, shell: String, keymap: Keymap) -> Self {
+        let mouse_capture = keymap.mouse_capture;
         Self {
             space,
             client_id,
@@ -199,6 +258,14 @@ impl App {
             layout: None,
             panes: HashMap::new(),
             kinds: HashMap::new(),
+            mouse_capture,
+            scroll: HashMap::new(),
+            scroll_total: HashMap::new(),
+            select_start: None,
+            select_end: None,
+            drag_border: None,
+            mouse_down_pane: None,
+            last_main: None,
         }
     }
 
@@ -253,6 +320,283 @@ impl App {
         match workspace_keys::event_to_bytes(&event) {
             Some(bytes) => Outcome::TypeBytes(bytes),
             None => Outcome::None,
+        }
+    }
+
+    /// One mouse event. Capture off or Shift held means ignore: with capture
+    /// off the terminal never sends events, and Shift falls through to the
+    /// terminal's own selection on terminals that bypass capture for it.
+    /// Otherwise presses focus or start gestures, drags continue them, the
+    /// wheel scrolls, and anything on a pane is offered to its program
+    /// first (the loop checks the mode and falls back here when the program
+    /// did not ask for the event).
+    pub fn on_mouse(
+        &mut self,
+        event: MouseEvent,
+        tabs: ScreenRect,
+        spaces: ScreenRect,
+        main: ScreenRect,
+    ) -> MouseAction {
+        if !self.mouse_capture {
+            return MouseAction::None;
+        }
+        if event.modifiers.contains(KeyModifiers::SHIFT) {
+            self.drag_border = None;
+            self.select_start = None;
+            self.mouse_down_pane = None;
+            return MouseAction::None;
+        }
+        match event.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let pane = self
+                    .pane_under(&main, event.column, event.row)
+                    .or_else(|| self.focused_pane().map(str::to_owned));
+                let Some(pane) = pane else {
+                    return MouseAction::None;
+                };
+                // A border drag in progress owns the gesture; the wheel does
+                // not disturb it.
+                if self.drag_border.is_some() {
+                    return MouseAction::None;
+                }
+                return MouseAction::Forward { pane, event };
+            }
+            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => return MouseAction::None,
+            _ => {}
+        }
+        // A press that went to a program owns drags and the release.
+        if let Some(pane) = self.mouse_down_pane.clone() {
+            match event.kind {
+                MouseEventKind::Up(_) => {
+                    self.mouse_down_pane = None;
+                    return MouseAction::Forward { pane, event };
+                }
+                MouseEventKind::Drag(_) | MouseEventKind::Moved => {
+                    return MouseAction::Forward { pane, event };
+                }
+                MouseEventKind::Down(_) => {}
+                _ => return MouseAction::None,
+            }
+        }
+        // An in-progress border drag owns every later button event.
+        if let Some(hit) = self.drag_border.clone() {
+            match event.kind {
+                MouseEventKind::Drag(_) => {
+                    let Some(layout) = self.layout.clone() else {
+                        return MouseAction::None;
+                    };
+                    let ratio =
+                        mouse::drag_ratio(&hit, &layout.panes, &main, event.column, event.row);
+                    return MouseAction::Resize {
+                        tab: layout.tab.clone(),
+                        split: hit.split.clone(),
+                        ratio,
+                    };
+                }
+                MouseEventKind::Up(_) => {
+                    self.drag_border = None;
+                    return MouseAction::None;
+                }
+                _ => {}
+            }
+        }
+        // An in-progress selection owns drags and the release.
+        if self.select_start.is_some() {
+            match event.kind {
+                MouseEventKind::Drag(_) => {
+                    if let Some((pane, _, _)) = self.select_start.clone()
+                        && let Some((col, row)) =
+                            self.pane_inner(&main, &pane, event.column, event.row)
+                    {
+                        self.select_end = Some((col, row));
+                    }
+                    return MouseAction::None;
+                }
+                MouseEventKind::Up(_) => {
+                    self.finish_selection();
+                    return MouseAction::None;
+                }
+                _ => {}
+            }
+        }
+        match event.kind {
+            MouseEventKind::Down(_) => {
+                self.on_press(tabs, spaces, main, event.column, event.row, event)
+            }
+            MouseEventKind::Moved => MouseAction::None,
+            _ => MouseAction::None,
+        }
+    }
+
+    fn on_press(
+        &mut self,
+        tabs: ScreenRect,
+        spaces: ScreenRect,
+        main: ScreenRect,
+        x: u16,
+        y: u16,
+        event: MouseEvent,
+    ) -> MouseAction {
+        use ratatui::crossterm::event::MouseButton as Button;
+        let button = match event.kind {
+            MouseEventKind::Down(button) => button,
+            _ => return MouseAction::None,
+        };
+        // Borders first: they are chrome even when a program wants the mouse.
+        if let Some(layout) = self.layout.clone()
+            && let Some(hit) = mouse::border_at(&layout.root, &layout.panes, &main, x, y)
+        {
+            if button == Button::Left {
+                self.drag_border = Some(hit);
+            }
+            return MouseAction::None;
+        }
+        // The tab bar.
+        if tabs.contains(x, y) {
+            let tabs_sorted = self.sorted_tabs();
+            if let Some(tab) = mouse::tab_at(&self.space_label(), &tabs_sorted, tabs.x, x) {
+                return MouseAction::FocusTab { tab };
+            }
+            return MouseAction::None;
+        }
+        // The spaces list (inside its border).
+        if spaces.contains(x, y) {
+            let list_y = spaces.y.saturating_add(1);
+            if let Some(space) = mouse::space_at(&self.sorted_spaces(), list_y, y) {
+                return MouseAction::SwitchSpace { space };
+            }
+            return MouseAction::None;
+        }
+        // A pane: the loop offers the event to its program first.
+        if let Some(pane) = self.pane_under(&main, x, y) {
+            if button == Button::Left {
+                self.mouse_down_pane = Some(pane.clone());
+            }
+            return MouseAction::Forward { pane, event };
+        }
+        MouseAction::None
+    }
+
+    /// The press was not wanted by any program: a click focuses, and a left
+    /// press starts a text selection. Called by the loop after the mode read.
+    pub fn mouse_fallback(&mut self, pane: String, event: MouseEvent) -> MouseAction {
+        match event.kind {
+            MouseEventKind::Down(button) => {
+                self.mouse_down_pane = None;
+                let tab = self.layout.clone().map(|l| l.tab);
+                // Focusing is a server call; selection starts locally.
+                if button == ratatui::crossterm::event::MouseButton::Left
+                    && let Some(main) = self.last_main
+                    && let Some((col, row)) = self.pane_inner(&main, &pane, event.column, event.row)
+                {
+                    self.select_start = Some((pane.clone(), col, row));
+                    self.select_end = Some((col, row));
+                }
+                if let Some(tab) = tab {
+                    return MouseAction::FocusPane { tab, pane };
+                }
+                MouseAction::None
+            }
+            MouseEventKind::ScrollUp => {
+                self.scroll_by(&pane, 1);
+                MouseAction::None
+            }
+            MouseEventKind::ScrollDown => {
+                self.scroll_by(&pane, -1);
+                MouseAction::None
+            }
+            _ => {
+                self.mouse_down_pane = None;
+                MouseAction::None
+            }
+        }
+    }
+
+    fn pane_under(&self, main: &ScreenRect, x: u16, y: u16) -> Option<String> {
+        let layout = self.layout.as_ref()?;
+        mouse::pane_at(&layout.panes, main, x, y)
+    }
+
+    fn pane_inner(&self, main: &ScreenRect, pane: &str, x: u16, y: u16) -> Option<(u16, u16)> {
+        let layout = self.layout.as_ref()?;
+        let found = layout.panes.iter().find(|p| p.id == pane)?;
+        Some((
+            x.saturating_sub(main.x.saturating_add(found.col)),
+            y.saturating_sub(main.y.saturating_add(found.row)),
+        ))
+    }
+
+    /// Pane origin on screen, for re-encoding forwarded events.
+    pub fn pane_origin(&self, main: &ScreenRect, pane: &str) -> Option<(u16, u16)> {
+        let layout = self.layout.as_ref()?;
+        let found = layout.panes.iter().find(|p| p.id == pane)?;
+        Some((
+            main.x.saturating_add(found.col),
+            main.y.saturating_add(found.row),
+        ))
+    }
+
+    fn sorted_tabs(&self) -> Vec<String> {
+        let mut tabs: Vec<String> = self
+            .spaces
+            .iter()
+            .find(|s| s.id == self.space)
+            .map(|s| s.tabs.iter().map(|t| t.id.clone()).collect())
+            .unwrap_or_default();
+        tabs.sort();
+        tabs
+    }
+
+    fn space_label(&self) -> String {
+        mouse::space_label(&self.space)
+    }
+
+    fn sorted_spaces(&self) -> Vec<SpaceInfo> {
+        let mut spaces = self.spaces.clone();
+        spaces.sort_by(|a, b| a.id.cmp(&b.id));
+        spaces
+    }
+
+    /// Move a pane's scrollback view. Positive is up (older), negative down.
+    /// The server clamps on the next refresh; reaching live clears the view.
+    pub fn scroll_by(&mut self, pane: &str, notches: i32) {
+        let step = mouse::WHEEL_STEP;
+        let entry = self.scroll.entry(pane.to_owned()).or_insert(0);
+        if notches > 0 {
+            *entry = entry.saturating_add((notches as usize).saturating_mul(step));
+        } else {
+            *entry = entry.saturating_sub((notches.unsigned_abs() as usize).saturating_mul(step));
+        }
+        if *entry == 0 {
+            self.scroll.remove(pane);
+        }
+        // Any gesture cancels a selection in progress.
+        self.select_start = None;
+        self.select_end = None;
+    }
+
+    /// Keyboard scrolling: prefix PageUp/PageDown move the focused pane.
+    pub fn scroll_focused(&mut self, notches: i32) {
+        if let Some(pane) = self.focused_pane().map(str::to_owned) {
+            self.scroll_by(&pane, notches);
+        }
+    }
+
+    /// Copy the selected text through OSC 52 and clear the gesture.
+    fn finish_selection(&mut self) {
+        let selection = match (self.select_start.clone(), self.select_end) {
+            (Some((pane, c0, r0)), Some((c1, r1))) => self
+                .panes
+                .get(&pane)
+                .map(|snap| mouse::selection_text(&snap.rows, (c0, r0), (c1, r1))),
+            _ => None,
+        };
+        self.select_start = None;
+        self.select_end = None;
+        if let Some(text) = selection
+            && !text.trim().is_empty()
+        {
+            mouse::emit_osc52(&text);
         }
     }
 }
@@ -610,6 +954,12 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
     }
     if let Some(focused) = app.focused_pane() {
         parts.push(Span::styled(format!("  {focused}"), dim));
+        if let Some(offset) = app.scroll.get(focused) {
+            parts.push(Span::styled(
+                format!("  scroll +{offset}"),
+                Style::new().fg(Color::Yellow),
+            ));
+        }
     }
     if let Some(status) = &app.status {
         parts.push(Span::styled("  ", dim));
@@ -689,12 +1039,30 @@ async fn ensure_space(client: &Client, folder: &str) -> Result<String, String> {
 
 /// Open the folder's space, take control, size it to the screen and run the
 /// loop. Restores the terminal on normal exit, on error and on panic
-/// (`ratatui::init` installs the panic hook).
+/// (`ratatui::init` installs the panic hook; the mouse hook below chains it
+/// so reporting is turned off on panic too).
 pub fn run(state_dir: &Path, folder: &Path, runtime: Handle) -> io::Result<()> {
     let keymap = workspace_keys::load_keymap(state_dir)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad keys: {e}")))?;
+    let capture = keymap.mouse_capture;
     let mut terminal = ratatui::init();
+    if capture {
+        use ratatui::crossterm::execute;
+        let _ = execute!(std::io::stdout(), EnableMouseCapture);
+        // `ratatui::init` installs a panic hook that restores the terminal;
+        // chain it so mouse reporting is turned off on panic as well. A hard
+        // kill (kill -9) still leaves reporting on until `reset`.
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = execute!(std::io::stdout(), DisableMouseCapture);
+            previous(info);
+        }));
+    }
     let result = run_loop(&mut terminal, state_dir, folder, runtime, keymap);
+    if capture {
+        use ratatui::crossterm::execute;
+        let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    }
     ratatui::restore();
     result
 }
@@ -808,9 +1176,42 @@ fn run_loop(
             app.layout = Some(layout);
             if let Some(layout) = app.layout.clone() {
                 for pane in &layout.panes {
-                    match call(client.formatted(&app.space, &pane.id)).await {
-                        Ok(snap) => {
-                            app.panes.insert(pane.id.clone(), snap);
+                    let offset = app.scroll.get(&pane.id).copied().unwrap_or(0);
+                    if offset == 0 {
+                        match call(client.formatted(&app.space, &pane.id)).await {
+                            Ok(snap) => {
+                                app.panes.insert(pane.id.clone(), snap);
+                            }
+                            Err(error) => {
+                                app.status = Some(error);
+                            }
+                        }
+                        continue;
+                    }
+                    // Scrolled: serve the rows at the offset. New output
+                    // returns the view to live.
+                    match call(client.pane_view(&app.space, &pane.id, offset)).await {
+                        Ok((snap, total, at)) => {
+                            let known = app.scroll_total.get(&pane.id).copied();
+                            if known.is_some_and(|last| last != total) {
+                                app.scroll.remove(&pane.id);
+                                app.scroll_total.insert(pane.id.clone(), total);
+                                match call(client.formatted(&app.space, &pane.id)).await {
+                                    Ok(live) => {
+                                        app.panes.insert(pane.id.clone(), live);
+                                    }
+                                    Err(error) => {
+                                        app.status = Some(error);
+                                    }
+                                }
+                            } else {
+                                app.scroll.insert(pane.id.clone(), at);
+                                if at == 0 {
+                                    app.scroll.remove(&pane.id);
+                                }
+                                app.scroll_total.insert(pane.id.clone(), total);
+                                app.panes.insert(pane.id.clone(), snap);
+                            }
                         }
                         Err(error) => {
                             app.status = Some(error);
@@ -830,7 +1231,11 @@ fn run_loop(
                         app.status = Some(error);
                     }
                 }
+                app.scroll.retain(|id, _| ids.contains(id));
+                app.scroll_total.retain(|id, _| ids.contains(id));
             }
+            // Remember the main area for mouse hit-testing after roundtrips.
+            app.last_main = Some(ScreenRect::from(main_rect));
             Ok(())
         });
         if let Err(error) = refresh {
@@ -867,6 +1272,22 @@ fn run_loop(
                 // A resize is picked up at the top of the next frame, when
                 // the main area is remeasured and SetSize runs.
                 Event::Resize(_, _) => {}
+                Event::Mouse(mouse) => {
+                    let whole = Rect::new(0, 0, sz.width, sz.height);
+                    let clicked = areas(whole);
+                    let action = app.on_mouse(
+                        mouse,
+                        ScreenRect::from(clicked.tabs),
+                        ScreenRect::from(clicked.spaces),
+                        ScreenRect::from(clicked.main),
+                    );
+                    let result: Result<(), String> = runtime.block_on(async {
+                        run_mouse(&client, &mut app, action, ScreenRect::from(clicked.main)).await
+                    });
+                    if let Err(error) = result {
+                        app.status = Some(error);
+                    }
+                }
                 _ => {}
             }
         }
@@ -945,6 +1366,15 @@ async fn run_command(client: &Client, app: &mut App, action: Action) -> Result<(
             .await?;
             Ok(())
         }
+        // The keyboard equivalents of the mouse wheel: two notches a press.
+        Action::PaneScrollUp => {
+            app.scroll_focused(2);
+            Ok(())
+        }
+        Action::PaneScrollDown => {
+            app.scroll_focused(-2);
+            Ok(())
+        }
         Action::TabNext => step_tab(app, client, 1).await,
         Action::TabPrev => step_tab(app, client, -1).await,
         Action::TabClose => {
@@ -953,6 +1383,59 @@ async fn run_command(client: &Client, app: &mut App, action: Action) -> Result<(
         }
         Action::SpaceNext => step_space(app, client, 1).await,
         Action::SpacePrev => step_space(app, client, -1).await,
+    }
+}
+
+async fn run_mouse(
+    client: &Client,
+    app: &mut App,
+    action: MouseAction,
+    main: ScreenRect,
+) -> Result<(), String> {
+    match action {
+        MouseAction::None => Ok(()),
+        MouseAction::FocusPane { tab, pane } => {
+            call(client.focus_pane(&app.space, &tab, &pane)).await?;
+            Ok(())
+        }
+        MouseAction::FocusTab { tab } => {
+            call(client.focus_tab(&app.space, &tab)).await?;
+            Ok(())
+        }
+        MouseAction::SwitchSpace { space } => {
+            app.space = space;
+            Ok(())
+        }
+        MouseAction::Resize { tab, split, ratio } => {
+            call(client.resize_split(&app.space, &tab, &split, ratio, &app.client_id)).await?;
+            Ok(())
+        }
+        // Offered to the program first; when it did not ask, a click
+        // focuses and the wheel scrolls (see `App::mouse_fallback`).
+        MouseAction::Forward { pane, event } => {
+            let (mode, encoding) = call(client.pane_mouse(&app.space, &pane)).await?;
+            let origin = app.pane_origin(&main, &pane).unwrap_or((main.x, main.y));
+            match mouse::encode_mouse(&event, origin, mode, encoding) {
+                Some(bytes) => {
+                    // The emulator only tracks UTF-8 text, but forwarded
+                    // mouse bytes are ASCII or well-formed UTF-8 by
+                    // construction, so lossy conversion cannot corrupt them.
+                    let data = String::from_utf8_lossy(&bytes).into_owned();
+                    call(client.send_input(&app.space, &pane, &data)).await?;
+                    if matches!(event.kind, MouseEventKind::Up(_)) {
+                        app.mouse_down_pane = None;
+                    }
+                    Ok(())
+                }
+                None => match app.mouse_fallback(pane, event) {
+                    MouseAction::FocusPane { tab, pane } => {
+                        call(client.focus_pane(&app.space, &tab, &pane)).await?;
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                },
+            }
+        }
     }
 }
 

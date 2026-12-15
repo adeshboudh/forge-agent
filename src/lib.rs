@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod config_cmd;
+pub mod mouse;
 pub mod pane;
 pub mod pane_kinds;
 pub mod pane_tools;

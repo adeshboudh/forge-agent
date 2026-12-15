@@ -294,41 +294,39 @@ impl Pane {
     /// polling is two full grids per tick; `contents_diff`/`rows_diff` would
     /// send only what changed (ticket #9 or later).
     pub fn formatted(&self) -> FormattedSnapshot {
+        formatted_of(&lock(&self.screen))
+    }
+
+    /// The screen `offset` rows up in the scrollback, for the TUI's wheel
+    /// scroll (ticket #9). Served the way `snapshot` is: move the scroll
+    /// position, copy the cells, move it back, under one lock hold, so no
+    /// other reader sees the screen mid-scroll. The offset clamps to what
+    /// history exists; the return also carries the total and the clamped
+    /// offset so the client can snap back to live when new output lands.
+    pub fn formatted_at(&self, offset: usize) -> (FormattedSnapshot, usize, usize) {
+        let mut parser = lock(&self.screen);
+        let total = parser.screen().scrollback_len();
+        let at = offset.min(total);
+        parser.screen_mut().set_scrollback(at);
+        let snap = formatted_of(&parser);
+        parser.screen_mut().set_scrollback(0);
+        (snap, total, at)
+    }
+
+    /// How many history rows exist above the visible screen.
+    pub fn scrollback_len(&self) -> usize {
+        lock(&self.screen).screen().scrollback_len()
+    }
+
+    /// The mouse tracking the program asked for (ticket #9): the mode and
+    /// encoding the TUI must re-encode forwarded events in.
+    pub fn mouse_mode(&self) -> (crate::mouse::MouseMode, crate::mouse::MouseEncoding) {
         let parser = lock(&self.screen);
         let screen = parser.screen();
-        let (rows, cols) = screen.size();
-        let (rows, cols) = (rows.get(), cols.get());
-        let mut out = Vec::with_capacity(rows as usize);
-        for r in 0..rows {
-            let mut line = Vec::with_capacity(cols as usize);
-            for c in 0..cols {
-                match screen.cell(r, c) {
-                    Some(cell) => line.push(FormattedCell {
-                        text: cell.contents().to_owned(),
-                        fg: term_color(&cell.fgcolor()),
-                        bg: term_color(&cell.bgcolor()),
-                        bold: cell.bold(),
-                        italic: cell.italic(),
-                        underline: cell.underline(),
-                        inverse: cell.inverse(),
-                    }),
-                    None => line.push(FormattedCell {
-                        text: String::new(),
-                        fg: TermColor::Default,
-                        bg: TermColor::Default,
-                        bold: false,
-                        italic: false,
-                        underline: false,
-                        inverse: false,
-                    }),
-                }
-            }
-            out.push(line);
-        }
-        FormattedSnapshot {
-            rows: out,
-            cursor: screen.cursor_position(),
-        }
+        (
+            crate::mouse::mode_from_vt100(screen.mouse_protocol_mode()),
+            crate::mouse::encoding_from_vt100(screen.mouse_protocol_encoding()),
+        )
     }
 
     /// The current screen size as `(rows, columns)`.
@@ -503,6 +501,46 @@ fn history_tail(screen: &mut vt100::Screen, max: usize) -> Vec<String> {
     }
     screen.set_scrollback(0);
     out
+}
+
+/// The visible screen as drawable cells, read from an already-locked
+/// parser. Shared by `formatted` and `formatted_at` so the scrolled view
+/// and the live view cannot disagree on what a cell is.
+fn formatted_of(parser: &vt100::Parser) -> FormattedSnapshot {
+    let screen = parser.screen();
+    let (rows, cols) = screen.size();
+    let (rows, cols) = (rows.get(), cols.get());
+    let mut out = Vec::with_capacity(rows as usize);
+    for r in 0..rows {
+        let mut line = Vec::with_capacity(cols as usize);
+        for c in 0..cols {
+            match screen.cell(r, c) {
+                Some(cell) => line.push(FormattedCell {
+                    text: cell.contents().to_owned(),
+                    fg: term_color(&cell.fgcolor()),
+                    bg: term_color(&cell.bgcolor()),
+                    bold: cell.bold(),
+                    italic: cell.italic(),
+                    underline: cell.underline(),
+                    inverse: cell.inverse(),
+                }),
+                None => line.push(FormattedCell {
+                    text: String::new(),
+                    fg: TermColor::Default,
+                    bg: TermColor::Default,
+                    bold: false,
+                    italic: false,
+                    underline: false,
+                    inverse: false,
+                }),
+            }
+        }
+        out.push(line);
+    }
+    FormattedSnapshot {
+        rows: out,
+        cursor: screen.cursor_position(),
+    }
 }
 
 /// A poisoned lock means the reader thread panicked mid-write. The screen text

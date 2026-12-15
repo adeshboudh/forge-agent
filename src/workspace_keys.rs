@@ -49,6 +49,8 @@ pub enum Action {
     PaneFocusDown,
     PaneFocusNext,
     PaneFocusPrev,
+    PaneScrollUp,
+    PaneScrollDown,
     TabNew,
     TabNext,
     TabPrev,
@@ -71,6 +73,8 @@ impl Action {
             Action::PaneFocusDown => "pane.focus_down",
             Action::PaneFocusNext => "pane.focus_next",
             Action::PaneFocusPrev => "pane.focus_prev",
+            Action::PaneScrollUp => "pane.scroll_up",
+            Action::PaneScrollDown => "pane.scroll_down",
             Action::TabNew => "tab.new",
             Action::TabNext => "tab.next",
             Action::TabPrev => "tab.prev",
@@ -93,6 +97,8 @@ impl Action {
             Action::PaneFocusDown,
             Action::PaneFocusNext,
             Action::PaneFocusPrev,
+            Action::PaneScrollUp,
+            Action::PaneScrollDown,
             Action::TabNew,
             Action::TabNext,
             Action::TabPrev,
@@ -120,6 +126,8 @@ impl Action {
             Action::PaneFocusDown => "focus down",
             Action::PaneFocusNext => "next pane",
             Action::PaneFocusPrev => "prev pane",
+            Action::PaneScrollUp => "scroll up",
+            Action::PaneScrollDown => "scroll down",
             Action::TabNew => "new tab",
             Action::TabNext => "next tab",
             Action::TabPrev => "prev tab",
@@ -220,6 +228,14 @@ pub fn default_bindings() -> Vec<Binding> {
         Binding {
             key: k(KeyCode::BackTab),
             action: Action::PaneFocusPrev,
+        },
+        Binding {
+            key: k(KeyCode::PageUp),
+            action: Action::PaneScrollUp,
+        },
+        Binding {
+            key: k(KeyCode::PageDown),
+            action: Action::PaneScrollDown,
         },
         Binding {
             key: c('c'),
@@ -417,11 +433,15 @@ fn parse_key_code(name: &str) -> Result<KeyCode, String> {
     }
 }
 
-/// The resolved keymap: the prefix plus the dispatch table.
+/// The resolved keymap: the prefix plus the dispatch table, plus whether
+/// the TUI captures the mouse (ticket #9). `mouse_capture = false` in
+/// `config.toml` (outside `[keys]`) turns all mouse handling off; every
+/// action keeps a keyboard equivalent.
 #[derive(Debug, Clone)]
 pub struct Keymap {
     pub prefix: Key,
     pub bindings: Vec<Binding>,
+    pub mouse_capture: bool,
 }
 
 impl Keymap {
@@ -429,6 +449,7 @@ impl Keymap {
         Self {
             prefix: default_prefix(),
             bindings: default_bindings(),
+            mouse_capture: true,
         }
     }
 }
@@ -470,6 +491,26 @@ fn parse_keymap(text: &str, path: &Path) -> Result<Keymap, String> {
             continue;
         }
         if !in_keys {
+            // Outside `[keys]` only `mouse_capture` lives (ticket #9): a
+            // bare `true`/`false` turning mouse handling off or on.
+            let (name, value) = match raw_split_once(line) {
+                Some(pair) => pair,
+                None => continue,
+            };
+            if name.trim() != "mouse_capture" {
+                continue;
+            }
+            let value = strip_comment(value).trim().to_owned();
+            match value.as_str() {
+                "true" => map.mouse_capture = true,
+                "false" => map.mouse_capture = false,
+                _ => {
+                    return Err(format!(
+                        "{}:{line_no}: bad value for \"mouse_capture\": want true or false",
+                        path.display()
+                    ));
+                }
+            }
             continue;
         }
         let (name, value) = raw_split_once(line).ok_or_else(|| {
@@ -529,7 +570,7 @@ fn parse_keymap(text: &str, path: &Path) -> Result<Keymap, String> {
         };
         replaced.insert(action, vec![Binding { key, action }]);
     }
-    if replaced.is_empty() && map.prefix == default_prefix() {
+    if replaced.is_empty() && map.prefix == default_prefix() && map.mouse_capture {
         return Ok(map);
     }
     if !replaced.is_empty() {
@@ -775,5 +816,39 @@ mod tests {
         let map = load_keymap(dir.path()).unwrap();
         assert_eq!(map.prefix, default_prefix());
         assert_eq!(map.bindings.len(), default_bindings().len());
+        assert!(map.mouse_capture);
+    }
+
+    #[test]
+    fn scroll_has_keyboard_defaults() {
+        let bindings = default_bindings();
+        assert_eq!(
+            lookup(&bindings, &parse_key("pageup").unwrap()),
+            Some(Action::PaneScrollUp)
+        );
+        assert_eq!(
+            lookup(&bindings, &parse_key("pagedown").unwrap()),
+            Some(Action::PaneScrollDown)
+        );
+    }
+
+    #[test]
+    fn mouse_capture_parses_outside_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "mouse_capture = false\n[keys]\n\"tab.new\" = \"z\"\n",
+        )
+        .unwrap();
+        let map = load_keymap(dir.path()).unwrap();
+        assert!(!map.mouse_capture);
+        assert_eq!(
+            lookup(&map.bindings, &parse_key("z").unwrap()),
+            Some(Action::TabNew)
+        );
+
+        std::fs::write(dir.path().join("config.toml"), "mouse_capture = yes\n").unwrap();
+        let error = load_keymap(dir.path()).unwrap_err();
+        assert!(error.contains("mouse_capture"), "{error}");
     }
 }
