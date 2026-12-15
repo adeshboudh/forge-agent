@@ -6,6 +6,7 @@ mod attach;
 mod chat;
 mod connect;
 mod detach;
+mod doctor;
 mod input;
 mod render;
 mod server_flow;
@@ -107,6 +108,20 @@ enum Command {
         /// The id `forge ps` shows.
         id: String,
     },
+    /// Check the config, state dir, server, credentials, reachability,
+    /// terminal and installed version, one line per check.
+    Doctor,
+    /// Inspect and change the config file.
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+    /// Print shell completions.
+    Completion {
+        /// Which shell to complete for.
+        #[arg(value_enum)]
+        shell: CompletionShell,
+    },
     /// Manage the per-user server that owns spaces and shells.
     Server {
         #[command(subcommand)]
@@ -114,6 +129,28 @@ enum Command {
     },
     /// Replace this forge with the latest release.
     Update,
+}
+
+/// What `forge config` should do.
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// Validate the config file, naming the file, line and key of any
+    /// invalid entry. Unknown keys only warn.
+    Check,
+    /// Print a complete commented default config.
+    Default,
+    /// Back the config file up, then remove its `[keys]` section.
+    ResetKeys,
+}
+
+/// Shells `forge completion` knows. Kept as our own enum (rather than
+/// `clap_complete::Shell` directly) so the CLI accepts exactly the shells
+/// the ticket lists however that crate's variants move.
+#[derive(Clone, Copy, ValueEnum)]
+enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -135,6 +172,8 @@ enum ServerCommand {
     Stop,
     /// Show whether the server is running and what it owns.
     Status,
+    /// Make the running server re-read the config file without restarting.
+    ReloadConfig,
 }
 
 /// A problem with how forge was invoked, as opposed to a failed run.
@@ -165,6 +204,9 @@ async fn main() -> ExitCode {
         Some(Command::Tui) => return tui().await,
         Some(Command::Attach { id }) => return attach(id).await,
         Some(Command::Cancel { id }) => return cancel(id).await,
+        Some(Command::Doctor) => return doctor::doctor().await,
+        Some(Command::Config { command }) => return config_command(command).await,
+        Some(Command::Completion { shell }) => return completion(*shell),
         Some(Command::Server { command }) => return server_command(command).await,
         Some(Command::Update) => return update::update().await,
         None => {}
@@ -643,7 +685,79 @@ async fn server_command(command: &ServerCommand) -> ExitCode {
                 ExitCode::SUCCESS
             }
         },
+        ServerCommand::ReloadConfig => match client.reload_config().await {
+            Ok(()) => {
+                println!("config reloaded");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("forge: {error}");
+                ExitCode::FAILURE
+            }
+        },
     }
+}
+
+/// What `forge config check|default|reset-keys` should do. None of these
+/// involves the model, so none needs a key.
+async fn config_command(command: &ConfigCommand) -> ExitCode {
+    let dir = match state_dir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("forge: {error}");
+            return ExitCode::from(USAGE);
+        }
+    };
+    match command {
+        ConfigCommand::Check => match forge::config_cmd::check(&dir) {
+            Ok(warnings) => {
+                for warning in &warnings {
+                    println!("warning: {warning}");
+                }
+                println!(
+                    "config ok: {}",
+                    forge::config_cmd::config_path(&dir).display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("forge: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        ConfigCommand::Default => {
+            print!("{}", forge::config_cmd::default_config());
+            ExitCode::SUCCESS
+        }
+        ConfigCommand::ResetKeys => match forge::config_cmd::reset_keys(&dir) {
+            Ok(None) => {
+                println!("no config file, nothing to reset");
+                ExitCode::SUCCESS
+            }
+            Ok(Some(backup)) => {
+                println!("backed up to {} and removed [keys]", backup.display());
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("forge: {error}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+/// Print completions for `shell` on stdout. Generated from the real
+/// `Cli`, so a new subcommand completes without touching this again.
+fn completion(shell: CompletionShell) -> ExitCode {
+    use clap::CommandFactory;
+    let mut command = Cli::command();
+    let shell = match shell {
+        CompletionShell::Bash => clap_complete::Shell::Bash,
+        CompletionShell::Zsh => clap_complete::Shell::Zsh,
+        CompletionShell::Fish => clap_complete::Shell::Fish,
+    };
+    clap_complete::generate(shell, &mut command, "forge", &mut std::io::stdout());
+    ExitCode::SUCCESS
 }
 
 async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::error::Error>> {
