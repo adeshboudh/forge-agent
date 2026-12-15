@@ -90,6 +90,39 @@ async fn pane_shows(client: &Client, space: &str, pane: &str, want: &str) {
     }
 }
 
+/// Tab-1 holds the chat pane next to the shell since ticket #8, which moves
+/// every coordinate these tests click. New tabs are shell-only, so each test
+/// does its work in a fresh one: the geometry below stays "one shell pane".
+async fn fresh_shell_tab(tty: &mut Tty, client: &Client, space: &str) -> String {
+    within("chat pane", async {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let (_, _, panes) = focused_pane(client, space).await;
+            if panes.len() == 2 {
+                return;
+            }
+            assert!(Instant::now() < deadline, "tab-1 never grew its chat pane");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    tty.send(&[0x00]);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    tty.send(b"c");
+    within("fresh tab", async {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let (tab, _, panes) = focused_pane(client, space).await;
+            if tab != "tab-1" && panes.len() == 1 {
+                return tab;
+            }
+            assert!(Instant::now() < deadline, "the fresh tab never opened");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+}
+
 fn start(home: &Path) -> Tty {
     Tty::forge(home, &[], &[])
 }
@@ -140,6 +173,7 @@ async fn click_focuses_tabs_and_panes() {
     let client = Client::new(&state_dir(home.path()));
     let folder = home.path().display().to_string();
     let space = within("space", space_for(&client, &folder)).await;
+    let work_tab = fresh_shell_tab(&mut tty, &client, &space).await;
     let (_, first, _) = within("pane", focused_pane(&client, &space)).await;
 
     // Split: the new pane takes focus.
@@ -163,15 +197,15 @@ async fn click_focuses_tabs_and_panes() {
     tty.send(&[0x00]);
     tokio::time::sleep(Duration::from_millis(200)).await;
     tty.send(b"c");
-    tty.wait_for("tab-2").await;
-    // " space-1 " (9) + " 1:tab-1 " (9): tab-1 spans x=9..18.
-    click(&mut tty, 13, 0).await;
+    tty.wait_for("tab-3").await;
+    // " space-1 " (9) + " 1:tab-1 " (9) + " 2:tab-2 " (9): tab-2 spans x=18..27.
+    click(&mut tty, 22, 0).await;
     within("tab click", async {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let spaces = client.list_spaces().await.expect("list spaces");
             let info = spaces.iter().find(|s| s.id == space).expect("space");
-            if info.focused_tab.as_deref() == Some("tab-1") {
+            if info.focused_tab.as_deref() == Some(work_tab.as_str()) {
                 return;
             }
             assert!(Instant::now() < deadline, "tab click never switched");
@@ -212,6 +246,7 @@ async fn border_drag_changes_the_layout() {
     let client = Client::new(&state_dir(home.path()));
     let folder = home.path().display().to_string();
     let space = within("space", space_for(&client, &folder)).await;
+    fresh_shell_tab(&mut tty, &client, &space).await;
     let (tab, first, _) = within("pane", focused_pane(&client, &space)).await;
 
     tty.send(&[0x00]);
@@ -279,6 +314,7 @@ async fn wheel_scrolls_history_and_output_returns_to_live() {
     let client = Client::new(&state_dir(home.path()));
     let folder = home.path().display().to_string();
     let space = within("space", space_for(&client, &folder)).await;
+    fresh_shell_tab(&mut tty, &client, &space).await;
     let (_, focused, _) = within("pane", focused_pane(&client, &space)).await;
 
     // A marker line, then enough output to fill the scrollback. No trailing
@@ -349,6 +385,7 @@ async fn program_with_mouse_mode_receives_the_event() {
     let client = Client::new(&state_dir(home.path()));
     let folder = home.path().display().to_string();
     let space = within("space", space_for(&client, &folder)).await;
+    fresh_shell_tab(&mut tty, &client, &space).await;
     let (_, focused, _) = within("pane", focused_pane(&client, &space)).await;
 
     // A program that asks for SGR mouse tracking, then hex-dumps the exact
@@ -411,6 +448,7 @@ async fn mouse_capture_off_ignores_the_mouse_but_keeps_the_keyboard() {
     let client = Client::new(&state_dir(home.path()));
     let folder = home.path().display().to_string();
     let space = within("space", space_for(&client, &folder)).await;
+    fresh_shell_tab(&mut tty, &client, &space).await;
     let (_, first, _) = within("pane", focused_pane(&client, &space)).await;
 
     tty.send(&[0x00]);

@@ -1,14 +1,17 @@
-//! The single-screen workspace TUI (ticket #6): spaces, tabs and panes.
+//! The single-screen workspace TUI (tickets #6 and #8): spaces, tabs and panes.
 //!
 //! Plain `forge` opens this on the current folder's space. It is a client:
 //! the server owns every shell (`forge::server::Client`), this only draws
 //! what the server reports and sends keys back. Closing it changes nothing
-//! that runs.
+//! that runs. The chat is the first pane of the first tab (`PaneKind::Chat`,
+//! no PTY); everything else is a shell.
 //!
-//! Input: every key goes to the focused shell pane as bytes, except one
+//! Input: every key goes to the focused pane as bytes, except one
 //! prefix key (default Ctrl+Space) that unlocks forge commands. The prefix
 //! pressed twice sends the prefix itself through. All commands live in ONE
 //! table (`workspace_keys`), so the help overlay and the dispatcher agree.
+//! Chat panes interpret their bytes locally (input line, approvals, slash
+//! commands); shells forward them via `SendInput`.
 //!
 //! Mouse (ticket #9): click focuses panes, tabs and spaces; dragging a pane
 //! border resizes it (as a split ratio); the wheel scrolls a pane's history
@@ -21,13 +24,13 @@
 //!
 //! NAIVE, labeled where it bites: pane borders steal a row/column the PTY
 //! does not know about (the tree hands out full totals, `tree.rs`); a full
-//! formatted screen per pane per tick, no diffs; focus next/prev cycles the
+//! formatted screen per shell pane per tick, no diffs; focus next/prev cycles the
 //! tree's leaf order but the pane list the client draws is id-sorted;
-//! double-width characters overrun by a cell; no chat pane (ticket #8).
+//! double-width characters overrun by a cell; chat input is end-only with no history.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -43,10 +46,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 use tokio::runtime::Handle;
 
+use crate::chat_pane::{ChatManager, Effect, Submitted};
 use crate::mouse::{self, BorderHit, ScreenRect};
 use crate::pane::{FormattedSnapshot, TermColor};
-use crate::pane_kinds::{PaneKind, PaneKindInfo};
-use crate::server::{Client, LayoutInfo, SpaceInfo};
+use crate::pane_kinds::{PaneKind as ObservedKind, PaneKindInfo};
+use crate::server::{Client, LayoutInfo, PaneKind, SpaceInfo};
 use crate::tree::Node;
 use crate::workspace_keys::{self, Action, Key, Keymap};
 
@@ -63,8 +67,10 @@ const CALL: Duration = Duration::from_secs(2);
 pub enum Outcome {
     None,
     Quit,
-    /// Bytes for the focused pane.
+    /// Bytes for the focused shell pane.
     TypeBytes(Vec<u8>),
+    /// Bytes for the focused chat pane (interpreted locally, never sent).
+    ChatBytes(Vec<u8>),
     /// A prefix command for the loop to run against the server.
     Command(Action),
 }
@@ -241,10 +247,27 @@ pub struct App {
     /// The main area's rectangle on the last frame, kept so the mouse
     /// fallback can place selections after a server roundtrip.
     pub last_main: Option<ScreenRect>,
+    /// One chat per space (ticket #8). No I/O here; the loop polls the
+    /// server's sessions and feeds events in.
+    pub chat: ChatManager,
+    /// Spaces already given their first chat poll (session adopt, auto-connect).
+    pub chat_init: HashSet<String>,
+    pub state_dir: PathBuf,
+    pub folder: String,
+    pub resume: Option<String>,
+    pub model: Option<String>,
+    pub context_window: Option<u64>,
 }
 
 impl App {
-    pub fn new(space: String, client_id: String, shell: String, keymap: Keymap) -> Self {
+    pub fn new(
+        space: String,
+        client_id: String,
+        shell: String,
+        keymap: Keymap,
+        state_dir: PathBuf,
+        folder: String,
+    ) -> Self {
         let mouse_capture = keymap.mouse_capture;
         Self {
             space,
@@ -266,6 +289,13 @@ impl App {
             drag_border: None,
             mouse_down_pane: None,
             last_main: None,
+            chat: ChatManager::default(),
+            chat_init: HashSet::new(),
+            state_dir,
+            folder,
+            resume: None,
+            model: None,
+            context_window: None,
         }
     }
 
@@ -277,16 +307,36 @@ impl App {
         self.layout.as_ref().and_then(|l| l.focused.as_deref())
     }
 
+    pub fn focused_kind(&self) -> Option<PaneKind> {
+        let focused = self.focused_pane()?;
+        self.layout
+            .as_ref()?
+            .panes
+            .iter()
+            .find(|p| p.id == focused)
+            .map(|p| p.kind)
+    }
+
     /// Prefix state machine. Every action comes from the ONE keymap table,
     /// so the help overlay (built from the same table) cannot disagree.
     pub fn on_key(&mut self, event: KeyEvent) -> Outcome {
         let key = Key::new(event.code, event.modifiers);
+        // Chat panes still honour the prefix (movable, splittable, closable
+        // like any other); only the bytes path differs.
+        let chat_focused = self.focused_kind() == Some(PaneKind::Chat);
+        let to_pane = |bytes| {
+            if chat_focused {
+                Outcome::ChatBytes(bytes)
+            } else {
+                Outcome::TypeBytes(bytes)
+            }
+        };
         if self.prefix_pending {
             self.prefix_pending = false;
             if key == self.keymap.prefix {
                 // The prefix twice sends the prefix itself through.
                 return match workspace_keys::key_to_bytes(&key.code, &key.modifiers) {
-                    Some(bytes) => Outcome::TypeBytes(bytes),
+                    Some(bytes) => to_pane(bytes),
                     None => {
                         self.status = Some("the prefix has no bytes to send".to_owned());
                         Outcome::None
@@ -318,7 +368,7 @@ impl App {
             return Outcome::None;
         }
         match workspace_keys::event_to_bytes(&event) {
-            Some(bytes) => Outcome::TypeBytes(bytes),
+            Some(bytes) => to_pane(bytes),
             None => Outcome::None,
         }
     }
@@ -785,7 +835,7 @@ fn draw_agents(frame: &mut Frame, area: Rect, app: &App) {
     let mut agents: Vec<&PaneKindInfo> = app
         .kinds
         .values()
-        .filter(|k| k.kind == PaneKind::Agent)
+        .filter(|k| k.kind == ObservedKind::Agent)
         .collect();
     agents.sort_by(|a, b| a.pane.cmp(&b.pane));
     for info in agents {
@@ -807,7 +857,7 @@ fn draw_agents(frame: &mut Frame, area: Rect, app: &App) {
     let mut servers: Vec<&PaneKindInfo> = app
         .kinds
         .values()
-        .filter(|k| k.kind == PaneKind::Server)
+        .filter(|k| k.kind == ObservedKind::Server)
         .collect();
     servers.sort_by(|a, b| a.pane.cmp(&b.pane));
     for info in servers {
@@ -837,15 +887,21 @@ fn draw_panes(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
     // Two passes: blocks first (needs &mut Frame), cells after (needs the
-    // buffer again). Collect the cell writes while the borrow allows.
+    // buffer again). Collect the cell writes while the borrow allows. Chat
+    // panes draw as text (transcript + input), shells as cells.
     struct Write {
         x: u16,
         y: u16,
         symbol: String,
         style: Style,
     }
+    struct ChatDraw {
+        rect: Rect,
+        lines: Vec<Line<'static>>,
+    }
     let mut writes: Vec<Write> = Vec::new();
     let mut blocks: Vec<(Rect, Block, bool)> = Vec::new();
+    let mut chats: Vec<ChatDraw> = Vec::new();
     for pane in &layout.panes {
         let x = area.x.saturating_add(pane.col);
         let y = area.y.saturating_add(pane.row);
@@ -864,6 +920,17 @@ fn draw_panes(frame: &mut Frame, area: Rect, app: &App) {
         } else {
             Style::new().fg(Color::DarkGray)
         };
+        if pane.kind == PaneKind::Chat {
+            let block = Block::bordered().title("chat").border_style(border);
+            let inner = block.inner(rect);
+            blocks.push((rect, block, focused));
+            let lines = match app.chat.get(&app.space) {
+                Some(chat) => chat.draw_lines(inner.height as usize, inner.width as usize),
+                None => vec![Line::from("chat…")],
+            };
+            chats.push(ChatDraw { rect: inner, lines });
+            continue;
+        }
         let kind = app
             .kinds
             .get(&pane.id)
@@ -921,6 +988,9 @@ fn draw_panes(frame: &mut Frame, area: Rect, app: &App) {
     for (rect, block, _) in blocks {
         frame.render_widget(block, rect);
     }
+    for chat in &chats {
+        frame.render_widget(Paragraph::new(chat.lines.clone()), chat.rect);
+    }
     {
         let buf = frame.buffer_mut();
         for w in writes {
@@ -930,18 +1000,37 @@ fn draw_panes(frame: &mut Frame, area: Rect, app: &App) {
             }
         }
     }
-    // The terminal cursor sits where the focused pane's cursor is.
+    // The terminal cursor sits where the focused pane's cursor is: a shell's
+    // cursor from the emulator, or the chat input line's end.
     if let Some(focused) = layout.focused.as_deref()
         && let Some(pane) = layout.panes.iter().find(|p| p.id == focused)
-        && let Some(snap) = app.panes.get(focused)
     {
-        let x = area.x.saturating_add(pane.col).saturating_add(1);
-        let y = area.y.saturating_add(pane.row).saturating_add(1);
-        let (cr, cc) = snap.cursor;
-        // Borders take one cell each side; a cursor outside the inner area
-        // (because the PTY is border-sized) stays hidden, not wrapped.
-        if cc < pane.cols.saturating_sub(2) && cr < pane.rows.saturating_sub(2) {
-            frame.set_cursor_position((x + cc, y + cr));
+        if pane.kind == PaneKind::Chat {
+            if let Some(chat) = app.chat.get(&app.space) {
+                // Input line is last; cursor after "> " + shown input.
+                let x = area.x.saturating_add(pane.col).saturating_add(1);
+                let y = area.y.saturating_add(pane.row).saturating_add(1);
+                // Find the chat's inner rect (borders take one cell).
+                let inner_h = pane.rows.saturating_sub(2);
+                // draw_lines shows transcript tail + dialog + input; input is
+                // last line, so its row is inner height - 1 (if it fits).
+                let row = inner_h.saturating_sub(1);
+                let shown = if chat.secret { "" } else { &chat.input };
+                let col = (2 + shown.chars().count() as u16).min(pane.cols.saturating_sub(2));
+                // Only show when the pane is tall enough for the input line.
+                if !chats.is_empty() {
+                    frame.set_cursor_position((x + col, y + row));
+                }
+            }
+        } else if let Some(snap) = app.panes.get(focused) {
+            let x = area.x.saturating_add(pane.col).saturating_add(1);
+            let y = area.y.saturating_add(pane.row).saturating_add(1);
+            let (cr, cc) = snap.cursor;
+            // Borders take one cell each side; a cursor outside the inner area
+            // (because the PTY is border-sized) stays hidden, not wrapped.
+            if cc < pane.cols.saturating_sub(2) && cr < pane.rows.saturating_sub(2) {
+                frame.set_cursor_position((x + cc, y + cr));
+            }
         }
     }
 }
@@ -1046,11 +1135,24 @@ async fn ensure_space(client: &Client, folder: &str) -> Result<String, String> {
     call(client.create_space(folder)).await
 }
 
+/// Options the old line chat honoured that now move to the workspace.
+#[derive(Debug, Default, Clone)]
+pub struct WorkspaceOptions {
+    pub resume: Option<String>,
+    pub model: Option<String>,
+    pub context_window: Option<u64>,
+}
+
 /// Open the folder's space, take control, size it to the screen and run the
 /// loop. Restores the terminal on normal exit, on error and on panic
 /// (`ratatui::init` installs the panic hook; the mouse hook below chains it
 /// so reporting is turned off on panic too).
-pub fn run(state_dir: &Path, folder: &Path, runtime: Handle) -> io::Result<()> {
+pub fn run(
+    state_dir: &Path,
+    folder: &Path,
+    runtime: Handle,
+    options: WorkspaceOptions,
+) -> io::Result<()> {
     let keymap = workspace_keys::load_keymap(state_dir)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("bad keys: {e}")))?;
     let capture = keymap.mouse_capture;
@@ -1067,7 +1169,7 @@ pub fn run(state_dir: &Path, folder: &Path, runtime: Handle) -> io::Result<()> {
             previous(info);
         }));
     }
-    let result = run_loop(&mut terminal, state_dir, folder, runtime, keymap);
+    let result = run_loop(&mut terminal, state_dir, folder, runtime, keymap, options);
     if capture {
         use ratatui::crossterm::execute;
         let _ = execute!(std::io::stdout(), DisableMouseCapture);
@@ -1082,6 +1184,7 @@ fn run_loop(
     folder: &Path,
     runtime: Handle,
     keymap: Keymap,
+    options: WorkspaceOptions,
 ) -> io::Result<()> {
     let folder = folder.display().to_string();
     let outcome: Result<(), String> = runtime.block_on(async {
@@ -1120,7 +1223,17 @@ fn run_loop(
             });
         });
     }
-    let mut app = App::new(space, me, shell, keymap);
+    let mut app = App::new(
+        space,
+        me,
+        shell,
+        keymap,
+        state_dir.to_path_buf(),
+        folder.clone(),
+    );
+    app.resume = options.resume;
+    app.model = options.model;
+    app.context_window = options.context_window;
     let mut last_size: Option<(u16, u16)> = None;
     loop {
         if detached.load(Ordering::SeqCst) {
@@ -1145,8 +1258,8 @@ fn run_loop(
             }
         }
         // Refresh what is drawn: spaces, the focused tab's layout and every
-        // pane on it. Failures keep the last screen (a pane that just exited
-        // still shows) and say so in the status.
+        // shell pane on it, plus the chat's events. Failures keep the last
+        // screen and say so in the status.
         let refresh: Result<(), String> = runtime.block_on(async {
             let spaces = call(client.list_spaces()).await?;
             app.spaces = spaces;
@@ -1167,7 +1280,9 @@ fn run_loop(
                 });
             // An emptied space grows a fresh tab with a shell, so there is
             // always somewhere to type. Same when the focused tab has no
-            // panes left.
+            // panes left. The very first tab (`tab-1`, a new space) grows a
+            // chat pane first and then its shell, so the chat is the first
+            // pane of the first tab; later tabs stay shell-only.
             let tab = match tab {
                 Some(tab) => tab,
                 None => {
@@ -1178,13 +1293,25 @@ fn run_loop(
             };
             let mut layout = call(client.get_layout(&app.space, &tab)).await?;
             if layout.panes.is_empty() {
-                let shell = app.shell.clone();
-                call(client.create_pane(&app.space, &shell, vec![], main_rows, main_cols)).await?;
+                if tab == "tab-1" {
+                    call(client.create_chat_pane(&app.space, &tab)).await?;
+                    let shell = app.shell.clone();
+                    call(client.create_pane(&app.space, &shell, vec![], main_rows, main_cols))
+                        .await?;
+                } else {
+                    let shell = app.shell.clone();
+                    call(client.create_pane(&app.space, &shell, vec![], main_rows, main_cols))
+                        .await?;
+                }
                 layout = call(client.get_layout(&app.space, &tab)).await?;
             }
             app.layout = Some(layout);
             if let Some(layout) = app.layout.clone() {
                 for pane in &layout.panes {
+                    // Chat panes have no PTY: nothing to fetch.
+                    if pane.kind == PaneKind::Chat {
+                        continue;
+                    }
                     let offset = app.scroll.get(&pane.id).copied().unwrap_or(0);
                     if offset == 0 {
                         match call(client.formatted(&app.space, &pane.id)).await {
@@ -1245,6 +1372,50 @@ fn run_loop(
             }
             // Remember the main area for mouse hit-testing after roundtrips.
             app.last_main = Some(ScreenRect::from(main_rect));
+            // Chat: adopt the space's session once, auto-connect when keyless,
+            // then poll new events into the transcript.
+            if !app.chat_init.contains(&app.space) {
+                app.chat_init.insert(app.space.clone());
+                let server_current = app
+                    .spaces
+                    .iter()
+                    .find(|s| s.id == app.space)
+                    .and_then(|s| s.current_session.clone());
+                let initial = app.resume.clone().or(server_current);
+                if let Some(resume) = app.resume.clone() {
+                    // Record the resumed session as current (old stays resumable).
+                    let _ = call(client.set_session(&app.space, &resume)).await;
+                }
+                {
+                    let chat = app.chat.for_space(&app.space);
+                    chat.reset_for_session(initial.clone());
+                    if crate::chat_pane::needs_key(&app.state_dir) && chat.connect.is_none() {
+                        chat.push("no provider connected yet. Starting /connect.".into());
+                        chat.connect = Some(crate::chat_pane::ConnectFlow::start(
+                            app.state_dir.clone(),
+                            String::new(),
+                        ));
+                    } else if initial.is_none() {
+                        chat.push("Type a message to start. /help for commands.".into());
+                    }
+                }
+            }
+            let session = app.chat.get(&app.space).and_then(|c| c.session.clone());
+            if let Some(session) = session {
+                let offset = app.chat.get(&app.space).map(|c| c.offset).unwrap_or(0);
+                match call(client.subscribe(&session, offset)).await {
+                    Ok((events, done)) => {
+                        app.chat.for_space(&app.space).apply_events(&events, done);
+                    }
+                    Err(error) => {
+                        app.status = Some(error);
+                    }
+                }
+            }
+            {
+                let chat = app.chat.for_space(&app.space);
+                crate::chat_pane::drain_connect(chat);
+            }
             Ok(())
         });
         if let Err(error) = refresh {
@@ -1265,6 +1436,35 @@ fn run_loop(
                         let result: Result<(), String> = runtime.block_on(async {
                             call(client.send_input(&app.space, &pane, &data)).await?;
                             Ok(())
+                        });
+                        if let Err(error) = result {
+                            app.status = Some(error);
+                        }
+                    }
+                    Outcome::ChatBytes(bytes) => {
+                        // Ctrl-C in chat cancels the run (or the connect flow),
+                        // never the app; quitting is prefix q.
+                        if bytes == [0x03] {
+                            let result: Result<(), String> = runtime
+                                .block_on(async { handle_chat_cancel(&client, &mut app).await });
+                            if let Err(error) = result {
+                                app.status = Some(error);
+                            }
+                            continue;
+                        }
+                        let submitted = {
+                            let chat = app.chat.for_space(&app.space);
+                            // Keep echo in sync with a connect flow asking for a key.
+                            if let Some(flow) = &chat.connect {
+                                chat.secret = flow.is_secret.load(Ordering::SeqCst);
+                            }
+                            chat.on_bytes(&bytes)
+                        };
+                        let Some(submitted) = submitted else {
+                            continue;
+                        };
+                        let result: Result<(), String> = runtime.block_on(async {
+                            handle_chat_submitted(&client, &mut app, submitted).await
                         });
                         if let Err(error) = result {
                             app.status = Some(error);
@@ -1300,6 +1500,209 @@ fn run_loop(
                 _ => {}
             }
         }
+    }
+}
+
+/// Ctrl-C with the chat focused: stop the connect flow or the running
+/// session, never the app.
+async fn handle_chat_cancel(client: &Client, app: &mut App) -> Result<(), String> {
+    let space = app.space.clone();
+    let chat = app.chat.for_space(&space);
+    if chat.connect.is_some() {
+        if let Some(flow) = &chat.connect {
+            flow.cancel();
+        }
+        crate::chat_pane::drain_connect(chat);
+        chat.connect = None;
+        chat.secret = false;
+        chat.push("cancelled.".into());
+        return Ok(());
+    }
+    if let Some(session) = chat.session.clone()
+        && !chat.last_done
+    {
+        call(client.cancel_session(&session)).await?;
+        chat.push("cancelled that run.".into());
+    }
+    Ok(())
+}
+
+/// An Enter in chat: start, say, approve, or run a slash command.
+async fn handle_chat_submitted(
+    client: &Client,
+    app: &mut App,
+    submitted: Submitted,
+) -> Result<(), String> {
+    let space = app.space.clone();
+    match submitted {
+        Submitted::Message(text) => {
+            let (session, running) = {
+                let chat = app.chat.for_space(&space);
+                (chat.session.clone(), chat.running())
+            };
+            let base_url = std::env::var("FORGE_BASE_URL").ok();
+            let cwd = app.folder.clone();
+            match (session, running) {
+                (None, _) => {
+                    let id = call(client.start_session(crate::server_sessions::StartParams {
+                        prompt: text,
+                        resume: None,
+                        model: app.model.clone(),
+                        mode: Some("work".into()),
+                        context_window: app.context_window,
+                        cwd,
+                        base_url,
+                        space: Some(space.clone()),
+                    }))
+                    .await?;
+                    call(client.set_session(&space, &id)).await?;
+                    app.chat.for_space(&space).session = Some(id);
+                    app.chat.for_space(&space).offset = 0;
+                }
+                (Some(id), false) => {
+                    // Idle: the next message is the next run in the same log.
+                    // A finished session replays from its file; a live one
+                    // continues. If the id is gone, start fresh instead.
+                    let started = call(client.start_session(crate::server_sessions::StartParams {
+                        prompt: text.clone(),
+                        resume: Some(id.clone()),
+                        model: app.model.clone(),
+                        mode: Some("work".into()),
+                        context_window: app.context_window,
+                        cwd,
+                        base_url,
+                        space: Some(space.clone()),
+                    }))
+                    .await;
+                    match started {
+                        Ok(same) => {
+                            debug_assert_eq!(same, id);
+                        }
+                        Err(error) if error.contains("no session") => {
+                            let fresh =
+                                call(client.start_session(crate::server_sessions::StartParams {
+                                    prompt: text,
+                                    resume: None,
+                                    model: app.model.clone(),
+                                    mode: Some("work".into()),
+                                    context_window: app.context_window,
+                                    cwd: app.folder.clone(),
+                                    base_url: std::env::var("FORGE_BASE_URL").ok(),
+                                    space: Some(space.clone()),
+                                }))
+                                .await?;
+                            call(client.set_session(&space, &fresh)).await?;
+                            let chat = app.chat.for_space(&space);
+                            chat.reset_for_session(Some(fresh));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                (Some(id), true) => {
+                    call(client.say_session(&id, &text)).await?;
+                }
+            }
+            Ok(())
+        }
+        Submitted::ApprovalAnswer(line) => {
+            let (id, tool_pending) = {
+                let chat = app.chat.for_space(&space);
+                match &chat.pending_approval {
+                    Some(pending) => (pending.id.clone(), true),
+                    None => (String::new(), false),
+                }
+            };
+            if !tool_pending {
+                return Ok(());
+            }
+            let (allow, reason) = crate::chat_pane::approval_answer(&line);
+            // Deny-with-reason is `say` then `approve(false)`, in that order:
+            // the denial lets the loop move on, so the reason must already
+            // be queued or it lands a turn late (see `docs/notes/pty-pane.md`).
+            if let Some(reason) = reason {
+                let session = app
+                    .chat
+                    .get(&space)
+                    .and_then(|c| c.session.clone())
+                    .ok_or_else(|| "no session to answer in".to_owned())?;
+                call(client.say_session(&session, &reason)).await?;
+                call(client.approve_session(&session, &id, false)).await?;
+            } else {
+                let session = app
+                    .chat
+                    .get(&space)
+                    .and_then(|c| c.session.clone())
+                    .ok_or_else(|| "no session to answer in".to_owned())?;
+                call(client.approve_session(&session, &id, allow)).await?;
+            }
+            Ok(())
+        }
+        Submitted::ConnectInput(line) => {
+            let chat = app.chat.for_space(&space);
+            if let Some(flow) = &chat.connect {
+                flow.send_line(line);
+            }
+            crate::chat_pane::drain_connect(chat);
+            Ok(())
+        }
+        Submitted::Slash(effect) => match effect {
+            Effect::None => {
+                // Help/unknown already pushed; a connect line is handled as
+                // `ConnectInput`, not here. Drain any connect output now.
+                let chat = app.chat.for_space(&space);
+                crate::chat_pane::drain_connect(chat);
+                if let Some(flow) = &chat.connect {
+                    chat.secret = flow.is_secret.load(Ordering::SeqCst);
+                }
+                Ok(())
+            }
+            Effect::StartConnect(args) => {
+                let chat = app.chat.for_space(&space);
+                if chat.connect.is_some() {
+                    chat.push("already connecting.".into());
+                    return Ok(());
+                }
+                chat.connect = Some(crate::chat_pane::ConnectFlow::start(
+                    app.state_dir.clone(),
+                    args,
+                ));
+                crate::chat_pane::drain_connect(chat);
+                Ok(())
+            }
+            Effect::Logout(args) => {
+                let mut out = Vec::new();
+                {
+                    let mut flow = crate::chat_shared::Connections::new(
+                        app.state_dir.clone(),
+                        |name: &str| std::env::var(name).ok(),
+                        crate::chat_shared::Live,
+                    );
+                    use crate::chat_shared::Accounts;
+                    flow.logout(&args, &mut out)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                let text = String::from_utf8_lossy(&out).into_owned();
+                let chat = app.chat.for_space(&space);
+                for line in text.split('\n') {
+                    if !line.is_empty() {
+                        chat.push(line.to_owned());
+                    }
+                }
+                Ok(())
+            }
+            Effect::New(message) => {
+                {
+                    let chat = app.chat.for_space(&space);
+                    chat.reset_for_session(None);
+                    chat.push("new session. Type a message to start.".into());
+                }
+                if let Some(msg) = message {
+                    Box::pin(handle_chat_submitted(client, app, Submitted::Message(msg))).await?;
+                }
+                Ok(())
+            }
+        },
     }
 }
 
@@ -1534,6 +1937,7 @@ mod tests {
                 cols: 40,
                 focused: true,
                 running: true,
+                kind: crate::server::PaneKind::Shell,
             },
             LayoutPane {
                 id: "b".into(),
@@ -1543,6 +1947,7 @@ mod tests {
                 cols: 40,
                 focused: false,
                 running: true,
+                kind: crate::server::PaneKind::Shell,
             },
         ]
     }
@@ -1563,7 +1968,14 @@ mod tests {
 
     #[test]
     fn prefix_twice_sends_the_prefix_through() {
-        let mut app = App::new("s".into(), "c".into(), "sh".into(), Keymap::defaults());
+        let mut app = App::new(
+            "s".into(),
+            "c".into(),
+            "sh".into(),
+            Keymap::defaults(),
+            PathBuf::from("/tmp"),
+            "/tmp".into(),
+        );
         let prefix = app.keymap.prefix;
         let event = KeyEvent::new(prefix.code, prefix.modifiers);
         assert_eq!(app.on_key(event), Outcome::None);
@@ -1577,7 +1989,14 @@ mod tests {
 
     #[test]
     fn unknown_after_prefix_says_so_and_clears() {
-        let mut app = App::new("s".into(), "c".into(), "sh".into(), Keymap::defaults());
+        let mut app = App::new(
+            "s".into(),
+            "c".into(),
+            "sh".into(),
+            Keymap::defaults(),
+            PathBuf::from("/tmp"),
+            "/tmp".into(),
+        );
         let prefix = app.keymap.prefix;
         app.on_key(KeyEvent::new(prefix.code, prefix.modifiers));
         // `1` is no command in the default table.
@@ -1607,7 +2026,14 @@ mod tests {
 
     #[test]
     fn ctrl_c_forwards_instead_of_quitting() {
-        let mut app = App::new("s".into(), "c".into(), "sh".into(), Keymap::defaults());
+        let mut app = App::new(
+            "s".into(),
+            "c".into(),
+            "sh".into(),
+            Keymap::defaults(),
+            PathBuf::from("/tmp"),
+            "/tmp".into(),
+        );
         let ctrl_c = KeyEvent::new(
             KeyCode::Char('c'),
             ratatui::crossterm::event::KeyModifiers::CONTROL,

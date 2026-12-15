@@ -13,43 +13,10 @@ use std::io::Write;
 
 use forge::agent::events::Event;
 use forge::agent::runtime::Runtime;
+pub use forge::chat_shared::{Accounts, Input};
 use forge::session::{EventLog, SessionError};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
-
-/// Where lines come from.
-pub trait Input {
-    /// The next line, or `None` at end of input.
-    async fn next_line(&mut self) -> Option<String>;
-
-    /// A line the terminal must not show: an API key. `Err` means it could
-    /// not be hidden, and the caller must not read one anyway. No default:
-    /// an implementor that forgot would echo keys.
-    ///
-    /// The prompt is passed in, not printed first by the caller, because the
-    /// order matters: echo must be off *before* the prompt appears, or a key
-    /// typed (or pasted) the instant it shows would be echoed.
-    async fn next_secret(&mut self, prompt: &str) -> Result<Option<String>, String>;
-}
-
-/// What `/connect` and `/logout` do. A trait so the loop stays ignorant of
-/// providers, keys and files (boundary 1: the loop is not the agent), and so
-/// tests can watch what it is asked.
-///
-/// These commands never reach the runtime. That is the point: a line typed
-/// in chat becomes a `user.message` in the log and goes to the model, and a
-/// key must do neither.
-pub trait Accounts {
-    async fn connect<I: Input, W: Write>(
-        &mut self,
-        args: &str,
-        input: &mut I,
-        out: &mut W,
-        interrupt: &Notify,
-    ) -> std::io::Result<()>;
-
-    async fn logout<W: Write>(&mut self, args: &str, out: &mut W) -> std::io::Result<()>;
-}
 
 pub const HELP: &str = "\
 commands:

@@ -1,6 +1,8 @@
 //! forge: a coding-agent harness. See `docs/ARCHITECTURE.md`.
 
 pub mod agent;
+pub mod chat_pane;
+pub mod chat_shared;
 pub mod config_cmd;
 pub mod mouse;
 pub mod pane;

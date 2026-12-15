@@ -573,6 +573,7 @@ mod tests {
             cols,
             focused: false,
             running: true,
+            kind: crate::server::PaneKind::Shell,
         }
     }
 
