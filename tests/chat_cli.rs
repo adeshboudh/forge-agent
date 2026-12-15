@@ -8,11 +8,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use support::tty::Tty;
 
 /// The chat against a mock model: the one place a model URL goes in.
-fn forge_chat(home: &Path, url: &str, args: &[&str]) -> Tty {
-    Tty::forge(
+/// Stdout is redirected (ticket #6: a terminal stdout opens the workspace
+/// TUI), so this is the old line chat kept for non-terminal output.
+fn forge_chat(home: &Path, url: &str, args: &[&str]) -> support::tty::Chat {
+    support::tty::Chat::start(
         home,
         &[("FORGE_BASE_URL", url), ("MODEL_API_KEY", "k")],
         args,
@@ -120,7 +121,7 @@ async fn ctrl_c_stops_the_run_and_the_next_line_is_not_swallowed() {
     // That question must not stay behind reading the next line you type.
     tty.send(&[0x03]);
     tty.wait_for("stopped: Cancelled").await;
-    let after_stop = tty.screen().len();
+    let after_stop = tty.output().len();
     tty.wait_after(after_stop.saturating_sub(40), "> ").await;
 
     tty.line("after the interruption");
@@ -162,7 +163,7 @@ async fn resume_without_a_prompt_continues_that_session() {
     let mut tty = forge_chat(home.path(), &first.url, &["--detach", "earlier question"]);
     assert_eq!(tty.exit_code().await, 0);
     let id = tty
-        .screen()
+        .output()
         .lines()
         .find(|l| !l.trim().is_empty() && !l.contains("forge:"))
         .unwrap()

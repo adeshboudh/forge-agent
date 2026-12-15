@@ -45,6 +45,13 @@ fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
+/// The line chat with output redirected: since ticket #6 a terminal stdout
+/// opens the workspace TUI, so the chat kept for non-terminal output is
+/// driven with the PTY as stdin and `chat.log` as its screen.
+fn chat(home: &Path, env: &[(&str, &str)]) -> support::tty::Chat {
+    support::tty::Chat::start(home, env, &[])
+}
+
 fn everything_under(dir: &Path) -> String {
     let mut all = String::new();
     for entry in fs::read_dir(dir).unwrap() {
@@ -69,10 +76,9 @@ async fn connecting_hides_the_key_stores_it_privately_and_keeps_it_out_of_the_lo
     ])
     .await;
     // MODEL_API_KEY lets the chat start at all; /connect is about to replace it.
-    let mut tty = Tty::forge(
+    let mut tty = chat(
         home.path(),
         &[("FORGE_BASE_URL", &mock.url), ("MODEL_API_KEY", "starter")],
-        &[],
     );
     tty.wait_for("> ").await;
     tty.line("/connect openai");
@@ -137,10 +143,9 @@ async fn a_model_that_fails_the_probe_leaves_nothing_behind() {
     let home = tempfile::tempdir().unwrap();
     // The model answers in text instead of calling the tool.
     let mock = support::serve(vec![models(&["gpt-test"]), answers("Sure!")]).await;
-    let mut tty = Tty::forge(
+    let mut tty = chat(
         home.path(),
         &[("FORGE_BASE_URL", &mock.url), ("MODEL_API_KEY", "starter")],
-        &[],
     );
     tty.wait_for("> ").await;
     tty.line("/connect openai");
@@ -196,13 +201,12 @@ async fn logout_removes_the_key_and_the_next_session_has_none() {
         .unwrap();
 
     let mock = support::serve(vec![]).await;
-    let mut tty = Tty::forge(
+    let mut tty = chat(
         home.path(),
         &[
             ("FORGE_BASE_URL", &mock.url),
             ("OPENAI_API_KEY", "from-env"),
         ],
-        &[],
     );
     tty.wait_for("> ").await;
     tty.line("/logout");
@@ -227,7 +231,7 @@ async fn a_first_run_with_no_key_opens_the_chat_and_connect_makes_it_usable_at_o
         answers("hello after connecting"),
     ])
     .await;
-    let mut tty = Tty::forge(home.path(), &[("FORGE_BASE_URL", &mock.url)], &[]);
+    let mut tty = chat(home.path(), &[("FORGE_BASE_URL", &mock.url)]);
     tty.wait_for("no provider connected yet").await;
     tty.wait_for("> ").await;
 
@@ -272,7 +276,7 @@ async fn logging_out_of_the_provider_in_use_disconnects_it_at_once() {
         .select("openai", "gpt-test")
         .unwrap();
     let mock = support::serve(vec![answers("first reply")]).await;
-    let mut tty = Tty::forge(home.path(), &[("FORGE_BASE_URL", &mock.url)], &[]);
+    let mut tty = chat(home.path(), &[("FORGE_BASE_URL", &mock.url)]);
     tty.wait_for("> ").await;
     tty.line("hi");
     tty.wait_for("first reply").await;
