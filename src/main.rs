@@ -170,6 +170,24 @@ async fn main() -> ExitCode {
         None => {}
     }
 
+    // Plain `forge` with no prompt opens the single-screen workspace TUI on
+    // the current folder's space (ticket #6) -- but only on a terminal. Into
+    // a pipe the old line chat (or its "nobody to chat with" error) stays, so
+    // scripts and tests keep the old behaviour. Flags that belong to a
+    // session or a run (--resume, --model, --context-window) also keep the
+    // old behaviour: the workspace grows its own session UI in ticket #8.
+    if cli.prompt.is_none()
+        && cli.command.is_none()
+        && !cli.detach
+        && cli.worker.is_none()
+        && cli.resume.is_none()
+        && cli.model.is_none()
+        && cli.context_window.is_none()
+        && std::io::stdout().is_terminal()
+    {
+        return workspace().await;
+    }
+
     // No prompt means a chat, which needs a person: approvals are typed and
     // Ctrl-C is a keypress. Piped input is a mistake in how forge was invoked.
     if cli.detach && cli.prompt.is_none() {
@@ -504,6 +522,36 @@ async fn tui() -> ExitCode {
             .await
             .map_err(|e| e.to_string())
             .and_then(|ran| ran.map_err(|e| e.to_string())),
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("forge: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Plain `forge` on a terminal: the single-screen workspace (ticket #6).
+/// Kept beside `tui()` until ticket #13 deletes the old view.
+async fn workspace() -> ExitCode {
+    if !std::io::stdin().is_terminal() {
+        eprintln!("forge: the workspace needs a terminal. For a script, use: forge ps");
+        return ExitCode::from(USAGE);
+    }
+    let runtime = tokio::runtime::Handle::current();
+    let result = match state_dir().and_then(|dir| {
+        env::current_dir()
+            .map(|cwd| (dir, cwd))
+            .map_err(|e| format!("cannot read the current folder: {e}"))
+    }) {
+        Ok((dir, cwd)) => {
+            tokio::task::spawn_blocking(move || forge::workspace_tui::run(&dir, &cwd, runtime))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|ran| ran.map_err(|e| e.to_string()))
+        }
         Err(error) => Err(error),
     };
     match result {

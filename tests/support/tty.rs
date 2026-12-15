@@ -3,7 +3,7 @@
 //! anything else and Ctrl-C is a signal only a terminal sends.
 
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,6 +20,11 @@ pub struct Tty {
 impl Tty {
     /// `env` is everything the process sees besides HOME, PATH and TERM.
     pub fn forge(home: &Path, env: &[(&str, &str)], args: &[&str]) -> Self {
+        Self::program(home, env, env!("CARGO_BIN_EXE_forge"), args)
+    }
+
+    /// Any program in a pseudo-terminal. `forge` delegates to this.
+    pub fn program(home: &Path, env: &[(&str, &str)], prog: &str, args: &[&str]) -> Self {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 24,
@@ -28,7 +33,7 @@ impl Tty {
                 pixel_height: 0,
             })
             .unwrap();
-        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_forge"));
+        let mut command = CommandBuilder::new(prog);
         command.args(args);
         command.cwd(home);
         command.env_clear();
@@ -104,4 +109,79 @@ impl Tty {
         }
         panic!("forge did not exit:\n{}", self.screen());
     }
+}
+
+/// The line chat with stdout and stderr redirected to `chat.log` in `home`,
+/// stdin on a pseudo-terminal.
+///
+/// Since ticket #6 plain `forge` on a terminal opens the workspace TUI, the
+/// chat (kept for non-terminal stdout until ticket #13) is driven this way:
+/// a shell runs `exec forge ... >chat.log 2>&1` with the PTY as its stdin.
+/// Typing, echo control, approvals and Ctrl-C all behave as before; only
+/// where the output lands changes, so `wait_for` polls the file.
+pub struct Chat {
+    tty: Tty,
+    log: PathBuf,
+}
+
+impl Chat {
+    pub fn start(home: &Path, env: &[(&str, &str)], args: &[&str]) -> Self {
+        let mut command = sh_quote(env!("CARGO_BIN_EXE_forge"));
+        for arg in args {
+            command.push(' ');
+            command.push_str(&sh_quote(arg));
+        }
+        let script = format!("exec {command} >chat.log 2>&1");
+        let tty = Tty::program(home, env, "sh", &["-c", &script]);
+        Self {
+            tty,
+            log: home.join("chat.log"),
+        }
+    }
+
+    pub fn line(&mut self, text: &str) {
+        self.tty.line(text);
+    }
+
+    pub fn send(&mut self, bytes: &[u8]) {
+        self.tty.send(bytes);
+    }
+
+    /// Bytes on the terminal itself (typed echo), not chat output. For
+    /// absence checks, like a key typed with echo off.
+    pub fn screen(&self) -> String {
+        self.tty.screen()
+    }
+
+    /// Everything forge printed, both streams.
+    pub fn output(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    pub async fn wait_for(&self, needle: &str) {
+        self.wait_after(0, needle).await;
+    }
+
+    /// Wait for `needle` to appear after the first `from` bytes of output.
+    pub async fn wait_after(&self, from: usize, needle: &str) {
+        for _ in 0..300 {
+            if self
+                .output()
+                .get(from..)
+                .is_some_and(|s| s.contains(needle))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("never saw {needle:?} in:\n{}", self.output());
+    }
+
+    pub async fn exit_code(&mut self) -> u32 {
+        self.tty.exit_code().await
+    }
+}
+
+fn sh_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
 }

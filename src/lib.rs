@@ -11,3 +11,5 @@ pub mod session;
 pub mod skills;
 pub mod tools;
 pub mod tree;
+pub mod workspace_keys;
+pub mod workspace_tui;

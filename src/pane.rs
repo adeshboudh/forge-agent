@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use serde::{Deserialize, Serialize};
 
 use crate::tools::bash::is_credential;
 
@@ -71,6 +72,45 @@ impl std::error::Error for PaneError {}
 /// `portable-pty` reports `anyhow::Error`; only its message matters here.
 fn failed(what: &str, error: impl std::fmt::Display) -> PaneError {
     PaneError(format!("{what}: {error}"))
+}
+
+/// One cell of the visible screen with its colours and attributes, for a
+/// client to draw (ticket #6). Plain `Snapshot` stays text-only for the
+/// model; this is the picture for the person. Same emulator object, so the
+/// two cannot disagree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TermColor {
+    Default,
+    Idx(u8),
+    Rgb(u8, u8, u8),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormattedCell {
+    /// The text in this cell, usually one character. Empty for a blank cell.
+    pub text: String,
+    pub fg: TermColor,
+    pub bg: TermColor,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub inverse: bool,
+}
+
+/// The visible screen as drawable cells plus the cursor, one instant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormattedSnapshot {
+    /// One entry per visible row, each with one entry per column.
+    pub rows: Vec<Vec<FormattedCell>>,
+    pub cursor: (u16, u16),
+}
+
+fn term_color(color: &vt100::Color) -> TermColor {
+    match color {
+        vt100::Color::Default => TermColor::Default,
+        vt100::Color::Idx(n) => TermColor::Idx(*n),
+        vt100::Color::Rgb(r, g, b) => TermColor::Rgb(*r, *g, *b),
+    }
 }
 
 /// What a pane looked like at one instant. All three parts come from a single
@@ -203,6 +243,52 @@ impl Pane {
             scrollback,
             screen: text,
             cursor,
+        }
+    }
+
+    /// The visible screen as drawable cells plus the cursor, one instant.
+    /// This is what the TUI draws (ticket #6); the model keeps reading
+    /// `snapshot`. Both come from the same emulator object, so "one grid,
+    /// two readers" holds.
+    ///
+    /// NAIVE: a full screen per call, no diff. A busy pane with two viewers
+    /// polling is two full grids per tick; `contents_diff`/`rows_diff` would
+    /// send only what changed (ticket #9 or later).
+    pub fn formatted(&self) -> FormattedSnapshot {
+        let parser = lock(&self.screen);
+        let screen = parser.screen();
+        let (rows, cols) = screen.size();
+        let (rows, cols) = (rows.get(), cols.get());
+        let mut out = Vec::with_capacity(rows as usize);
+        for r in 0..rows {
+            let mut line = Vec::with_capacity(cols as usize);
+            for c in 0..cols {
+                match screen.cell(r, c) {
+                    Some(cell) => line.push(FormattedCell {
+                        text: cell.contents().to_owned(),
+                        fg: term_color(&cell.fgcolor()),
+                        bg: term_color(&cell.bgcolor()),
+                        bold: cell.bold(),
+                        italic: cell.italic(),
+                        underline: cell.underline(),
+                        inverse: cell.inverse(),
+                    }),
+                    None => line.push(FormattedCell {
+                        text: String::new(),
+                        fg: TermColor::Default,
+                        bg: TermColor::Default,
+                        bold: false,
+                        italic: false,
+                        underline: false,
+                        inverse: false,
+                    }),
+                }
+            }
+            out.push(line);
+        }
+        FormattedSnapshot {
+            rows: out,
+            cursor: screen.cursor_position(),
         }
     }
 
