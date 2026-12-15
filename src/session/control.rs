@@ -43,7 +43,10 @@ pub enum Request {
     /// Stop the session as Ctrl-C would. Messages still queued are dropped.
     Cancel,
     /// Tell the running session something. The loop reads it at the start of
-    /// its next turn, after the current reply and tool batch finish.
+    /// its next turn, after the current reply and tool batch finish. Answered
+    /// with `Reply::Said` once it is queued: a client that needs it queued
+    /// before it sends something else (a denial, say) must wait for that,
+    /// because the server handles each connection in its own task.
     Say { text: String },
     /// The live terminals. Answered with `Reply::Terminals`.
     Terminals,
@@ -66,6 +69,8 @@ pub enum Reply {
     Read {
         read: Option<TerminalRead>,
     },
+    /// The message is queued.
+    Said,
     /// `None`: it was typed.
     Typed {
         error: Option<String>,
@@ -188,10 +193,11 @@ async fn handle(
                 inbox.clear();
                 cancel.cancel();
             }
-            Ok(Request::Say { text }) => inbox.push(text),
             Ok(
-                request
-                @ (Request::Terminals | Request::ReadTerminal { .. } | Request::Type { .. }),
+                request @ (Request::Say { .. }
+                | Request::Terminals
+                | Request::ReadTerminal { .. }
+                | Request::Type { .. }),
             ) => {
                 let shared = terminals.get().cloned();
                 let reply = match request {
@@ -201,6 +207,10 @@ async fn handle(
                     Request::Type { id, text } => Reply::Typed {
                         error: type_into(shared, id, text).await,
                     },
+                    Request::Say { text } => {
+                        inbox.push(text);
+                        Reply::Said
+                    }
                     _ => Reply::Terminals {
                         list: shared.map(|t| t.list()).unwrap_or_default(),
                     },

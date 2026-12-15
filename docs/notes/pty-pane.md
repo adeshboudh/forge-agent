@@ -141,3 +141,12 @@ is one condition in `Ptys::type_into`.
   from the socket to the loop, like the inbox.
 - The typed line is not shown in the terminal strip until the program echoes it back.
 - `forge attach` cannot show or type to terminals.
+
+### A race this step exposed (and fixed)
+
+Deny-with-reason sends `Say{reason}` and then `Approve{allow:false}`, each on its own connection, and the server handles
+each connection in its own task. Both were fire-and-forget, so nothing guaranteed the reason was queued before the
+denial let the loop move on. The test for it failed once in a full run (it had passed the run before). The fix is the same
+one `Type` uses: `Say` now answers (`Reply::Said`) once it is queued, and the TUI waits for that before sending the
+denial. 25 of 25 repeats of that test pass. The lesson is general: two requests on two connections have no order unless
+the client waits for the first answer.

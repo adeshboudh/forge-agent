@@ -232,9 +232,7 @@ impl App {
             Action::Deny { id, reason } => {
                 // Reason first: the loop reads its queue when the denial lets
                 // it move on, so a reason sent after could miss that turn.
-                let mut result = self.send(Request::Say {
-                    text: reason.clone(),
-                });
+                let mut result = self.say(reason.clone());
                 if result.is_ok() {
                     if let Screen::Watch(watch) = &mut self.screen {
                         watch.said(reason);
@@ -257,7 +255,7 @@ impl App {
                 self.note(result.map(|()| String::new()));
             }
             Action::Say { text } => {
-                let result = self.send(Request::Say { text: text.clone() });
+                let result = self.say(text.clone());
                 if let (Ok(()), Screen::Watch(watch)) = (&result, &mut self.screen) {
                     watch.said(text);
                 }
@@ -314,6 +312,24 @@ impl App {
         };
         match self.runtime.block_on(sending) {
             Ok(result) => result.map_err(|e| e.to_string()),
+            Err(_) => Err("the session did not answer".into()),
+        }
+    }
+
+    /// Queue a message and wait until the session has it, so whatever is sent
+    /// next cannot be handled before it.
+    fn say(&self, text: String) -> Result<(), String> {
+        let Screen::Watch(watch) = &self.screen else {
+            return Err("no session open".into());
+        };
+        let request = Request::Say { text };
+        let asking = async {
+            tokio::time::timeout(SEND_TIMEOUT, ask(&self.sessions, &watch.id, &request)).await
+        };
+        match self.runtime.block_on(asking) {
+            Ok(Ok(Reply::Said)) => Ok(()),
+            Ok(Ok(_)) => Err("the session answered something unexpected".into()),
+            Ok(Err(error)) => Err(error.to_string()),
             Err(_) => Err("the session did not answer".into()),
         }
     }
