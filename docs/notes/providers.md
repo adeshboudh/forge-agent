@@ -1,47 +1,35 @@
-# Conversation format: how others do it
+# Providers: catalog, key store, qualification
 
-Read on 2026-12-12 from the `main` branch of each repository.
+Status: three pieces built (`src/providers/{catalog,credentials,qualify}.rs`). `forge login`, the config that records the
+chosen provider and model, and wiring into `main.rs` are **not built**. Nothing here has run against a live server.
 
-## pi
+## The three pieces
 
-`packages/ai/src/types.ts`: four message roles. An assistant message holds an ordered array of
-text, thinking and tool-call blocks. A tool call whose argument text was not valid JSON carries
-`argumentsError`, and validation then fails with it. Provider-specific fields (for example
-`thoughtSignature`) sit on the shared types.
+- **`catalog`**: data. Provider id, name, base URL, the env var that overrides a stored key, a default model only where we
+  already know one (Meta). Every entry speaks the OpenAI-style Chat Completions protocol, so one adapter serves them all.
+  Anthropic's and Gemini's native APIs need their own adapter first and are not listed.
+- **`credentials`**: `~/.forge-agent/credentials.json`, mode 0600 in a 0700 directory. Env var beats the file (spec §17).
+- **`qualify`**: asks a model to call a tool and to answer after the result. The only real evidence that a model fits.
 
-## Codex CLI
+## Decisions
 
-`codex-rs/protocol/src/models.rs`: history is a flat list of `ResponseItem` variants. Messages,
-reasoning and tool calls are separate items, linked by `call_id`.
+- **No model list in the catalog.** I first proposed an allowlist of verified models with context sizes. I cannot verify
+  current ids or windows from here, and a wrong entry reads as knowledge. Instead `qualify` runs at login and the models
+  that pass are remembered on the machine. Rejected: a shipped list (goes stale silently).
+- **Key file, not keychain.** NAIVE. Production uses the OS keychain. I have not read Codex's or Claude Code's source on this
+  (recalled only), so what they do is unverified. A plaintext file is what ssh does for private keys, with the same defence:
+  permissions, which we **enforce on read**. A loosened file is refused with the `chmod` to run, not silently used.
+- **Atomic write.** Temp file created 0600, `sync_all`, `rename` over the real file: a crash leaves the old file whole, and the
+  key is never in a readable file.
+- **No leaks by construction.** `Secret` prints as `<redacted>`; parse errors are withheld (serde quotes the text around a
+  fault, and that text is a key); a rejected paste is not echoed back.
+- **A key is never sent to another provider's host.** Keys are stored per provider id and resolved by it; a test pins this.
+- **Catalog URLs must be https or localhost**, enforced by a test, since the key goes to that host in the clear otherwise.
 
-## What we do
+## Not handled
 
-Four roles, with `text` and `tool_calls` side by side in the assistant message. It is the easiest
-to read and matches OpenAI-compatible APIs, our first adapter. It loses the order between text and
-calls, which both systems above keep. Malformed arguments arrive as a JSON string and fail
-validation, so no extra field is needed.
-
-## Meta Model API (read 2026-12-12)
-
-From [chat completions](https://dev.meta.ai/docs/protocols/chat-completions),
-[tool calling](https://dev.meta.ai/docs/tool-calling), [errors](https://dev.meta.ai/docs/error-handling)
-and [pricing](https://dev.meta.ai/docs/pricing-rate-limits).
-
-- Base URL `https://api.meta.ai/v1`, bearer key, conventionally `MODEL_API_KEY`.
-- Tool arguments are a JSON string, not validated against the schema. `tool_choice` supports only `auto`.
-- Chat Completions does not carry reasoning between turns. The Responses API does, and Meta
-  recommends it for tool loops. We started with Chat Completions because it also serves other
-  OpenAI-compatible servers. Responses is the likely next adapter.
-- Contributor models cost far less and allow Meta to train on the content sent and returned.
-  Standard models do not. Contributor limit: 150 requests a minute.
-- 429, 500 and 503 are retryable; a 504 should not simply be retried. We do not retry yet.
-
-## Streaming (built 2026-12-14)
-
-The request adds `stream: true` and `stream_options.include_usage`. The reply is server-sent events,
-one JSON chunk per `data:` line. Text comes in pieces; tool calls come as fragments keyed by `index`,
-with `id` and `name` first and `arguments` spread over later chunks.
-
-A dropped connection looks like a short reply, so a stream with no `finish_reason` is an error and
-none of its tool calls run. Deltas are for display only and are not written to the session log.
-
+- Two `forge login`s at once can drop one key (read-modify-write, no lock).
+- The catalog's base URLs are recalled, not tested live. A wrong one shows as a failed probe.
+- `qualify` is a floor: it proves the format works once, not that the model uses tools well.
+- Streaming is not probed (only usage), so a server that ignores `stream` is found at first real use.
+- Unix only (file modes).

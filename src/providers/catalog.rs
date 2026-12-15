@@ -1,0 +1,87 @@
+//! Providers forge knows how to reach: data, not code.
+//!
+//! Every entry here speaks the OpenAI-style Chat Completions protocol, which
+//! the one existing adapter handles, so adding a provider adds a line and
+//! changes no behaviour. Providers with their own protocol (Anthropic's and
+//! Gemini's native APIs) need an adapter first; they are not listed.
+//!
+//! NAIVE and deliberately thin. There is no model list: ids and context sizes
+//! change faster than this file, and a wrong entry would pass for knowledge.
+//! What a model can do is learned by `qualify`, and the models that passed are
+//! remembered per machine (the login step), not shipped here.
+//!
+//! The base URLs are from each provider's documentation as recalled, and are
+//! not yet exercised against a live server. A wrong one shows up as a failed
+//! probe at login, which is the point of probing.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderInfo {
+    /// What is stored and typed: lowercase letters, digits, `-`.
+    pub id: &'static str,
+    pub name: &'static str,
+    pub base_url: &'static str,
+    /// The environment variable that overrides a stored key. `None` for a
+    /// server that needs no key (a local Ollama).
+    pub key_env: Option<&'static str>,
+    /// Only where we already know one. `None` means the user picks.
+    pub default_model: Option<&'static str>,
+    /// Shown before the key is pasted.
+    pub note: Option<&'static str>,
+}
+
+pub const CATALOG: &[ProviderInfo] = &[
+    ProviderInfo {
+        id: "meta",
+        name: "Meta Model API",
+        base_url: "https://api.meta.ai/v1",
+        key_env: Some("MODEL_API_KEY"),
+        default_model: Some("muse-spark-1.3-contributor"),
+        note: Some(
+            "Models ending in -contributor let Meta train on your prompts, files and replies.",
+        ),
+    },
+    ProviderInfo {
+        id: "openai",
+        name: "OpenAI",
+        base_url: "https://api.openai.com/v1",
+        key_env: Some("OPENAI_API_KEY"),
+        default_model: None,
+        note: None,
+    },
+    ProviderInfo {
+        id: "openrouter",
+        name: "OpenRouter",
+        base_url: "https://openrouter.ai/api/v1",
+        key_env: Some("OPENROUTER_API_KEY"),
+        default_model: None,
+        note: Some("One key for many vendors' models; ids look like vendor/model."),
+    },
+    ProviderInfo {
+        id: "deepseek",
+        name: "DeepSeek",
+        base_url: "https://api.deepseek.com/v1",
+        key_env: Some("DEEPSEEK_API_KEY"),
+        default_model: None,
+        note: None,
+    },
+    ProviderInfo {
+        id: "groq",
+        name: "Groq",
+        base_url: "https://api.groq.com/openai/v1",
+        key_env: Some("GROQ_API_KEY"),
+        default_model: None,
+        note: None,
+    },
+    ProviderInfo {
+        id: "ollama",
+        name: "Ollama (local)",
+        base_url: "http://localhost:11434/v1",
+        key_env: None,
+        default_model: None,
+        note: Some("Runs on this machine; nothing is sent elsewhere. No key."),
+    },
+];
+
+pub fn find(id: &str) -> Option<&'static ProviderInfo> {
+    CATALOG.iter().find(|p| p.id == id)
+}
