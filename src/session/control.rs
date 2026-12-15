@@ -221,11 +221,7 @@ pub fn serve(
         }
     });
     Ok((
-        ControlServer {
-            path,
-            task,
-            inbox,
-        },
+        ControlServer { path, task, inbox },
         SocketApprover { pending },
     ))
 }

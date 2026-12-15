@@ -770,7 +770,7 @@ forge "find the failing test, fix the problem, and run the relevant tests"
 
 ### Checkpoint 4: compaction and background sessions
 
-Two-tier compaction, resume, `--detach`, `forge ps`, `forge attach`, PTY, `ratatui` view.
+Two-tier compaction, resume, `--detach`, `forge ps`, `forge attach`, PTY, `ratatui` view. (2026-12-16, ticket #13: the old `ratatui` fleet/watch view, the line chat and the PTY tools are deleted; the single-screen workspace replaces them.)
 
 ### Checkpoint 5: subagents and isolation
 
