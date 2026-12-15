@@ -43,7 +43,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::pane::{Pane, PaneSpec, Snapshot};
+use crate::pane::{FormattedCell, Pane, PaneSpec, Snapshot};
 use crate::tree::{Direction, Node, SpaceLayout};
 
 /// A request fits on one line; this bounds what a confused client can make
@@ -97,6 +97,13 @@ pub enum Request {
         space: String,
         pane: String,
         tail_lines: usize,
+    },
+    /// The visible screen as drawable cells for the TUI (ticket #6): colours
+    /// and attributes, not only text. `ReadSnapshot` stays the model's plain
+    /// text; this is the picture the person sees. Same emulator, so they agree.
+    ReadFormatted {
+        space: String,
+        pane: String,
     },
     ClosePane {
         space: String,
@@ -197,6 +204,10 @@ pub enum Reply {
     Snapshot {
         scrollback: Vec<String>,
         screen: String,
+        cursor: (u16, u16),
+    },
+    Formatted {
+        rows: Vec<Vec<FormattedCell>>,
         cursor: (u16, u16),
     },
     PaneClosed,
@@ -667,6 +678,25 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
                     scrollback: snap.scrollback,
                     screen: snap.screen,
                     cursor: snap.cursor,
+                },
+                false,
+            )
+        }
+        Request::ReadFormatted { space, pane } => {
+            let found = lock(&state.spaces)
+                .get(&space)
+                .and_then(|open| open.panes.get(&pane).cloned());
+            let Some(target) = found else {
+                return failed(match lock(&state.spaces).contains_key(&space) {
+                    true => format!("no such pane {pane:?} in {space:?}"),
+                    false => format!("no such space {space:?}"),
+                });
+            };
+            let drawn = target.formatted();
+            (
+                Reply::Formatted {
+                    rows: drawn.rows,
+                    cursor: drawn.cursor,
                 },
                 false,
             )
@@ -1318,6 +1348,27 @@ impl Client {
                 cursor,
             }),
             reply => Err(Self::unexpected(reply, "a snapshot")),
+        }
+    }
+
+    /// The visible screen as drawable cells for the TUI. Same screen the
+    /// model reads as text, with colours and attributes added.
+    pub async fn formatted(
+        &self,
+        space: &str,
+        pane: &str,
+    ) -> Result<crate::pane::FormattedSnapshot, ServerError> {
+        match self
+            .roundtrip(&Request::ReadFormatted {
+                space: space.into(),
+                pane: pane.into(),
+            })
+            .await?
+        {
+            Reply::Formatted { rows, cursor } => {
+                Ok(crate::pane::FormattedSnapshot { rows, cursor })
+            }
+            reply => Err(Self::unexpected(reply, "a formatted screen")),
         }
     }
 
