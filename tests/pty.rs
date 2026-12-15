@@ -1,12 +1,18 @@
-//! Interactive commands in a terminal (docs/notes/pty.md): started, driven,
-//! polled and closed by the model.
+//! The old terminal layer (`tools::pty`, dead to the model since ticket #7)
+//! as seen by a viewer and a typing person: polled reads through
+//! `session::terminals` and shared writes. The model-facing `pty_*` tool
+//! tests are gone with the tools; what remains covers the watch path the old
+//! TUI still uses until ticket #13 deletes it.
+//!
+//! The `Rig` below still spawns terminals through the dead tool structs as
+//! scaffolding. That is setup, not subject: nothing here asserts what the
+//! model sees.
 
-use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use forge::tools::pty::{PtyClose, PtyStart, PtyWrite, Ptys};
-use forge::tools::tool::{Tool, ToolContext, ToolOutcome, ToolRisk};
+use forge::tools::pty::{PtyStart, PtyWrite, Ptys};
+use forge::tools::tool::{Tool, ToolContext, ToolOutcome};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -62,11 +68,6 @@ impl Rig {
         self.run(tool, json!({"id": id, "text": text, "wait_ms": wait_ms}))
             .await
     }
-
-    async fn close(&self, id: u32) -> ToolOutcome {
-        let tool = Arc::new(PtyClose::new(self.ptys.clone()));
-        self.run(tool, json!({"id": id})).await
-    }
 }
 
 fn shown(outcome: &ToolOutcome) -> String {
@@ -82,10 +83,6 @@ fn id_of(text: &str) -> u32 {
     rest.split_whitespace().next().unwrap().parse().unwrap()
 }
 
-fn alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
-}
-
 /// Wait for something that happens on another thread.
 async fn eventually(mut done: impl FnMut() -> bool) {
     for _ in 0..100 {
@@ -95,249 +92,6 @@ async fn eventually(mut done: impl FnMut() -> bool) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("never happened");
-}
-
-#[tokio::test]
-async fn the_command_really_has_a_terminal() {
-    let rig = Rig::new();
-    let out = shown(&rig.start("tty; echo term=$TERM", 5_000).await);
-    assert!(out.contains("/dev/pts/"), "{out}");
-    assert!(
-        out.contains("term=dumb"),
-        "programs are asked not to draw: {out}"
-    );
-}
-
-#[tokio::test]
-async fn a_quick_command_returns_when_it_exits_and_is_not_kept() {
-    let rig = Rig::new();
-    let began = Instant::now();
-    let out = shown(&rig.start("echo hi", 20_000).await);
-    assert!(
-        began.elapsed() < Duration::from_secs(5),
-        "waited for the deadline"
-    );
-    assert!(
-        out.contains("exited with code 0") && out.contains("hi"),
-        "{out}"
-    );
-
-    let again = rig.write(id_of(&out), "", 100).await;
-    assert!(!again.ok && again.error.unwrap().contains("no terminal"));
-}
-
-#[tokio::test]
-async fn the_exit_code_is_reported() {
-    let rig = Rig::new();
-    assert!(shown(&rig.start("exit 3", 5_000).await).contains("exited with code 3"));
-}
-
-#[tokio::test]
-async fn a_program_that_asks_questions_can_be_answered() {
-    let rig = Rig::new();
-    let script = r#"read -p "name? " n; echo "hello $n"; read -p "again? " m; echo "bye $m""#;
-    let first = shown(&rig.start(script, 5_000).await);
-    assert!(
-        first.contains("running") && first.contains("name?"),
-        "{first}"
-    );
-    let id = id_of(&first);
-
-    let second = shown(&rig.write(id, "Ada\n", 5_000).await);
-    assert!(
-        second.contains("hello Ada") && second.contains("again?"),
-        "{second}"
-    );
-    assert!(second.contains("running"));
-
-    let last = shown(&rig.write(id, "x\n", 5_000).await);
-    assert!(
-        last.contains("bye x") && last.contains("exited with code 0"),
-        "{last}"
-    );
-}
-
-#[tokio::test]
-async fn output_that_arrives_and_goes_quiet_returns_before_the_deadline() {
-    // The prompt is on screen; waiting 20 s for more would be silly.
-    let rig = Rig::new();
-    let began = Instant::now();
-    let out = shown(&rig.start(r#"read -p "ready> " x"#, 20_000).await);
-    assert!(out.contains("ready>"), "{out}");
-    assert!(
-        began.elapsed() < Duration::from_secs(5),
-        "took {:?}",
-        began.elapsed()
-    );
-    rig.close(id_of(&out)).await;
-}
-
-#[tokio::test]
-async fn a_silent_program_returns_at_the_deadline_still_running() {
-    let rig = Rig::new();
-    let began = Instant::now();
-    let out = shown(&rig.start("sleep 30", 400).await);
-    assert!(began.elapsed() < Duration::from_secs(5));
-    assert!(
-        out.contains("running") && out.contains("no new output"),
-        "{out}"
-    );
-    rig.close(id_of(&out)).await;
-}
-
-#[tokio::test]
-async fn an_empty_write_polls_for_what_came_later() {
-    let rig = Rig::new();
-    let first = shown(&rig.start("sleep 1; echo late", 100).await);
-    assert!(
-        first.contains("running") && !first.contains("late"),
-        "{first}"
-    );
-    let polled = shown(&rig.write(id_of(&first), "", 10_000).await);
-    assert!(
-        polled.contains("late") && polled.contains("exited with code 0"),
-        "{polled}"
-    );
-}
-
-#[tokio::test]
-async fn closing_kills_the_program_and_everything_it_started() {
-    let rig = Rig::new();
-    // A background child that ignores hangups, as `nohup` or a server would.
-    // Without that, the kernel's own SIGHUP to the terminal's group would kill
-    // it when the shell dies, and this test could not tell a group kill from a
-    // kill of the shell alone.
-    let command = "trap '' HUP; sleep 60 & echo child=$!; echo shell=$$; wait";
-    let out = shown(&rig.start(command, 2_000).await);
-    let pid_after = |label: &str| -> u32 {
-        out.lines()
-            .find_map(|l| l.strip_prefix(label))
-            .unwrap_or_else(|| panic!("no {label} in {out}"))
-            .trim()
-            .parse()
-            .unwrap()
-    };
-    let (child, shell) = (pid_after("child="), pid_after("shell="));
-    assert!(alive(child) && alive(shell));
-
-    assert!(rig.close(id_of(&out)).await.ok);
-    eventually(|| !alive(child) && !alive(shell)).await;
-}
-
-#[tokio::test]
-async fn dropping_the_manager_does_not_leave_programs_running() {
-    let rig = Rig::new();
-    let out = shown(&rig.start("echo pid=$$; exec sleep 60", 2_000).await);
-    let pid: u32 = out
-        .lines()
-        .find_map(|l| l.strip_prefix("pid="))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    assert!(alive(pid));
-
-    drop(rig);
-    eventually(|| !alive(pid)).await;
-}
-
-#[tokio::test]
-async fn escape_sequences_are_removed_before_the_model_sees_them() {
-    let rig = Rig::new();
-    let out = shown(
-        &rig.start(
-            r#"printf '\033[31mred\033[0m plain\033]0;title\007 done\r\n'"#,
-            5_000,
-        )
-        .await,
-    );
-    assert!(out.contains("red plain done"), "{out:?}");
-    assert!(
-        !out.contains('\u{1b}') && !out.contains('\r') && !out.contains("title"),
-        "{out:?}"
-    );
-}
-
-#[tokio::test]
-async fn a_flood_of_output_is_bounded_and_keeps_the_end() {
-    let rig = Rig::new();
-    let out = shown(&rig.start("seq 1 200000", 20_000).await);
-    assert!(out.len() < 25_000, "was {} bytes", out.len());
-    assert!(
-        out.contains("200000"),
-        "the end is what matters in a terminal"
-    );
-    assert!(
-        out.contains("omitted"),
-        "the model must be told it is partial"
-    );
-}
-
-#[tokio::test]
-async fn an_unknown_terminal_is_an_error_the_model_can_read() {
-    let rig = Rig::new();
-    let out = rig.write(99, "x", 100).await;
-    assert!(!out.ok && out.error.unwrap().contains("no terminal 99"));
-    assert!(!rig.close(99).await.ok);
-}
-
-#[tokio::test]
-async fn only_a_few_terminals_can_be_open_at_once() {
-    let rig = Rig::new();
-    let mut ids = Vec::new();
-    for _ in 0..8 {
-        ids.push(id_of(&shown(&rig.start("sleep 30", 100).await)));
-    }
-    let ninth = rig.start("sleep 30", 100).await;
-    assert!(
-        !ninth.ok && ninth.error.unwrap().contains("pty_close"),
-        "the model must know what to do"
-    );
-    for id in ids {
-        rig.close(id).await;
-    }
-    assert!(rig.start("echo room again", 2_000).await.ok);
-}
-
-#[tokio::test]
-async fn cancelling_returns_promptly_with_what_there_is() {
-    let rig = Rig::new();
-    let cancel = CancellationToken::new();
-    let stop = cancel.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        stop.cancel();
-    });
-    let began = Instant::now();
-    let tool = Arc::new(PtyStart::new(rig.ptys.clone()));
-    let out = rig
-        .run_with(
-            tool,
-            json!({"command": "sleep 30", "wait_ms": 30_000}),
-            cancel,
-        )
-        .await;
-    assert!(began.elapsed() < Duration::from_secs(5));
-    assert!(out.ok, "{out:?}");
-}
-
-#[tokio::test]
-async fn text_that_is_too_long_to_type_is_refused() {
-    let rig = Rig::new();
-    let first = shown(&rig.start(r#"read -p "> " x"#, 2_000).await);
-    let out = rig.write(id_of(&first), &"a".repeat(20_000), 100).await;
-    assert!(!out.ok, "{out:?}");
-    rig.close(id_of(&first)).await;
-}
-
-#[test]
-fn risks_match_what_each_tool_can_do() {
-    let ptys = Arc::new(Ptys::default());
-    // Starting a program and typing into one are as powerful as `bash`.
-    assert_eq!(PtyStart::new(ptys.clone()).risk(), ToolRisk::ExternalEffect);
-    assert_eq!(PtyWrite::new(ptys.clone()).risk(), ToolRisk::ExternalEffect);
-    // Closing only ends a program this session started.
-    assert_eq!(PtyClose::new(ptys).risk(), ToolRisk::ReadOnly);
 }
 
 // --- what a viewer sees (docs/notes/pty-pane.md) -------------------------------

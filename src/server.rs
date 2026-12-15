@@ -44,7 +44,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::events::Event;
-use crate::pane::{FormattedCell, Pane, PaneSpec, Snapshot};
+use crate::pane::{FormattedCell, InputSource, Pane, PaneSpec, Snapshot};
+use crate::pane_tools::{AgentPanes, TabSummary, check_agent_write};
 use crate::server_sessions::{SessionHost, SessionInfo};
 use crate::tree::{Direction, Node, SpaceLayout};
 
@@ -94,6 +95,10 @@ pub enum Request {
         space: String,
         pane: String,
         data: String,
+        /// Who typed it: the person (TUI client) or the agent (pane tools).
+        /// Defaults to the person so older clients keep today's behavior.
+        #[serde(default)]
+        source: InputSource,
     },
     ReadSnapshot {
         space: String,
@@ -197,6 +202,11 @@ pub enum Request {
         /// comes from the server's own files and environment and never
         /// crosses the socket.
         base_url: Option<String>,
+        /// The space the session's pane tools are bound to (ticket #7).
+        /// `None` (older clients, headless runs) means the loop gets no pane
+        /// tools: they would have nowhere they may touch.
+        #[serde(default)]
+        space: Option<String>,
     },
     ListSessions,
     /// Poll new events since `from` (a count of already-seen events).
@@ -564,6 +574,268 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The agent pane tools' view of the server (ticket #7): the same panes the
+/// socket serves, but without a space from the model and without the
+/// controlling-client check (the agent is not a client fighting over sizes).
+/// Held weakly so the tools' `Arc` cannot keep a dead server alive.
+#[derive(Clone)]
+struct ServerPanes {
+    state: std::sync::Weak<State>,
+}
+
+impl ServerPanes {
+    fn pane_in(&self, space: &str, pane: &str) -> Result<Arc<Pane>, String> {
+        let Some(state) = self.state.upgrade() else {
+            return Err("the server is gone".into());
+        };
+        let spaces = lock(&state.spaces);
+        let Some(open) = spaces.get(space) else {
+            return Err(format!("no such space {space:?}"));
+        };
+        open.panes
+            .get(pane)
+            .cloned()
+            .ok_or_else(|| crate::pane_tools::scoped_no_such_pane(space, pane))
+    }
+}
+
+impl AgentPanes for ServerPanes {
+    fn space_exists(&self, space: &str) -> bool {
+        self.state
+            .upgrade()
+            .is_some_and(|state| lock(&state.spaces).contains_key(space))
+    }
+
+    fn summarize(&self, space: &str) -> Result<(Vec<TabSummary>, Option<String>), String> {
+        let Some(state) = self.state.upgrade() else {
+            return Err("the server is gone".into());
+        };
+        let spaces = lock(&state.spaces);
+        let Some(open) = spaces.get(space) else {
+            return Err(format!("no such space {space:?}"));
+        };
+        let mut tabs: Vec<TabSummary> = open
+            .layout
+            .tabs()
+            .map(|tab| TabSummary {
+                id: tab.id.clone(),
+                panes: tab.leaves(),
+                focused_pane: tab.focused.clone(),
+            })
+            .collect();
+        tabs.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok((tabs, open.layout.focused_tab.clone()))
+    }
+
+    fn snapshot(&self, space: &str, pane: &str, tail: usize) -> Result<(Snapshot, bool), String> {
+        let target = self.pane_in(space, pane)?;
+        Ok((target.snapshot(tail), target.is_running()))
+    }
+
+    fn send_agent(&self, space: &str, pane: &str, data: Vec<u8>) -> Result<usize, String> {
+        let target = self.pane_in(space, pane)?;
+        check_agent_write(&target, pane)?;
+        target
+            .send(&data)
+            .map_err(|e| format!("cannot type into the pane: {e}"))?;
+        Ok(data.len())
+    }
+
+    fn create_tab(
+        &self,
+        space: &str,
+        program: String,
+        args: Vec<String>,
+    ) -> Result<(String, String), String> {
+        let Some(state) = self.state.upgrade() else {
+            return Err("the server is gone".into());
+        };
+        let mut spaces = lock(&state.spaces);
+        let Some(open) = spaces.get_mut(space) else {
+            return Err(format!("no such space {space:?}"));
+        };
+        if program.is_empty() {
+            return Err("a pane needs a program to run".into());
+        }
+        let tab = format!("tab-{}", state.next_tab.fetch_add(1, Ordering::Relaxed));
+        open.layout.create_tab(&tab).map_err(|e| e.to_string())?;
+        let spec = PaneSpec {
+            program,
+            args,
+            cwd: Some(open.folder.clone()),
+            rows: open.terminal.0,
+            cols: open.terminal.1,
+        };
+        let shell =
+            Arc::new(Pane::spawn(&spec).map_err(|e| format!("cannot start the program: {e}"))?);
+        let id = format!("pane-{}", state.next_pane.fetch_add(1, Ordering::Relaxed));
+        open.layout
+            .get_mut(&tab)
+            .expect("tab just created")
+            .place(&id)
+            .map_err(|e| e.to_string())?;
+        open.panes.insert(id.clone(), shell);
+        if let Err(error) = resize_tab_panes(open, &tab) {
+            open.panes.remove(&id);
+            let _ = open.layout.remove_pane(&id);
+            return Err(error);
+        }
+        Ok((tab, id))
+    }
+
+    fn run_in_focused_tab(
+        &self,
+        space: &str,
+        program: String,
+        args: Vec<String>,
+    ) -> Result<String, String> {
+        let Some(state) = self.state.upgrade() else {
+            return Err("the server is gone".into());
+        };
+        let mut spaces = lock(&state.spaces);
+        let Some(open) = spaces.get_mut(space) else {
+            return Err(format!("no such space {space:?}"));
+        };
+        if program.is_empty() {
+            return Err("a pane needs a program to run".into());
+        }
+        // A fresh space has an empty focused tab; an occupied one splits its
+        // focused pane straight down the middle. Same placement as the legacy
+        // `CreatePane` op, whose tests pin the behavior.
+        if open.layout.focused_tab.is_none() {
+            let tab = format!("tab-{}", state.next_tab.fetch_add(1, Ordering::Relaxed));
+            open.layout.create_tab(&tab).map_err(|e| e.to_string())?;
+            open.layout.focus_tab(&tab).map_err(|e| e.to_string())?;
+        }
+        let tab_id = open.layout.focused_tab.clone().unwrap_or_default();
+        let spec = PaneSpec {
+            program,
+            args,
+            cwd: Some(open.folder.clone()),
+            rows: open.terminal.0,
+            cols: open.terminal.1,
+        };
+        let shell =
+            Arc::new(Pane::spawn(&spec).map_err(|e| format!("cannot start the program: {e}"))?);
+        let id = format!("pane-{}", state.next_pane.fetch_add(1, Ordering::Relaxed));
+        let (empty, focused, first) = open
+            .layout
+            .tabs()
+            .find(|t| t.id == tab_id)
+            .map(|t| {
+                (
+                    t.is_empty(),
+                    t.focused.clone(),
+                    t.leaves().into_iter().next(),
+                )
+            })
+            .ok_or_else(|| format!("no such tab {tab_id:?}"))?;
+        let placed = if empty {
+            open.layout
+                .get_mut(&tab_id)
+                .expect("tab just found")
+                .place(&id)
+                .map_err(|e| e.to_string())
+        } else {
+            open.layout
+                .get_mut(&tab_id)
+                .expect("tab just found")
+                .split(
+                    &focused.or(first).unwrap_or_default(),
+                    &id,
+                    Direction::Vertical,
+                    0.5,
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        placed?;
+        open.panes.insert(id.clone(), shell);
+        if let Err(error) = resize_tab_panes(open, &tab_id) {
+            open.panes.remove(&id);
+            let _ = open.layout.remove_pane(&id);
+            return Err(error);
+        }
+        Ok(id)
+    }
+
+    fn split_pane(
+        &self,
+        space: &str,
+        pane: &str,
+        program: String,
+        args: Vec<String>,
+        direction: Direction,
+        ratio: f64,
+    ) -> Result<(String, String), String> {
+        let Some(state) = self.state.upgrade() else {
+            return Err("the server is gone".into());
+        };
+        let mut spaces = lock(&state.spaces);
+        let Some(open) = spaces.get_mut(space) else {
+            return Err(format!("no such space {space:?}"));
+        };
+        if program.is_empty() {
+            return Err("a pane needs a program to run".into());
+        }
+        // Which tab holds the pane; the tree rejects a split of nothing.
+        let Some(tab_id) = open.layout.tab_with_pane(pane).map(str::to_owned) else {
+            return Err(crate::pane_tools::scoped_no_such_pane(space, pane));
+        };
+        let folder = open.folder.clone();
+        let terminal = open.terminal;
+        let spec = PaneSpec {
+            program,
+            args,
+            cwd: Some(folder),
+            rows: terminal.0,
+            cols: terminal.1,
+        };
+        let shell =
+            Arc::new(Pane::spawn(&spec).map_err(|e| format!("cannot start the program: {e}"))?);
+        let id = format!("pane-{}", state.next_pane.fetch_add(1, Ordering::Relaxed));
+        let split = {
+            let Some(tab) = open.layout.get_mut(&tab_id) else {
+                return Err(format!("no such tab {tab_id:?}"));
+            };
+            match tab.split(pane, &id, direction, ratio) {
+                Ok(split) => split,
+                Err(error) => return Err(error.to_string()),
+            }
+        };
+        open.panes.insert(id.clone(), shell);
+        if let Err(error) = resize_tab_panes(open, &tab_id) {
+            open.panes.remove(&id);
+            let _ = open.layout.remove_pane(&id);
+            return Err(error);
+        }
+        Ok((id, split))
+    }
+
+    fn close_pane(&self, space: &str, pane: &str) -> Result<(), String> {
+        let Some(state) = self.state.upgrade() else {
+            return Err("the server is gone".into());
+        };
+        let mut spaces = lock(&state.spaces);
+        let Some(open) = spaces.get_mut(space) else {
+            return Err(format!("no such space {space:?}"));
+        };
+        if !open.panes.contains_key(pane) {
+            return Err(crate::pane_tools::scoped_no_such_pane(space, pane));
+        }
+        open.panes.remove(pane);
+        match open.layout.remove_pane(pane) {
+            Ok((tab_id, tab_closed)) => {
+                if !tab_closed && let Err(error) = resize_tab_panes(open, &tab_id) {
+                    return Err(error);
+                }
+                Ok(())
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+}
+
 fn failed(message: impl Into<String>) -> (Reply, bool) {
     (
         Reply::Error {
@@ -689,7 +961,12 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
             }
             (Reply::PaneCreated { space, pane: id }, false)
         }
-        Request::SendInput { space, pane, data } => {
+        Request::SendInput {
+            space,
+            pane,
+            data,
+            source,
+        } => {
             let found = lock(&state.spaces)
                 .get(&space)
                 .and_then(|open| open.panes.get(&pane).cloned());
@@ -699,6 +976,14 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
                     false => format!("no such space {space:?}"),
                 });
             };
+            // Typing priority (ticket #7): person bytes stamp the pane, agent
+            // bytes go through the grace-window check. The rule itself lives
+            // in `pane_tools` so the tools share it.
+            if matches!(source, InputSource::Person) {
+                target.note_person_input();
+            } else if let Err(error) = check_agent_write(&target, &pane) {
+                return failed(error);
+            }
             // Blocking: a program that is not reading can hold a write, and
             // this runtime has few threads. The state lock is not held here,
             // only the pane's own writer lock inside `send`.
@@ -1065,7 +1350,15 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
             context_window,
             cwd,
             base_url,
+            space,
         } => {
+            // A session bound to no such space is a client bug: fail here, so
+            // the loop never starts with tools that point nowhere.
+            if let Some(space) = &space
+                && !lock(&state.spaces).contains_key(space)
+            {
+                return failed(format!("no such space {space:?}"));
+            }
             // The host owns an `Arc` to itself through `state.sessions`; pass
             // that, not `state`, so the task can remove itself when it ends.
             let params = crate::server_sessions::StartParams {
@@ -1076,6 +1369,7 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
                 context_window,
                 cwd,
                 base_url,
+                space,
             };
             match state.sessions.start(&state.sessions, params).await {
                 Ok(session) => (Reply::SessionStarted { session }, false),
@@ -1191,6 +1485,10 @@ pub fn serve(dir: &Path) -> Result<RunningServer, ServerError> {
         control_changed: tokio::sync::Notify::new(),
         sessions: Arc::new(SessionHost::real(dir)),
     });
+    // The loops' pane tools operate on these same spaces (ticket #7).
+    state.sessions.set_panes(Arc::new(ServerPanes {
+        state: Arc::downgrade(&state),
+    }));
     serve_on(state, path, listener)
 }
 
@@ -1228,6 +1526,9 @@ pub fn serve_with_fake(
         control_changed: tokio::sync::Notify::new(),
         sessions: Arc::new(SessionHost::fake(dir, provider)),
     });
+    state.sessions.set_panes(Arc::new(ServerPanes {
+        state: Arc::downgrade(&state),
+    }));
     serve_on(state, path, listener)
 }
 
@@ -1457,11 +1758,25 @@ impl Client {
     }
 
     pub async fn send_input(&self, space: &str, pane: &str, data: &str) -> Result<(), ServerError> {
+        self.send_input_as(space, pane, data, InputSource::Person)
+            .await
+    }
+
+    /// Same, naming who typed it. The TUI client (ticket #6) sends `Person`;
+    /// the agent's pane tools send `Agent` when they go through the socket.
+    pub async fn send_input_as(
+        &self,
+        space: &str,
+        pane: &str,
+        data: &str,
+        source: InputSource,
+    ) -> Result<(), ServerError> {
         match self
             .roundtrip(&Request::SendInput {
                 space: space.into(),
                 pane: pane.into(),
                 data: data.into(),
+                source,
             })
             .await?
         {
@@ -1768,6 +2083,7 @@ impl Client {
                 context_window: params.context_window,
                 cwd: params.cwd,
                 base_url: params.base_url,
+                space: params.space,
             })
             .await?
         {

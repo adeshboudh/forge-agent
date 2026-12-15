@@ -22,6 +22,9 @@ fn params(prompt: &str, resume: Option<String>, model: Option<String>, cwd: &str
         context_window: None,
         cwd: cwd.into(),
         base_url: None,
+        // Ticket #7 added the pane-tools binding; these older tests run
+        // spaceless, with the file tools only.
+        space: None,
     }
 }
 use serde_json::json;
