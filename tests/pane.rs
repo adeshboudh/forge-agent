@@ -113,3 +113,83 @@ fn dropping_a_pane_stops_its_program() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+// Scrollback tail. 100 numbered lines on a 24-row screen leave the first 77
+// above the visible area, so the model can read output that already scrolled
+// off (a long build log) and not only the last 24 rows of it.
+
+fn numbers(lines: &[String]) -> Vec<u32> {
+    lines.iter().map(|l| l.trim().parse().unwrap()).collect()
+}
+
+fn scrolled() -> Pane {
+    let pane = run("seq 1 100; sleep 5");
+    wait_for(&pane, |t| t.contains("100"));
+    pane
+}
+
+#[test]
+fn lines_that_scrolled_off_are_in_the_tail_and_continue_into_the_screen() {
+    let pane = scrolled();
+    let snap = pane.snapshot(10);
+    let tail = numbers(&snap.scrollback);
+    assert_eq!(tail.len(), 10);
+    assert!(
+        tail.windows(2).all(|w| w[1] == w[0] + 1),
+        "not consecutive: {tail:?}"
+    );
+    // No gap and no overlap between the history and the visible screen.
+    let first_visible: u32 = snap.screen.lines().next().unwrap().parse().unwrap();
+    assert_eq!(*tail.last().unwrap() + 1, first_visible);
+    assert_eq!(snap.screen.lines().last(), Some("100"));
+}
+
+#[test]
+fn the_tail_is_bounded_by_what_was_asked_and_by_what_exists() {
+    let pane = scrolled();
+    assert_eq!(pane.snapshot(5).scrollback.len(), 5);
+    let all = pane.snapshot(100_000).scrollback;
+    assert_eq!(
+        numbers(&all).first(),
+        Some(&1),
+        "oldest line is the first one printed"
+    );
+    assert_eq!(pane.snapshot(0).scrollback.len(), 0);
+}
+
+#[test]
+fn nothing_has_scrolled_off_yet_so_the_tail_is_empty() {
+    let pane = run("printf 'hi'; sleep 5");
+    wait_for(&pane, |t| t.contains("hi"));
+    assert!(pane.snapshot(50).scrollback.is_empty());
+}
+
+#[test]
+fn reading_history_does_not_move_the_live_view() {
+    // The emulator keeps a scroll position inside the screen it shares with
+    // every reader. Reading history must put it back, or the next reader would
+    // see old lines where the live screen should be.
+    let pane = scrolled();
+    let before = pane.screen_text();
+    pane.snapshot(50);
+    assert_eq!(pane.screen_text(), before);
+}
+
+#[test]
+fn the_alternate_screen_has_no_history() {
+    // vim and friends draw on a screen with no scrollback; the model sees what
+    // the person sees, which is that screen only.
+    let pane = run("seq 1 100; printf '\\033[?1049h\\033[Halt'; sleep 5");
+    wait_for(&pane, |t| t == "alt");
+    let snap = pane.snapshot(50);
+    assert_eq!(snap.screen, "alt");
+    assert!(snap.scrollback.is_empty());
+}
+
+#[test]
+fn a_snapshot_carries_the_cursor_taken_at_the_same_moment() {
+    let pane = run("printf 'ab\\ncde'; sleep 5");
+    wait_for(&pane, |t| t.contains("cde"));
+    let snap = pane.snapshot(10);
+    assert_eq!((snap.screen.as_str(), snap.cursor), ("ab\ncde", (1, 3)));
+}

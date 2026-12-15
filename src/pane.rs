@@ -72,6 +72,24 @@ fn failed(what: &str, error: impl std::fmt::Display) -> PaneError {
     PaneError(format!("{what}: {error}"))
 }
 
+/// What a pane looked like at one instant. All three parts come from a single
+/// lock hold, so they agree with each other.
+///
+/// Why one call and not three: if the model asked for the history, then the
+/// screen, a line could scroll off between the two reads and show up in both or
+/// neither. Same reason a database reads inside one transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    /// Rows that have scrolled off the top, oldest first, ending just above the
+    /// first row of `screen`. Rows as drawn, not logical lines: a long line that
+    /// wrapped is several entries.
+    pub scrollback: Vec<String>,
+    /// The visible screen, as `Pane::screen_text`.
+    pub screen: String,
+    /// `(row, column)` of the cursor on the visible screen, both from zero.
+    pub cursor: (u16, u16),
+}
+
 /// A running program and the screen it has drawn so far.
 pub struct Pane {
     /// Shared with the reader thread, which is the only writer. A `Mutex`, not
@@ -162,6 +180,26 @@ impl Pane {
         lock(&self.screen).screen().cursor_position()
     }
 
+    /// The visible screen, the cursor, and up to `tail_lines` rows of history,
+    /// all as of one instant. This is what the model reads (spec: "visible grid,
+    /// bounded scrollback tail, cursor position, no ANSI, taken at call time").
+    ///
+    /// The history is empty while a program is on the alternate screen (vim,
+    /// htop): that screen has no scrollback, and the model should see what the
+    /// person sees.
+    pub fn snapshot(&self, tail_lines: usize) -> Snapshot {
+        let mut parser = lock(&self.screen);
+        let screen = parser.screen_mut();
+        let text = screen.contents();
+        let cursor = screen.cursor_position();
+        let scrollback = history_tail(screen, tail_lines);
+        Snapshot {
+            scrollback,
+            screen: text,
+            cursor,
+        }
+    }
+
     /// Type bytes into the program, as a keyboard would.
     ///
     /// NAIVE: a blocking write. A program that is not reading can stall the
@@ -181,6 +219,38 @@ impl Drop for Pane {
         // children go too. NAIVE: a program that starts its own session escapes.
         let _ = lock(&self.child).kill();
     }
+}
+
+/// The last `max` rows that have scrolled off the top, oldest first.
+///
+/// The emulator has no "give me row N of history". It has a scroll position
+/// *inside the screen object*: set it to N and the visible rows become the view
+/// N lines further up. So we move that position, copy the rows that appear, and
+/// move it back to 0. The caller holds the lock the whole time, so no other
+/// reader can see the screen while it is scrolled; and the emulator itself puts
+/// the position back to 0 whenever new output arrives.
+fn history_tail(screen: &mut vt100::Screen, max: usize) -> Vec<String> {
+    let total = screen.scrollback_len();
+    let want = max.min(total);
+    let (rows, cols) = screen.size();
+    let mut out = Vec::with_capacity(want);
+    // Index 0 is the oldest row ever kept. Walk forward from the first wanted
+    // row, one screenful at a time: at position `total - first` the top row of
+    // the view is exactly row `first` of history.
+    let mut first = total - want;
+    while first < total {
+        let n = (total - first).min(usize::from(rows.get()));
+        screen.set_scrollback(total - first);
+        out.extend(
+            screen
+                .rows(0, cols.get())
+                .take(n)
+                .map(|row| row.trim_end().to_string()),
+        );
+        first += n;
+    }
+    screen.set_scrollback(0);
+    out
 }
 
 /// A poisoned lock means the reader thread panicked mid-write. The screen text
