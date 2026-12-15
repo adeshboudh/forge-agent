@@ -14,8 +14,8 @@
 //! does not know about (the tree hands out full totals, `tree.rs`); a full
 //! formatted screen per pane per tick, no diffs; focus next/prev cycles the
 //! tree's leaf order but the pane list the client draws is id-sorted;
-//! double-width characters overrun by a cell; no mouse (ticket #9), no agents
-//! list (ticket #10), no chat pane (ticket #8).
+//! double-width characters overrun by a cell; no mouse (ticket #9), no chat
+//! pane (ticket #8).
 
 use std::collections::HashMap;
 use std::io;
@@ -33,6 +33,7 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use tokio::runtime::Handle;
 
 use crate::pane::{FormattedSnapshot, TermColor};
+use crate::pane_kinds::{PaneKind, PaneKindInfo};
 use crate::server::{Client, LayoutInfo, SpaceInfo};
 use crate::tree::Node;
 use crate::workspace_keys::{self, Action, Key, Keymap};
@@ -179,6 +180,9 @@ pub struct App {
     pub spaces: Vec<SpaceInfo>,
     pub layout: Option<LayoutInfo>,
     pub panes: HashMap<String, FormattedSnapshot>,
+    /// Last observed kinds for the current space's panes (ticket #10),
+    /// refreshed every tick from the server. Clicking here is ticket #9's.
+    pub kinds: HashMap<String, PaneKindInfo>,
 }
 
 impl App {
@@ -194,6 +198,7 @@ impl App {
             spaces: Vec::new(),
             layout: None,
             panes: HashMap::new(),
+            kinds: HashMap::new(),
         }
     }
 
@@ -355,7 +360,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let all = areas(frame.area());
     draw_tabs(frame, all.tabs, app);
     draw_spaces(frame, all.spaces, app);
-    draw_agents(frame, all.agents);
+    draw_agents(frame, all.agents, app);
     draw_panes(frame, all.main, app);
     draw_status(frame, all.status, app);
     if app.show_help {
@@ -415,11 +420,63 @@ fn draw_spaces(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_agents(frame: &mut Frame, area: Rect) {
+fn draw_agents(frame: &mut Frame, area: Rect, app: &App) {
     let block = Block::bordered().title("agents");
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    frame.render_widget(Paragraph::new("ticket #10"), inner);
+    let current = current_space(app);
+    let session = current
+        .and_then(|s| s.current_session.clone())
+        .unwrap_or_else(|| "no session".to_owned());
+    let mut lines = vec![Line::from(vec![
+        Span::styled("● ", Style::new().fg(Color::Green)),
+        Span::styled(
+            format!("main {}", truncate(&session, 14)),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+    ])];
+    // Every agent pane with its state, then every server pane with its port.
+    // Shells and plain commands are not agents and stay out of this box; the
+    // pane titles below still show their kinds.
+    let mut agents: Vec<&PaneKindInfo> = app
+        .kinds
+        .values()
+        .filter(|k| k.kind == PaneKind::Agent)
+        .collect();
+    agents.sort_by(|a, b| a.pane.cmp(&b.pane));
+    for info in agents {
+        let name = info.label.clone().unwrap_or_else(|| info.pane.clone());
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{} {} {}",
+                info.state.glyph(),
+                truncate(&name, 14),
+                info.state.describe()
+            ),
+            Style::new(),
+        )));
+    }
+    let mut servers: Vec<&PaneKindInfo> = app
+        .kinds
+        .values()
+        .filter(|k| k.kind == PaneKind::Server)
+        .collect();
+    servers.sort_by(|a, b| a.pane.cmp(&b.pane));
+    for info in servers {
+        let port = info.port.map(|p| format!(":{p}")).unwrap_or_default();
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{} {}{} {}",
+                info.state.glyph(),
+                truncate(&info.pane, 10),
+                port,
+                info.state.describe()
+            ),
+            Style::new().fg(Color::Blue),
+        )));
+    }
+    lines.truncate(inner.height as usize);
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_panes(frame: &mut Frame, area: Rect, app: &App) {
@@ -459,12 +516,20 @@ fn draw_panes(frame: &mut Frame, area: Rect, app: &App) {
         } else {
             Style::new().fg(Color::DarkGray)
         };
+        let kind = app
+            .kinds
+            .get(&pane.id)
+            .map(|info| match info.port {
+                Some(port) => format!(" [{}:{port}]", info.kind.describe()),
+                None => format!(" [{}]", info.kind.describe()),
+            })
+            .unwrap_or_default();
         let title = if focused {
-            format!("{} *", pane.id)
+            format!("{}{kind} *", pane.id)
         } else if pane.running {
-            pane.id.clone()
+            format!("{}{kind}", pane.id)
         } else {
-            format!("{} (dead)", pane.id)
+            format!("{}{kind} (dead)", pane.id)
         };
         let block = Block::bordered().title(title).border_style(border);
         let inner = block.inner(rect);
@@ -755,6 +820,16 @@ fn run_loop(
                 // Drop panes that closed.
                 let ids: Vec<String> = layout.panes.iter().map(|p| p.id.clone()).collect();
                 app.panes.retain(|id, _| ids.contains(id));
+                // Kinds are re-observed on every tick, so a shell that starts
+                // a server flips to a server without any user action.
+                match call(client.pane_kinds(&app.space)).await {
+                    Ok(infos) => {
+                        app.kinds = infos.into_iter().map(|i| (i.pane.clone(), i)).collect();
+                    }
+                    Err(error) => {
+                        app.status = Some(error);
+                    }
+                }
             }
             Ok(())
         });

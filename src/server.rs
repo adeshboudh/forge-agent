@@ -45,6 +45,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::events::Event;
 use crate::pane::{FormattedCell, InputSource, Pane, PaneSpec, Snapshot};
+use crate::pane_kinds::{self, AgentConfig, PaneKindInfo};
 use crate::pane_tools::{AgentPanes, TabSummary, check_agent_write};
 use crate::server_sessions::{SessionHost, SessionInfo};
 use crate::tree::{Direction, Node, SpaceLayout};
@@ -226,6 +227,20 @@ pub enum Request {
     CancelSession {
         session: String,
     },
+    /// What every pane in a space is running right now (ticket #10): its
+    /// kind, its server port if it has one, its state and its label. Polled
+    /// on request -- the server re-observes on every call, no background
+    /// thread, so the answer can never go stale.
+    PaneKinds {
+        space: String,
+    },
+    /// Record the starting agent's label on a pane. A label overrides kind
+    /// detection; an empty string clears it back to observation.
+    SetPaneLabel {
+        space: String,
+        pane: String,
+        label: String,
+    },
 }
 
 /// One server answer. `Error` carries request-level failures (no such space,
@@ -305,6 +320,12 @@ pub enum Reply {
     SessionApproved,
     SessionSaid,
     SessionCancelled,
+    /// The observed kinds for one space's panes, in pane-id order.
+    PaneKinds {
+        panes: Vec<PaneKindInfo>,
+    },
+    /// The label was recorded.
+    LabelSet,
     Error {
         message: String,
     },
@@ -408,6 +429,9 @@ const DEFAULT_TERMINAL: (u16, u16) = (24, 80);
 /// live here too: each loop runs as a task behind a catch boundary (ticket
 /// #4), so one panicking loop cannot take the shells or the other loops down.
 struct State {
+    /// The state directory, for the `[agents]` config kind detection reads on
+    /// every `PaneKinds` call (ticket #10).
+    dir: PathBuf,
     spaces: Mutex<HashMap<String, Space>>,
     next_space: AtomicU64,
     next_pane: AtomicU64,
@@ -843,6 +867,49 @@ fn failed(message: impl Into<String>) -> (Reply, bool) {
         },
         false,
     )
+}
+
+/// Observe every pane in a space: kind, port, state and label (ticket #10).
+/// Runs on request, inline: each pane contributes one `/proc` scan on Linux
+/// (unknown elsewhere), which is cheap beside the screen grids the TUI polls
+/// at the same rate. Best-effort throughout -- a process that exits mid-scan
+/// reads as exited, never as an error.
+fn pane_kinds(space: &Space, config: &AgentConfig) -> Vec<PaneKindInfo> {
+    let mut ids: Vec<&String> = space.panes.keys().collect();
+    ids.sort();
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Some(pane) = space.panes.get(id) else {
+            continue;
+        };
+        let exited = !pane.is_running();
+        let label = pane.label();
+        #[cfg(target_os = "linux")]
+        let classified = {
+            let facts = pane_kinds::read_facts(
+                pane.root_pid(),
+                pane.foreground_pgid(),
+                pane.quiet_for(),
+                exited,
+                label.clone(),
+            );
+            pane_kinds::classify(&facts, &config.names, config.idle_after)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let classified = pane_kinds::Classified {
+            kind: pane_kinds::PaneKind::Unknown,
+            port: None,
+            state: pane_kinds::unknown_state(pane.quiet_for(), exited, config.idle_after),
+        };
+        out.push(PaneKindInfo {
+            pane: (*id).clone(),
+            kind: classified.kind,
+            port: classified.port,
+            state: classified.state,
+            label,
+        });
+    }
+    out
 }
 
 /// Run one request against the state. The boolean says whether the server
@@ -1400,6 +1467,32 @@ async fn dispatch(state: &Arc<State>, request: Request) -> (Reply, bool) {
             Ok(()) => (Reply::SessionCancelled, false),
             Err(message) => failed(message),
         },
+        Request::PaneKinds { space } => {
+            let spaces = lock(&state.spaces);
+            let Some(open) = spaces.get(&space) else {
+                return failed(format!("no such space {space:?}"));
+            };
+            let config = pane_kinds::load_agent_config(&state.dir);
+            (
+                Reply::PaneKinds {
+                    panes: pane_kinds(open, &config),
+                },
+                false,
+            )
+        }
+        Request::SetPaneLabel { space, pane, label } => {
+            let found = lock(&state.spaces)
+                .get(&space)
+                .and_then(|open| open.panes.get(&pane).cloned());
+            let Some(target) = found else {
+                return failed(match lock(&state.spaces).contains_key(&space) {
+                    true => format!("no such pane {pane:?} in {space:?}"),
+                    false => format!("no such space {space:?}"),
+                });
+            };
+            target.set_label(if label.is_empty() { None } else { Some(label) });
+            (Reply::LabelSet, false)
+        }
     }
 }
 
@@ -1477,6 +1570,7 @@ pub fn serve(dir: &Path) -> Result<RunningServer, ServerError> {
         .map_err(|e| ServerError(format!("cannot protect {}: {e}", path.display())))?;
 
     let state = Arc::new(State {
+        dir: dir.to_owned(),
         spaces: Mutex::new(HashMap::new()),
         next_space: AtomicU64::new(1),
         next_pane: AtomicU64::new(1),
@@ -1518,6 +1612,7 @@ pub fn serve_with_fake(
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
         .map_err(|e| ServerError(format!("cannot protect {}: {e}", path.display())))?;
     let state = Arc::new(State {
+        dir: dir.to_owned(),
         spaces: Mutex::new(HashMap::new()),
         next_space: AtomicU64::new(1),
         next_pane: AtomicU64::new(1),
@@ -2157,6 +2252,40 @@ impl Client {
         {
             Reply::SessionCancelled => Ok(()),
             reply => Err(Self::unexpected(reply, "a cancellation")),
+        }
+    }
+
+    /// What every pane in a space is running right now: kind, port, state and
+    /// label, in pane-id order. Re-observed on every call.
+    pub async fn pane_kinds(&self, space: &str) -> Result<Vec<PaneKindInfo>, ServerError> {
+        match self
+            .roundtrip(&Request::PaneKinds {
+                space: space.into(),
+            })
+            .await?
+        {
+            Reply::PaneKinds { panes } => Ok(panes),
+            reply => Err(Self::unexpected(reply, "pane kinds")),
+        }
+    }
+
+    /// Record the starting agent's label on a pane; empty clears it.
+    pub async fn set_pane_label(
+        &self,
+        space: &str,
+        pane: &str,
+        label: &str,
+    ) -> Result<(), ServerError> {
+        match self
+            .roundtrip(&Request::SetPaneLabel {
+                space: space.into(),
+                pane: pane.into(),
+                label: label.into(),
+            })
+            .await?
+        {
+            Reply::LabelSet => Ok(()),
+            reply => Err(Self::unexpected(reply, "a label")),
         }
     }
 }

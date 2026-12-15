@@ -18,7 +18,7 @@ use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
@@ -152,6 +152,11 @@ pub struct Pane {
     /// Shared with the reader thread, which is the only writer. A `Mutex`, not
     /// a channel: readers want the *current* screen, never a queue of changes.
     screen: Arc<Mutex<vt100::Parser>>,
+    /// When the reader thread last saw output. Kind detection (ticket #10)
+    /// reads the quiet time off this; the emulator holds no timestamps.
+    last_output: Arc<Mutex<Instant>>,
+    /// The starting agent's label, if it set one. Overrides kind detection.
+    label: Mutex<Option<String>>,
     writer: Mutex<Box<dyn Write + Send>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
     /// When the person last typed into this pane. Agent writes check it for
@@ -218,7 +223,9 @@ impl Pane {
             .map_err(|e| failed("cannot write to the terminal", e))?;
 
         let screen = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK_LINES)));
+        let last_output = Arc::new(Mutex::new(Instant::now()));
         let feeding = screen.clone();
+        let fed_at = last_output.clone();
         // A plain thread: the master is a blocking file descriptor, the same
         // reason `tools::pty` uses one.
         std::thread::spawn(move || {
@@ -228,11 +235,17 @@ impl Pane {
                     break;
                 }
                 lock(&feeding).process(&chunk[..n]);
+                // Output time, not creation time: a pane that never prints
+                // goes idle from spawn, which is what "quiet for N seconds"
+                // means.
+                *lock(&fed_at) = Instant::now();
             }
         });
 
         Ok(Self {
             screen,
+            last_output,
+            label: Mutex::new(None),
             writer: Mutex::new(writer),
             child: Mutex::new(child),
             last_person: Mutex::new(None),
@@ -361,8 +374,9 @@ impl Pane {
     /// Why `try_wait`: the server (ticket #3) reports which panes are live so
     /// a client can ask before closing a space with shells in it. A wait that
     /// finds an exit reaps the child; calling it again reports the same exit.
-    /// NAIVE: aliveness only. Whether the pane is a shell, a server or an
-    /// agent (parent spec, pane kinds) is observed in a later ticket.
+    /// NAIVE: aliveness only. The kind above it (shell, command, server,
+    /// agent) is observed from the pid, the foreground group and the output
+    /// clock in `crate::pane_kinds`, polled on request by the server.
     pub fn is_running(&self) -> bool {
         match lock(&self.child).try_wait() {
             Ok(None) => true,
@@ -371,6 +385,46 @@ impl Pane {
             // rather than killing a shell it cannot see.
             Err(_) => true,
         }
+    }
+
+    /// The root program's process id, for kind detection (ticket #10): the
+    /// reader walks the tree under it for listeners and matches its name
+    /// against the agent table. `None` when the child is already reaped.
+    pub fn root_pid(&self) -> Option<u32> {
+        lock(&self.child).process_id()
+    }
+
+    /// The terminal's foreground process group (`tcgetpgrp` on the PTY), for
+    /// kind detection: a shell at a prompt foregrounds itself, a running
+    /// command foregrounds the child. `None` off Unix or when the kernel has
+    /// no answer (the program just exited).
+    pub fn foreground_pgid(&self) -> Option<i32> {
+        #[cfg(unix)]
+        {
+            lock(&self._master).process_group_leader()
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    /// How long since the pane last produced output. Detection polls this on
+    /// request; there is no background watcher.
+    pub fn quiet_for(&self) -> Duration {
+        lock(&self.last_output).elapsed()
+    }
+
+    /// The starting agent's label, if it set one through the server.
+    pub fn label(&self) -> Option<String> {
+        lock(&self.label).clone()
+    }
+
+    /// Record the starting agent's label. An empty string clears it back to
+    /// observation.
+    pub fn set_label(&self, label: Option<String>) {
+        let label = label.filter(|l| !l.is_empty());
+        *lock(&self.label) = label;
     }
 
     /// Type bytes into the program, as a keyboard would.
