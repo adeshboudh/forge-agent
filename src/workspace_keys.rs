@@ -545,7 +545,7 @@ fn parse_keymap(text: &str, path: &Path) -> Result<Keymap, String> {
 }
 
 /// Cut a `#` comment, unless it sits inside a double-quoted string.
-fn strip_comment(line: &str) -> String {
+pub(crate) fn strip_comment(line: &str) -> String {
     let mut out = String::new();
     let mut in_string = false;
     let mut escaped = false;
