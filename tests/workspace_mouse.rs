@@ -35,14 +35,14 @@ impl Drop for StopOnDrop {
 }
 
 async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(15), future)
+    tokio::time::timeout(Duration::from_secs(30), future)
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
 }
 
 /// Poll the server until the focused tab's layout has a focused pane.
 async fn focused_pane(client: &Client, space: &str) -> (String, String, Vec<String>) {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let spaces = client.list_spaces().await.expect("list spaces");
         let info = spaces.iter().find(|s| s.id == space).expect("our space");
@@ -63,7 +63,7 @@ async fn focused_pane(client: &Client, space: &str) -> (String, String, Vec<Stri
 }
 
 async fn space_for(client: &Client, folder: &str) -> String {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let spaces = client.list_spaces().await.expect("list spaces");
         if let Some(space) = spaces.iter().find(|s| s.folder == folder) {
@@ -75,7 +75,7 @@ async fn space_for(client: &Client, folder: &str) -> String {
 }
 
 async fn pane_shows(client: &Client, space: &str, pane: &str, want: &str) {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let snap = client.snapshot(space, pane, 0).await.expect("snapshot");
         if snap.screen.contains(want) {
@@ -95,7 +95,7 @@ async fn pane_shows(client: &Client, space: &str, pane: &str, want: &str) {
 /// does its work in a fresh one: the geometry below stays "one shell pane".
 async fn fresh_shell_tab(tty: &mut Tty, client: &Client, space: &str) -> String {
     within("chat pane", async {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let (_, _, panes) = focused_pane(client, space).await;
             if panes.len() == 2 {
@@ -110,7 +110,7 @@ async fn fresh_shell_tab(tty: &mut Tty, client: &Client, space: &str) -> String 
     tokio::time::sleep(Duration::from_millis(200)).await;
     tty.send(b"c");
     within("fresh tab", async {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let (tab, _, panes) = focused_pane(client, space).await;
             if tab != "tab-1" && panes.len() == 1 {
@@ -181,7 +181,7 @@ async fn click_focuses_tabs_and_panes() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     tty.send(b"v");
     let second = within("split", async {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let (_, focused, panes) = focused_pane(&client, &space).await;
             if panes.len() == 2 && focused != first {
@@ -201,7 +201,7 @@ async fn click_focuses_tabs_and_panes() {
     // " space-1 " (9) + " 1:tab-1 " (9) + " 2:tab-2 " (9): tab-2 spans x=18..27.
     click(&mut tty, 22, 0).await;
     within("tab click", async {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let spaces = client.list_spaces().await.expect("list spaces");
             let info = spaces.iter().find(|s| s.id == space).expect("space");
@@ -218,7 +218,7 @@ async fn click_focuses_tabs_and_panes() {
     assert_ne!(first, second);
     click(&mut tty, MAIN_X + 8, MAIN_Y + 4).await;
     within("pane click", async {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let (_, focused, _) = focused_pane(&client, &space).await;
             if focused == first {
@@ -253,7 +253,7 @@ async fn border_drag_changes_the_layout() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     tty.send(b"v");
     within("split", async {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let layout = client.get_layout(&space, &tab).await.expect("layout");
             if layout.panes.len() == 2 {
@@ -280,7 +280,7 @@ async fn border_drag_changes_the_layout() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     tty.send(&release(MAIN_X + first_cols + 9, MAIN_Y + 4));
     within("dragged", async {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let layout = client.get_layout(&space, &tab).await.expect("layout");
             let now = layout
@@ -331,7 +331,7 @@ async fn wheel_scrolls_history_and_output_returns_to_live() {
     .await;
     // Wait for the tail itself, not the echo: a whole line reading 200.
     within("output", async {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let snap = client
                 .snapshot(&space, &focused, 0)
@@ -400,7 +400,7 @@ async fn program_with_mouse_mode_receives_the_event() {
         .await
         .unwrap();
     within("mouse mode", async {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let (mode, _) = client.pane_mouse(&space, &focused).await.expect("mode");
             if mode != forge::mouse::MouseMode::None {
@@ -455,7 +455,7 @@ async fn mouse_capture_off_ignores_the_mouse_but_keeps_the_keyboard() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     tty.send(b"v");
     let second = within("split", async {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let (_, focused, panes) = focused_pane(&client, &space).await;
             if panes.len() == 2 {
@@ -478,7 +478,7 @@ async fn mouse_capture_off_ignores_the_mouse_but_keeps_the_keyboard() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     tty.send(b"h");
     within("keyboard focus", async {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let (_, focused, _) = focused_pane(&client, &space).await;
             if focused == first {

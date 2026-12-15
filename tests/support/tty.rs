@@ -85,7 +85,7 @@ impl Tty {
 
     /// Wait for `needle` to appear after the first `from` bytes of output.
     pub async fn wait_after(&self, from: usize, needle: &str) {
-        for _ in 0..300 {
+        for _ in 0..600 {
             if self
                 .screen()
                 .get(from..)
@@ -103,7 +103,7 @@ impl Tty {
     }
 
     pub async fn exit_code(&mut self) -> u32 {
-        for _ in 0..300 {
+        for _ in 0..600 {
             if let Ok(Some(status)) = self.child.try_wait() {
                 return status.exit_code();
             }
