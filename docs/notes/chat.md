@@ -1,5 +1,9 @@
 # The interactive chat
 
+> 2026-12-16, ticket #13: superseded — the line chat (`src/chat.rs`) is
+> deleted. Plain `forge` opens the workspace and the chat lives in a pane;
+> parity is mapped in `docs/notes/old-tui-parity.md`.
+
 `forge` with no prompt (or `forge --resume <id>` with none) starts it. ARCHITECTURE.md section 16 lists the
 "interactive REPL" and slash commands as CLI duties; this is that. The design below is ours, from common practice.
 I did not read how Codex CLI or pi structure theirs, so I make no claim about them.

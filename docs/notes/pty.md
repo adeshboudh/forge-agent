@@ -1,5 +1,8 @@
 # Interactive commands: how Codex CLI does it, and what we do
 
+> 2026-12-16, ticket #13: superseded — `tools::pty` (`pty_start`/`pty_write`/
+> `pty_close`) is deleted. Server-hosted panes and the pane tools replace it.
+
 Read on 2026-12-14 through a fetch agent, from `openai/codex` `main`. Anything marked **unconfirmed** was not seen in
 source. Our decisions are at the end.
 

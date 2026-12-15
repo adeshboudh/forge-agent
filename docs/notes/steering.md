@@ -1,5 +1,9 @@
 # Steering: a message sent to a session that is already running
 
+> 2026-12-16, ticket #13: the watch-pane half of this is deleted with the old
+> TUI. Messaging a running session now goes through the workspace chat pane
+> (`say_session`); parity is mapped in `docs/notes/old-tui-parity.md`.
+
 Today a session takes one prompt, runs to a stop reason, and ends. `forge` (chat) starts a new run per message and
 waits for each to finish. Nothing lets a person say "no, use the other approach" to a run in flight, and `forge tui`
 cannot type into a session at all. This note is what two real systems do, read before choosing.

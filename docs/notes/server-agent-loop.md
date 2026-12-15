@@ -72,7 +72,9 @@ would own one space. One server, one socket, one owner (ADR 0001).
   server.
 - **No terminal forwarding.** The loop keeps its own `Ptys` for the agent's
   `pty_*` tools, but viewers do not get `terminals`/`read`/`type` over the
-  server yet; that arrives with pane tools.
+  server yet; that arrives with pane tools. (2026-12-16, ticket #13: done —
+  `tools::pty` and `session::terminals` are deleted and pane tools forward
+  everything.)
 - **NAIVE, and labeled in code:** the server resolves providers from its own
   environment at start time, so a key exported after the server started is
   invisible until restart; session ids are timestamp-pid (same as today);

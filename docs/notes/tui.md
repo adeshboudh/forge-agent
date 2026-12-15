@@ -1,5 +1,9 @@
 # The terminal view (`forge tui`)
 
+> 2026-12-16, ticket #13: superseded — `forge tui`, the fleet view and the
+> watch pane are deleted. Plain `forge` opens the single-screen workspace;
+> parity with the new screen is mapped in `docs/notes/old-tui-parity.md`.
+
 First slice: the fleet view. Design sample: the Fleet artboard at
 https://claude.ai/artifact/UZ8NQGt3d6ArqfUhHo7Wcc. I have not read how Codex CLI or pi structure their TUIs, so I
 make no claim about them; ratatui's model is from its documentation.

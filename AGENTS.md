@@ -95,7 +95,7 @@ Five checkpoints, defined in `docs/ARCHITECTURE.md` §22 and not repeated here: 
 
 **Beyond those:** `docs/notes/roadmap.md`: benchmark harness, crash durability, observability, model router. Backlog only.
 
-Current status: **checkpoint 4 complete, with the `ratatui` view started**: `forge tui` has the fleet view (with a detail pane and CPU/RAM) and a watch pane that answers approvals, denies with a reason, cancels, scrolls, sends messages to a running session and shows its terminals and types a line into one (F3); the chat pane is still a design sample (https://claude.ai/artifact/UZ8NQGt3d6ArqfUhHo7Wcc). To resume on another machine, read `HANDOFF.md`. Built: two-tier compaction, resume, `--detach`, `forge ps`, `forge attach`, `forge cancel`, the PTY tools and an interactive chat (`forge` with no prompt). Next is checkpoint 5.
+Current status: **checkpoint 4 complete, with the single-screen workspace started**: plain `forge` opens the workspace (spaces, tabs, panes, the chat as a pane); `forge "prompt"` is headless; `forge ps`, `forge attach` and `forge cancel` work against the server. The old fleet view, watch pane, `forge tui`, line chat and PTY tools are deleted (ticket #13). To resume on another machine, read `HANDOFF.md`. Built: two-tier compaction, resume, `--detach`, the pane tools and the workspace chat. Next is checkpoint 5.
 
 ---
 

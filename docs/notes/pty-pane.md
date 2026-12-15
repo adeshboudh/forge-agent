@@ -1,5 +1,9 @@
 # Showing a session's terminals in `forge tui`
 
+> 2026-12-16, ticket #13: superseded — the watch pane, `session::terminals`
+> and `offer_terminals` are deleted. Terminal access is now panes plus the
+> pane tools; parity is mapped in `docs/notes/old-tui-parity.md`.
+
 The model can start terminals (`pty_start`, `pty_write`, `pty_close`; see `pty.md`). Today a person sees only what the
 model chose to say about them. The design sample (AttachPty artboard) shows a live terminal beside the transcript.
 This note is what a real system does, what our own code makes easy or hard, and what I would build. I corrected my
