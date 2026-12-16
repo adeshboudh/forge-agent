@@ -1147,6 +1147,20 @@ pub fn draw(
     let reading = look.reading;
     let [header, main] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
     draw_header(frame, header, watch, look.level, look.tick);
+    // A screen too narrow for the sidebar would lose every figure in it, so
+    // they go on one line under the header instead.
+    let compact = watch.sidebar_width(main.width) == 0 && main.height >= 8;
+    let main = if compact {
+        let [strip, rest] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(main);
+        frame.render_widget(
+            Paragraph::new(metrics_line(watch, reading, strip.width)),
+            strip,
+        );
+        rest
+    } else {
+        main
+    };
     let side_w = watch.sidebar_width(main.width);
     let [left, side] =
         Layout::horizontal([Constraint::Min(0), Constraint::Length(side_w)]).areas(main);
@@ -1209,6 +1223,54 @@ pub fn draw(
     }
 }
 
+/// The sidebar's figures on one line, for a screen without a sidebar: the model,
+/// the context in use, what it has cost and the machine's load. Cut at the
+/// right edge rather than wrapped, so it is always exactly one row.
+fn metrics_line(watch: &Watch, reading: &Reading, width: u16) -> Line<'static> {
+    let dim = Style::new().fg(DIM);
+    let hi = Style::new();
+    let mut spans = vec![Span::styled(" ", dim)];
+    let mut part = |label: &str, value: String| {
+        if spans.len() > 1 {
+            spans.push(Span::styled(" · ", dim));
+        }
+        if !label.is_empty() {
+            spans.push(Span::styled(format!("{label} "), dim));
+        }
+        spans.push(Span::styled(value, hi));
+    };
+    part("", watch.model.clone().unwrap_or_else(|| "--".into()));
+    part("ctx", context(watch));
+    part("cost", money(watch.cost, watch.unpriced));
+    part(
+        "cpu",
+        reading
+            .cpu_percent
+            .map_or("--".to_owned(), |p| format!("{p}%")),
+    );
+    part("ram", reading.ram.map_or("--".to_owned(), format_ram));
+    // Keep to the width: drop whole parts from the right, never half of one.
+    let mut used = 0usize;
+    let mut kept = Vec::new();
+    for span in spans {
+        used += span.content.chars().count();
+        if used > width as usize {
+            break;
+        }
+        kept.push(span);
+    }
+    Line::from(kept)
+}
+
+/// "12.0k/128.0k" when the window is known, "12.0k" when only the tokens are.
+fn context(watch: &Watch) -> String {
+    let used = watch.tokens.map_or("--".to_owned(), kmg);
+    match watch.window {
+        Some(window) => format!("{used}/{}", kmg(window)),
+        None => used,
+    }
+}
+
 fn draw_sidebar(frame: &mut Frame, area: Rect, watch: &Watch, reading: &Reading, tick: u64) {
     let block = Block::new()
         .borders(Borders::LEFT)
@@ -1224,8 +1286,19 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, watch: &Watch, reading: &Reading,
     let hi = Style::new();
     let (state, color) = status(watch);
 
-    // Four lines of numbers: few figures in a small space.
+    // Few figures in a small space. The model first: it is what everything
+    // below was spent on, and it can change mid-session with /model.
     let mut stats = vec![Line::from(vec![
+        Span::styled("model ", dim),
+        Span::styled(
+            one_line(
+                watch.model.as_deref().unwrap_or("--"),
+                (inner.width as usize).saturating_sub(6),
+            ),
+            hi,
+        ),
+    ])];
+    stats.push(Line::from(vec![
         // The dot spins while the agent works, so the sidebar shows life too.
         Span::styled(
             if watch.working() {
@@ -1240,7 +1313,7 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, watch: &Watch, reading: &Reading,
         Span::styled(elapsed(watch).unwrap_or_else(|| "--:--".into()), hi),
         Span::styled(" · turn ", dim),
         Span::styled(watch.turn.to_string(), hi),
-    ])];
+    ]));
     let used = watch.tokens.map_or("--".to_owned(), kmg);
     let mut ctx = vec![Span::styled("ctx ", dim), Span::styled(used, hi)];
     if let (Some(window), Some(tokens)) = (watch.window, watch.tokens) {
@@ -1297,7 +1370,7 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, watch: &Watch, reading: &Reading,
     let listed = files.len().min(6) + usize::from(pending.is_some());
     let files_h = 2 + listed.max(1) as u16;
     let [stats_area, files_area, diff_area] = Layout::vertical([
-        Constraint::Length(7),
+        Constraint::Length(8),
         Constraint::Length(files_h),
         Constraint::Min(0),
     ])
@@ -2393,6 +2466,78 @@ mod tests {
     fn spark_shown(w: &Watch, mood: forge::brand::Mood) -> bool {
         let header = screen_tick(w, 0).lines().next().unwrap().to_owned();
         header.starts_with(forge::brand::spark(mood))
+    }
+
+    fn with_figures() -> Watch {
+        let mut w = watch();
+        w.apply(&EventPayload::RunStart {
+            input: "hi".into(),
+            cwd: "/w".into(),
+            provider: "meta".into(),
+            model: "muse-spark-1.3".into(),
+            context_window: Some(128_000),
+        });
+        w.apply(&EventPayload::Usage {
+            input_tokens: 12_000,
+            output_tokens: 800,
+            cache_read_tokens: Some(3_000),
+            cost_usd: Some(0.0123),
+        });
+        w
+    }
+
+    #[test]
+    fn a_wide_screen_shows_the_model_context_and_cost_in_the_sidebar() {
+        let shown = screen(&with_figures(), 120, 30);
+        let side: Vec<&str> = shown.lines().filter_map(|l| l.split('│').nth(1)).collect();
+        let side = side.join("\n");
+        for want in [
+            "model muse-spark-1.3",
+            "ctx 12.0k/128.0k",
+            "cost $0.0123",
+            "cpu ",
+            "ram ",
+        ] {
+            assert!(
+                side.contains(want),
+                "{want:?} missing from the sidebar:\n{shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_narrow_screen_keeps_the_figures_on_one_line_instead_of_losing_them() {
+        let shown = screen(&with_figures(), 90, 30);
+        let strip = shown.lines().nth(1).unwrap();
+        for want in [
+            "muse-spark-1.3",
+            "ctx 12.0k/128.0k",
+            "cost $0.0123",
+            "cpu ",
+            "ram ",
+        ] {
+            assert!(strip.contains(want), "{want:?} missing:\n{shown}");
+        }
+        // A screen narrower still drops whole figures from the right, not half of one.
+        let tight = screen(&with_figures(), 40, 30);
+        let strip = tight.lines().nth(1).unwrap();
+        assert!(
+            strip.contains("muse-spark-1.3") && strip.contains("ctx 12.0k/128.0k"),
+            "{tight}"
+        );
+        assert!(!strip.contains("ram") || strip.contains("ram "), "{tight}");
+        // With no window known, the tokens in use still show.
+        let mut w = with_figures();
+        w.window = None;
+        assert!(
+            screen(&w, 90, 30)
+                .lines()
+                .nth(1)
+                .unwrap()
+                .contains("ctx 12.0k "),
+            "{}",
+            screen(&w, 90, 30)
+        );
     }
 
     #[test]
