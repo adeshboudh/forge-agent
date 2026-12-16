@@ -260,6 +260,9 @@ impl<B: Backend, E: Fn(&str) -> Option<String>> Connections<B, E> {
     ) -> io::Result<Option<String>> {
         let verified = self.selection().verified(provider.id).unwrap_or_default();
         let listed = !models.is_empty();
+        // Image, speech and embedding models cannot run the agent: not offered,
+        // though an exact id is still accepted (see `kinds`).
+        let (models, hidden) = forge::providers::kinds::split(models);
         // Models already proven here come first, then the rest.
         let pool: Vec<String> = verified
             .iter()
@@ -272,6 +275,13 @@ impl<B: Backend, E: Fn(&str) -> Option<String>> Connections<B, E> {
         let mut shown = pool.clone();
         if !listed {
             writeln!(out, "No model list available; type the model id.")?;
+        }
+        if !hidden.is_empty() {
+            writeln!(
+                out,
+                "({} image, speech or embedding models hidden; type an exact id to use one.)",
+                hidden.len()
+            )?;
         }
         for _ in 0..ROUNDS {
             for (i, model) in shown.iter().take(SHOWN).enumerate() {
@@ -314,6 +324,7 @@ impl<B: Backend, E: Fn(&str) -> Option<String>> Connections<B, E> {
                 return Ok(Some(shown[n - 1].clone()));
             }
             if pool.iter().any(|m| m == answer)
+                || hidden.iter().any(|m| m == answer)
                 || (!listed && !answer.contains(char::is_whitespace))
             {
                 return Ok(Some(answer.to_owned()));
@@ -820,6 +831,35 @@ mod tests {
         let out = connect(&mut c, "openai", &mut input).await;
         assert!(out.contains("1) c (works here)"), "{out}");
         assert_eq!(c.selection().selected().unwrap().unwrap().model, "c");
+    }
+
+    #[tokio::test]
+    async fn image_speech_and_embedding_models_are_not_offered_but_an_exact_id_still_works() {
+        let all = [
+            "muse-spark-1.3",
+            "muse-image-1.0",
+            "sam-3.1",
+            "muse-ember-1.1",
+        ];
+        let (_home, mut c) = setup(Fake::new(&all, &["muse-spark-1.3", "sam-3.1"]));
+        let mut input = Typed::new(&["1"], &[KEY]);
+        let out = connect(&mut c, "openai", &mut input).await;
+        assert!(out.contains("1) muse-spark-1.3"), "{out}");
+        assert!(out.contains("2) muse-ember-1.1"), "{out}");
+        assert!(
+            !out.contains("muse-image-1.0") && !out.contains(") sam-3.1"),
+            "{out}"
+        );
+        assert!(
+            out.contains("2 image, speech or embedding models hidden"),
+            "{out}"
+        );
+
+        // Typing the exact id of a hidden one is still taken, then probed like any.
+        let (_home, mut c) = setup(Fake::new(&all, &["sam-3.1"]));
+        let mut input = Typed::new(&["sam-3.1"], &[KEY]);
+        connect(&mut c, "openai", &mut input).await;
+        assert_eq!(c.selection().selected().unwrap().unwrap().model, "sam-3.1");
     }
 
     #[tokio::test]

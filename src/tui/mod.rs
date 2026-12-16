@@ -1731,6 +1731,51 @@ mod tests {
     const SECRET: &str = "sk-test-0123456789abcdef";
 
     #[test]
+    fn the_picker_hides_non_text_models_and_says_so_but_an_exact_id_still_works() {
+        let rt = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let net = FakeNet {
+            models: ["gpt-a", "dall-e-3", "whisper-1", "gpt-b"]
+                .map(String::from)
+                .into(),
+            reject: false,
+            fits: true,
+        };
+        let mut app = account_app(&rt, dir.path(), net);
+        type_str(&mut app, "/connect");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        app.on_key(press(KeyCode::Down), SCREEN);
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        type_str(&mut app, SECRET);
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        settle(&mut app);
+        let shown = render(&app);
+        println!("{shown}");
+        assert!(
+            shown.contains("gpt-a") && shown.contains("gpt-b"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("dall-e-3") && !shown.contains("whisper-1"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("2 image, speech or embedding models hidden"),
+            "{shown}"
+        );
+
+        // An exact id typed is used, and still goes through the probe.
+        type_str(&mut app, "whisper-1");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        settle(&mut app);
+        let sel = forge::providers::selection::Selection::in_dir(dir.path())
+            .selected()
+            .unwrap()
+            .unwrap();
+        assert_eq!(sel.model, "whisper-1");
+    }
+
+    #[test]
     fn connect_picks_a_provider_asks_the_key_hidden_and_saves_only_a_working_model() {
         let rt = runtime();
         let dir = tempfile::tempdir().unwrap();

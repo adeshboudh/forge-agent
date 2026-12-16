@@ -452,7 +452,18 @@ impl Accounts {
             }
             (Job::Listing, Done::Models(result)) => {
                 let (all, listed, notice) = match result {
-                    Ok(models) => (models, true, None),
+                    Ok(models) => {
+                        // Image, speech and embedding models cannot run the
+                        // agent. Not offered; an exact id typed is still used.
+                        let (shown, hidden) = forge::providers::kinds::split(models);
+                        let note = (!hidden.is_empty()).then(|| {
+                            format!(
+                                "{} image, speech or embedding models hidden; type an exact id to use one",
+                                hidden.len()
+                            )
+                        });
+                        (shown, true, note)
+                    }
                     // A server with no model list still works: type the id.
                     Err(why) => (
                         Vec::new(),
