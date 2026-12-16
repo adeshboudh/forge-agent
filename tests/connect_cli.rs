@@ -1,3 +1,7 @@
+//! These drive the real program in a pseudo-terminal, with Unix-only plumbing
+//! (see tests/support/tty.rs). Not run on Windows yet.
+#![cfg(unix)]
+
 //! `/connect` in the real binary, in a real terminal, against a mock provider.
 //!
 //! Unit tests with a fake `Input` cannot show that the terminal's echo is off,

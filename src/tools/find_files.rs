@@ -115,7 +115,7 @@ fn find(args: &FindFilesArgs, ctx: &ToolContext) -> ToolOutcome {
             inside
         };
         if matcher.is_match(target) {
-            let shown = escape(&prefix.join(inside).to_string_lossy());
+            let shown = escape(&crate::platform::slashed(&prefix.join(inside)));
             listing.add(&shown, shown.clone());
         }
     }

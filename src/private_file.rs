@@ -3,8 +3,9 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
+
+use crate::platform::{create_private_dir, private_file};
 
 /// Replace `dir/name` with `bytes`.
 ///
@@ -18,17 +19,10 @@ use std::path::Path;
 /// rename drops the first's change. A lock file would fix it; nothing writes
 /// these files concurrently yet.
 pub fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
+    create_private_dir(dir)?;
     let temp = dir.join(format!("{name}.tmp{}", std::process::id()));
     let written = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
+        let mut file = private_file(OpenOptions::new().write(true).create_new(true)).open(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&temp, dir.join(name))

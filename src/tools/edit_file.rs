@@ -107,7 +107,7 @@ fn edit(args: &EditFileArgs, ctx: &ToolContext) -> ToolOutcome {
         return ToolOutcome::fail(format!("Cannot write {path}: {e}"));
     }
     ToolOutcome {
-        metadata: Some(json!({ "path": found.relative.to_string_lossy() })),
+        metadata: Some(json!({ "path": crate::platform::slashed(&found.relative) })),
         ..ToolOutcome::success(format!("Edited {path}"))
     }
 }

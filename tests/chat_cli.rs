@@ -1,3 +1,6 @@
+//! Drives the real program in a pseudo-terminal. Unix only for now.
+#![cfg(unix)]
+
 //! `forge` with no prompt, run as the real binary inside a pseudo-terminal.
 //! A terminal is the point: the loop refuses anything else, Ctrl-C is a
 //! signal only a terminal sends, and approvals are typed.

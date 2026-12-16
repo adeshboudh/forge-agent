@@ -4,11 +4,19 @@ A coding agent for your terminal, written in Rust. It explores your code, edits 
 
 ## Install
 
-Linux or macOS (Windows: use WSL). This downloads a prebuilt binary from the latest GitHub release, checks its sha256, and puts `forge` in `~/.local/bin`:
+Linux or macOS. This downloads a prebuilt binary from the latest GitHub release, checks its sha256, and puts `forge` in `~/.local/bin`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/adeshboudh/forge-agent/main/scripts/install.sh | sh
 ```
+
+Windows (PowerShell). The same, into `%LOCALAPPDATA%\Programs\forge`, which it adds to your user PATH:
+
+```powershell
+irm https://raw.githubusercontent.com/adeshboudh/forge-agent/main/scripts/install.ps1 | iex
+```
+
+On Windows the agent's shell commands run in Git Bash if Git for Windows is installed, and in PowerShell otherwise, and the model is told which.
 
 To update later, run `forge update`. It checks for a newer release and replaces the installed binary (it leaves a cargo-installed or development build alone and says so).
 

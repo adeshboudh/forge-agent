@@ -11,6 +11,7 @@ fn forge(home: &std::path::Path, url: &str, key: Option<&str>) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_forge"));
     command
         .env_clear()
+        .envs(support::os_basics())
         .env("HOME", home)
         .env("FORGE_BASE_URL", url)
         .current_dir(home);

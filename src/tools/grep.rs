@@ -191,7 +191,7 @@ fn search(args: &GrepArgs, ctx: &ToolContext) -> ToolOutcome {
                 continue;
             }
         }
-        let shown_as = escape(&from_root.to_string_lossy());
+        let shown_as = escape(&crate::platform::slashed(&from_root));
         search_file(entry.path(), &shown_as, &pattern, ctx, &mut found);
     }
     report(args, found, ctx.max_output_bytes)

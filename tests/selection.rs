@@ -1,7 +1,10 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-use forge::providers::selection::{Selected, Selection};
+#[cfg(unix)]
+use forge::providers::selection::Selected;
+use forge::providers::selection::Selection;
 
 fn store() -> (tempfile::TempDir, Selection) {
     let home = tempfile::tempdir().unwrap();
@@ -16,6 +19,7 @@ fn nothing_is_selected_until_something_is() {
     assert!(store.verified("openai").unwrap().is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_selection_persists_and_changing_it_replaces_it() {
     let (home, store) = store();

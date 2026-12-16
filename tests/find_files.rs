@@ -1,4 +1,5 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
 
@@ -109,6 +110,7 @@ async fn dotfiles_are_found_and_ignored_files_are_not() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn symlinks_are_not_followed() {
     let dir = fixture();

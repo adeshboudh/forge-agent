@@ -7,14 +7,14 @@
 
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use forge::platform::{create_private_dir, private_file};
 use forge::session::control::socket_path;
+use forge::session::ipc;
 use forge::session::store::log_path;
-use tokio::net::UnixStream;
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(25);
@@ -28,33 +28,41 @@ const POLL: Duration = Duration::from_millis(25);
 /// NAIVE: the file is never cleaned up.
 pub async fn start(sessions: &Path, id: &str, args: &[String]) -> Result<(), String> {
     let fail = |what: &str, e: std::io::Error| format!("{what}: {e}");
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(sessions)
-        .map_err(|e| fail("cannot create the sessions directory", e))?;
+    create_private_dir(sessions).map_err(|e| fail("cannot create the sessions directory", e))?;
     let err_path = sessions.join(format!("{id}.err"));
-    let err = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
+    let err = private_file(OpenOptions::new().create(true).append(true))
         .open(&err_path)
         .map_err(|e| fail("cannot open the session's error file", e))?;
 
-    let mut child = Command::new(env::current_exe().map_err(|e| fail("cannot find forge", e))?)
+    let mut command = Command::new(env::current_exe().map_err(|e| fail("cannot find forge", e))?);
+    command
         .arg("--worker")
         .arg(id)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(err)
+        .stderr(err);
+    // The worker must outlive this terminal. Unix does it in the worker, which
+    // starts a new session of its own. Windows does it here: a process with no
+    // console, in a group of its own, is not ended when the console closes.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    forge::platform::keep_std_handles_from_children();
+    // Std still gives the worker the stdio named above: it duplicates those as
+    // inheritable for the child. Only the parent's own handles are held back.
+    let mut child = command
         .spawn()
         .map_err(|e| fail("cannot start the session", e))?;
 
     let socket = socket_path(sessions, id);
     let mut waited = Duration::ZERO;
     while waited < START_TIMEOUT {
-        if UnixStream::connect(&socket).await.is_ok() {
+        if ipc::connect(&socket).await.is_ok() {
             return Ok(());
         }
         if let Ok(Some(status)) = child.try_wait() {

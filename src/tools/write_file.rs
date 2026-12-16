@@ -76,7 +76,7 @@ fn write(args: &WriteFileArgs, ctx: &ToolContext) -> ToolOutcome {
     }
     let verb = if existed { "Overwrote" } else { "Created" };
     ToolOutcome {
-        metadata: Some(json!({ "path": found.relative.to_string_lossy() })),
+        metadata: Some(json!({ "path": crate::platform::slashed(&found.relative) })),
         ..ToolOutcome::success(format!(
             "{verb} {path} ({} lines)",
             args.content.lines().count()

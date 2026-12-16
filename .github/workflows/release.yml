@@ -1,5 +1,6 @@
-# Build `forge` for each platform and attach tarballs to a GitHub release.
-# Triggered by pushing a tag like v0.1.0. scripts/install.sh downloads these.
+# Build `forge` for each platform and attach archives to a GitHub release.
+# Triggered by pushing a tag like v0.1.0. scripts/install.sh (tarballs) and
+# scripts/install.ps1 (the Windows zip) download these.
 name: release
 on:
   push:
@@ -36,8 +37,27 @@ jobs:
           name: forge-${{ matrix.target }}
           path: forge-${{ matrix.target }}.tar.gz*
 
+  build-windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo build --release --locked
+      - name: package
+        shell: pwsh
+        run: |
+          $name = "forge-x86_64-pc-windows-msvc.zip"
+          Compress-Archive -Path target/release/forge.exe -DestinationPath $name
+          $hash = (Get-FileHash -Algorithm SHA256 $name).Hash.ToLower()
+          # Same layout as sha256sum: "<hash>  <file>", no BOM.
+          [IO.File]::WriteAllText("$name.sha256", "$hash  $name`n")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: forge-x86_64-pc-windows-msvc
+          path: forge-x86_64-pc-windows-msvc.zip*
+
   publish:
-    needs: build
+    needs: [build, build-windows]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4

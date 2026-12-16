@@ -1,5 +1,6 @@
 //! How a running session is told things from outside (ARCHITECTURE.md section
-//! 12.1): a Unix socket beside its log, one JSON line per request.
+//! 12.1): a Unix socket beside its log (a named pipe on Windows, see `ipc`),
+//! one JSON line per request.
 //!
 //! No daemon. The session process listens, and `forge attach` or `forge
 //! cancel` connect. A dead session refuses the connection, so "is it alive?"
@@ -12,19 +13,17 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::SessionError;
+use super::ipc::{self, Stream};
 use super::store::check_id;
 use super::terminals::{TerminalInfo, TerminalRead, Terminals};
 use crate::agent::events::ApprovalChoice;
@@ -82,7 +81,7 @@ pub enum Reply {
 const MAX_REPLY_BYTES: u64 = 1024 * 1024;
 
 pub fn socket_path(dir: &Path, id: &str) -> PathBuf {
-    dir.join(format!("{id}.sock"))
+    ipc::endpoint(dir, id)
 }
 
 /// An answer, or somebody waiting for one.
@@ -170,13 +169,13 @@ impl Drop for ControlServer {
 }
 
 async fn handle(
-    stream: UnixStream,
+    stream: Stream,
     pending: Arc<Pending>,
     inbox: Inbox,
     terminals: Arc<OnceLock<Arc<dyn Terminals>>>,
     cancel: CancellationToken,
 ) {
-    let (reader, mut writer) = stream.into_split();
+    let (reader, mut writer) = tokio::io::split(stream);
     let mut lines = BufReader::new(reader.take(MAX_REQUEST_BYTES)).lines();
     // Bad UTF-8 ends the connection; a line that is not a request is skipped.
     while let Ok(Some(line)) = lines.next_line().await {
@@ -250,14 +249,8 @@ pub fn serve(
     check_id(id)?;
     let path = socket_path(dir, id);
     let fail = |e: std::io::Error| SessionError(format!("{}: {e}", path.display()));
-    match fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(fail(e)),
-    }
-    let listener = UnixListener::bind(&path).map_err(fail)?;
-    // The directory is private too, but a socket is a remote control.
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(fail)?;
+    ipc::remove_stale(&path).map_err(fail)?;
+    let mut listener = ipc::bind(&path).map_err(fail)?;
 
     let pending = Arc::new(Pending::default());
     let accepting = pending.clone();
@@ -268,7 +261,7 @@ pub fn serve(
     let task = tokio::spawn(async move {
         loop {
             match listener.accept().await {
-                Ok((stream, _)) => {
+                Ok(stream) => {
                     tokio::spawn(handle(
                         stream,
                         accepting.clone(),
@@ -295,20 +288,20 @@ pub fn serve(
     ))
 }
 
-async fn connect(dir: &Path, id: &str) -> Result<(UnixStream, PathBuf), SessionError> {
+async fn connect(dir: &Path, id: &str) -> Result<(Stream, PathBuf), SessionError> {
     check_id(id)?;
     let path = socket_path(dir, id);
-    match UnixStream::connect(&path).await {
+    match ipc::connect(&path).await {
         Ok(stream) => Ok((stream, path)),
         // No file, or a file nobody is listening on: the session is not there.
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+        Err(e) if ipc::is_not_listening(&e) => {
             Err(SessionError(format!("session {id} is not running")))
         }
         Err(e) => Err(SessionError(format!("{}: {e}", path.display()))),
     }
 }
 
-async fn write_request(stream: &mut UnixStream, request: &Request) -> std::io::Result<()> {
+async fn write_request(stream: &mut Stream, request: &Request) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(request).map_err(std::io::Error::other)?;
     line.push(b'\n');
     stream.write_all(&line).await?;

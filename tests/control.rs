@@ -1,16 +1,18 @@
 //! The per-session control socket (ARCHITECTURE.md section 12.1): how a
 //! detached session is approved and cancelled.
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::Path;
 use std::time::Duration;
 
 use forge::agent::events::ApprovalChoice;
 use forge::security::permissions::{ApprovalRequest, Approver};
 use forge::session::control::{Request, send, serve, socket_path};
+use forge::session::ipc;
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
-use tokio::net::UnixStream;
 use tokio_util::sync::CancellationToken;
 
 fn asked(id: &str) -> ApprovalRequest {
@@ -113,9 +115,7 @@ async fn nonsense_does_not_kill_the_server() {
         b"\xff\xfe\n",
         b"{\"op\":",
     ] {
-        let mut stream = UnixStream::connect(socket_path(dir.path(), "s1"))
-            .await
-            .unwrap();
+        let mut stream = ipc::connect(&socket_path(dir.path(), "s1")).await.unwrap();
         stream.write_all(junk).await.unwrap();
     }
     assert!(!cancel.is_cancelled(), "junk must not cancel the session");
@@ -129,6 +129,7 @@ async fn nonsense_does_not_kill_the_server() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn the_socket_is_private_and_goes_away_with_the_session() {
     let dir = tempfile::tempdir().unwrap();
@@ -147,6 +148,8 @@ async fn the_socket_is_private_and_goes_away_with_the_session() {
     );
 }
 
+// A crash leaves a socket file behind on Unix. A pipe has no file to leave.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_leftover_socket_from_a_crash_does_not_block_a_new_session() {
     let dir = tempfile::tempdir().unwrap();
@@ -161,12 +164,26 @@ async fn sending_to_a_session_that_is_not_running_says_so() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("not running"), "{error}");
+}
 
-    // A socket file with nobody behind it is the same answer, not a hang.
+// A socket file with nobody behind it is the same answer, not a hang.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dead_sockets_file_is_not_a_running_session() {
+    let dir = tempfile::tempdir().unwrap();
     std::fs::write(socket_path(dir.path(), "dead"), "").unwrap();
     let error = send(dir.path(), "dead", &Request::Cancel)
         .await
         .unwrap_err();
+    assert!(error.to_string().contains("not running"), "{error}");
+}
+
+// A pipe lives and dies with its server: nothing to find after it is dropped.
+#[tokio::test]
+async fn a_dropped_server_is_not_a_running_session() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(serve(dir.path(), "s1", CancellationToken::new()).unwrap());
+    let error = send(dir.path(), "s1", &Request::Cancel).await.unwrap_err();
     assert!(error.to_string().contains("not running"), "{error}");
 }
 

@@ -10,14 +10,13 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use rustix::process::{Pid, Signal, kill_process_group};
+use crate::platform::{self, ProcessTree, create_private_dir, private_file};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
@@ -55,9 +54,16 @@ impl TypedTool for Bash {
     }
 
     fn description(&self) -> &'static str {
-        "Run a shell command in the workspace. No stdin, no state between calls, \
-         and background processes are killed when the command ends. Long output \
-         is cut in the middle and saved to a file you can read or grep."
+        const BASE: &str = "Run a shell command in the workspace. No stdin, no state between calls, \
+             and background processes are killed when the command ends. Long output \
+             is cut in the middle and saved to a file you can read or grep.";
+        // Say which shell this is when it is not bash, so the command written
+        // is one it understands (PowerShell has no `&&`-style idioms of bash).
+        static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        TEXT.get_or_init(|| match platform::shell() {
+            platform::Shell::Bash(_) => BASE.to_owned(),
+            other => format!("{BASE} Commands run in {}, not bash.", other.name()),
+        })
     }
 
     fn risk(&self) -> ToolRisk {
@@ -94,14 +100,11 @@ pub(crate) fn is_credential(name: &OsStr) -> bool {
 
 /// Kills the command and everything it started. Killing only `bash` would leave
 /// its children running and holding the output pipe open.
-struct Group(Option<Pid>);
+struct Group(ProcessTree);
 
 impl Group {
     fn kill(&self) {
-        if let Some(pid) = self.0 {
-            // An error means the group is already gone.
-            let _ = kill_process_group(pid, Signal::KILL);
-        }
+        self.0.kill();
     }
 }
 
@@ -199,10 +202,7 @@ impl Capture {
 /// An owner-only file that did not exist before. The call id comes from the
 /// provider, so only harmless characters of it become part of the name.
 fn create_artifact(dir: &Path, call_id: &str) -> std::io::Result<(File, PathBuf)> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
+    create_private_dir(dir)?;
     let mut name: String = call_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
@@ -217,11 +217,7 @@ fn create_artifact(dir: &Path, call_id: &str) -> std::io::Result<(File, PathBuf)
             1 => dir.join(format!("{name}.log")),
             n => dir.join(format!("{name}-{n}.log")),
         };
-        let opened = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path);
+        let opened = private_file(OpenOptions::new().write(true).create_new(true)).open(&path);
         match opened {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             other => return other.map(|file| (file, path)),
@@ -238,26 +234,21 @@ enum Stopped {
 async fn run(args: BashArgs, ctx: ToolContext) -> std::io::Result<ToolOutcome> {
     // One pipe for both streams keeps errors next to the output around them.
     let (mut reader, writer) = std::io::pipe()?;
-    let mut command = Command::new("bash");
+    let shell = platform::shell();
+    let mut command = Command::new(shell.program());
     command
-        .arg("-c")
-        .arg(&args.command)
+        .args(shell.args(&args.command))
         .current_dir(&ctx.workspace_root)
         .env_clear()
         .envs(std::env::vars_os().filter(|(name, _)| !is_credential(name)))
         .stdin(Stdio::null())
         .stdout(writer.try_clone()?)
-        .stderr(writer)
-        .process_group(0);
+        .stderr(writer);
+    platform::lead_group(&mut command);
     let mut child = command.spawn()?;
     // The command object still holds the write end; the read would never end.
     drop(command);
-    let group = Group(
-        child
-            .id()
-            .and_then(|id| i32::try_from(id).ok())
-            .and_then(Pid::from_raw),
-    );
+    let group = Group(ProcessTree::of(child.id()));
 
     let (sender, mut chunks) = mpsc::channel::<Vec<u8>>(16);
     // A plain thread: a process that escaped the group can hold the pipe open

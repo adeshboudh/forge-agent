@@ -1,3 +1,7 @@
+//! NAIVE: these assume Unix shell commands and a Unix terminal. The pty tool
+//! itself builds on Windows (ConPTY), but its behaviour is not yet tested there.
+#![cfg(unix)]
+
 //! Interactive commands in a terminal (docs/notes/pty.md): started, driven,
 //! polled and closed by the model.
 

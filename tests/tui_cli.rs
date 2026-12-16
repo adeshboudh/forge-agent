@@ -1,3 +1,7 @@
+//! These drive the real program in a pseudo-terminal, with Unix-only plumbing
+//! (see tests/support/tty.rs). Not run on Windows yet.
+#![cfg(unix)]
+
 //! `forge tui`, run as the real binary in a pseudo-terminal, against a session
 //! that is really waiting on a real control socket. The unit tests draw into a
 //! buffer; this is the check that the whole thing works as a program: raw

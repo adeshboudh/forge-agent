@@ -166,6 +166,7 @@ fn session_ids_cannot_leave_the_directory() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn logs_are_private_to_the_user() {
     use std::os::unix::fs::PermissionsExt;

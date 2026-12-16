@@ -1,4 +1,5 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
@@ -61,6 +62,7 @@ fn rejects_traversal_and_outside_paths() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn rejects_symlinks_that_point_outside() {
     let (_tmp, root, outside) = fixture();
@@ -73,6 +75,7 @@ fn rejects_symlinks_that_point_outside() {
     assert_rejected("escape-hatch/planted.txt", &root, "escapes the workspace");
 }
 
+#[cfg(unix)]
 #[test]
 fn rejects_dangling_symlink_pointing_outside() {
     let (_tmp, root, outside) = fixture();
@@ -85,6 +88,7 @@ fn rejects_dangling_symlink_pointing_outside() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn rejects_symlink_loop() {
     let (_tmp, root, _) = fixture();
@@ -93,6 +97,7 @@ fn rejects_symlink_loop() {
     assert_rejected("a", &root, "too many symbolic links");
 }
 
+#[cfg(unix)]
 #[test]
 fn allows_a_symlink_that_stays_inside() {
     let (_tmp, root, _) = fixture();
@@ -146,6 +151,7 @@ fn rejects_secret_files_by_name() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_symlink_cannot_disguise_a_secret_either_way() {
     let (_tmp, root, _) = fixture();

@@ -1,6 +1,9 @@
 //! The `forge` binary. It reads configuration, wires the parts together and
 //! renders events. No agent logic here (ARCHITECTURE.md section 16).
 
+/// HOME on Unix and in Git Bash, USERPROFILE otherwise.
+const NO_HOME: &str = "neither HOME nor USERPROFILE is set";
+
 mod approval;
 mod attach;
 mod chat;
@@ -46,6 +49,7 @@ use forge::tools::read_file::ReadFile;
 use forge::tools::registry::ToolRegistry;
 use forge::tools::todo_write::TodoWrite;
 use forge::tools::write_file::WriteFile;
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -242,8 +246,8 @@ struct Startup {
 /// fallback to Meta: that would send a user's code to a provider they did
 /// not choose.
 fn startup() -> Result<Startup, String> {
-    let home = env::var_os("HOME").ok_or("HOME is not set")?;
-    let dir = Path::new(&home).join(".forge-agent");
+    let home = forge::platform::home_dir().ok_or(NO_HOME)?;
+    let dir = home.join(".forge-agent");
     let selected = Selection::in_dir(&dir)
         .selected()
         .map_err(|e| e.to_string())?;
@@ -395,8 +399,8 @@ impl<A: Accounts> Accounts for LiveAccounts<A> {
 }
 
 fn home_sessions() -> Result<PathBuf, String> {
-    let home = env::var_os("HOME").ok_or("HOME is not set")?;
-    Ok(sessions_dir(Path::new(&home)))
+    let home = forge::platform::home_dir().ok_or(NO_HOME)?;
+    Ok(sessions_dir(&home))
 }
 
 /// What the worker is run with: this command's own options, minus `--detach`.
@@ -503,8 +507,8 @@ async fn tui(worker: Vec<String>, prompt: Option<String>, session: Option<String
     // A day-old or missing price list is refreshed in the background, for the
     // next session to read: a plain GET of a public file, carrying nothing
     // about the user. `FORGE_PRICES_URL` points it elsewhere, or "off".
-    if let Some(home) = env::var_os("HOME") {
-        let dir = Path::new(&home).join(".forge-agent");
+    if let Some(home) = forge::platform::home_dir() {
+        let dir = home.join(".forge-agent");
         let url = env::var("FORGE_PRICES_URL")
             .unwrap_or_else(|_| forge::providers::pricing::SOURCE.to_owned());
         tokio::spawn(async move {
@@ -537,9 +541,9 @@ async fn tui(worker: Vec<String>, prompt: Option<String>, session: Option<String
 }
 
 fn ps() -> ExitCode {
-    let listed = env::var_os("HOME")
-        .ok_or_else(|| "HOME is not set".to_owned())
-        .and_then(|home| list(&sessions_dir(Path::new(&home))).map_err(|e| e.to_string()));
+    let listed = forge::platform::home_dir()
+        .ok_or_else(|| NO_HOME.to_owned())
+        .and_then(|home| list(&sessions_dir(&home)).map_err(|e| e.to_string()));
     match listed {
         Ok(sessions) => {
             print!("{}", render::session_table(&sessions, SystemTime::now()));
@@ -590,10 +594,12 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     registry.register(Arc::new(PtyClose::new(ptys.clone())))?;
     registry.register(Arc::new(TodoWrite))?;
 
-    let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
+    let home = forge::platform::home_dir().ok_or(NO_HOME)?;
     // The command that detached us chose the id, so it can print it.
     let id = cli.worker.clone().unwrap_or_else(new_session_id);
     let worker = cli.worker.is_some();
+    // On Windows the parent starts the worker with no console (see detach.rs).
+    #[cfg(unix)]
     if worker {
         // Leave the terminal's session, so closing the terminal does not hang
         // this process up. A fresh child is never a group leader, so this holds.
@@ -685,6 +691,7 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
             }
         });
     }
+    #[cfg(unix)]
     if worker {
         // `kill <pid>` should end the run properly, not leave it interrupted.
         let terminate = cancel.clone();

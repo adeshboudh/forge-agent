@@ -1,3 +1,8 @@
+//! NAIVE: these run the shell installer and a tar release, so they are Unix
+//! only. install.ps1 and the zip release have no automated test yet; the Windows
+//! installer is checked by hand (see HANDOFF.md).
+#![cfg(unix)]
+
 //! `forge update`, as the real binary: a mock release API says what is newest,
 //! and a local folder stands in for the GitHub release the installer fetches.
 

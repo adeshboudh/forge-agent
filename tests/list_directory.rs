@@ -1,4 +1,5 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
 
@@ -57,6 +58,7 @@ async fn lists_the_root_sorted_with_dotfiles_and_dir_marks() {
     assert_eq!(outcome.metadata.unwrap()["totalEntries"], 5);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn symlinks_are_marked_and_not_followed() {
     let dir = fixture();
@@ -67,6 +69,8 @@ async fn symlinks_are_marked_and_not_followed() {
     assert!(!list(&dir, json!({"path": "src/away"})).await.ok);
 }
 
+// Windows file names cannot contain a newline, so the case cannot arise there.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_newline_in_a_name_cannot_fake_an_entry() {
     let dir = fixture();

@@ -13,9 +13,24 @@ teaching project, the user's understanding is the deliverable), then this file.
 git fetch origin && git checkout feat/rust-core && git pull
 ```
 
-- **Needs Linux, WSL or macOS to run the tests.** The control socket is a Unix socket, the PTY tools use a real
-  pseudo-terminal, and the CPU/RAM bar reads `/proc`. On Windows use **WSL (Ubuntu) with `build-essential`**; the code
-  does not build for native Windows. (The old laptop was Windows 11 driving a WSL Ubuntu toolchain.)
+- **Runs natively on Linux, macOS and Windows** (Windows added on `feat/windows`). Everything that differs between them
+  is in two places: `src/platform.rs` (private files, killing a command's whole process tree with a job object, which
+  shell to use, terminal echo, paths shown to the model with `/`) and `src/session/ipc.rs` (a Unix socket on Unix, a
+  named pipe on Windows). Read those first.
+  - **Shell on Windows:** Git Bash if Git for Windows is installed (found from `git.exe` on PATH, then the usual install
+    folders; never `System32\bash.exe`, which is WSL), else PowerShell. The `bash` tool's description tells the model
+    which one it got.
+  - **Not done on Windows (NAIVE, labelled in code):** the PTY tools build (ConPTY) but are untested there
+    (`tests/pty.rs` is Unix only); the pty-driven CLI tests (`tui_cli`, `chat_cli`, `connect_cli`) and `update_cli` are
+    Unix only; files are private only through the profile folder's inherited ACL (no explicit ACL); the control pipe's
+    default ACL lets other local users read it; the CPU/RAM bar reads `/proc` and shows nothing; a command is in its job
+    object a moment after it starts. `install.ps1` and `forge update` were checked by hand against a local release, not in
+    CI. Windows binaries are not code-signed.
+  - **Test environment on Windows:** tests that clear the environment must pass `support::os_basics()` (SystemRoot, PATH),
+    or sockets and the shell fail.
+  - Needs a Windows terminal run by hand for: raw-mode chat, key entry with echo off (`/connect`), and `forge tui`.
+- On Linux or macOS the toolchain needs `build-essential`. On Windows you can still build in WSL (Ubuntu) if you prefer;
+  both work.
 - Rust **1.91 or newer** (`rust-version` in `Cargo.toml`, edition 2024). Install with `rustup`.
 - **Build outside `/mnt/c` if you are in WSL:** `export CARGO_TARGET_DIR=$HOME/forge-target`. Building on the Windows
   drive is very slow.

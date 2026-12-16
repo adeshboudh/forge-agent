@@ -7,11 +7,13 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use super::{EventLog, SessionError, stamp};
 use crate::agent::events::{Event, EventPayload};
+use crate::platform::{create_private_dir, private_file};
 
 fn failed(what: &str, path: &Path, error: impl std::fmt::Display) -> SessionError {
     SessionError(format!("{what} {}: {error}", path.display()))
@@ -64,11 +66,7 @@ pub fn read_events(path: &Path) -> Result<Vec<Event>, SessionError> {
 /// however it dies, which is what a "pid file" cannot promise.
 fn lock(dir: &Path, id: &str) -> Result<File, SessionError> {
     let path = lock_path(dir, id);
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
+    let file = private_file(OpenOptions::new().write(true).create(true).truncate(false))
         .open(&path)
         .map_err(|e| failed("cannot open", &path, e))?;
     file.try_lock()
@@ -90,17 +88,10 @@ impl JsonlSession {
     pub fn create(dir: &Path, id: &str) -> Result<Self, SessionError> {
         check_id(id)?;
         // Logs hold file contents and prompts: owner only.
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(|e| failed("cannot create", dir, e))?;
+        create_private_dir(dir).map_err(|e| failed("cannot create", dir, e))?;
         let lock = lock(dir, id)?;
         let path = log_path(dir, id);
-        let file = OpenOptions::new()
-            .append(true)
-            .create_new(true)
-            .mode(0o600)
+        let file = private_file(OpenOptions::new().append(true).create_new(true))
             .open(&path)
             .map_err(|e| failed("cannot create", &path, e))?;
         Ok(Self {
@@ -124,9 +115,17 @@ impl JsonlSession {
             return Err(SessionError(format!("no session {id:?}")));
         }
         let lock = lock(dir, id)?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .append(true)
+        let mut options = OpenOptions::new();
+        options.read(true);
+        // Unix: append mode, so every write lands at the end. Windows: append
+        // mode grants no right to shorten the file, and cutting a torn line
+        // needs it, so open for writing and move to the end by hand. Nothing
+        // else writes this log: the lock above is held.
+        #[cfg(unix)]
+        options.append(true);
+        #[cfg(windows)]
+        options.write(true);
+        let mut file = options
             .open(&path)
             .map_err(|e| failed("cannot open", &path, e))?;
 
@@ -139,6 +138,9 @@ impl JsonlSession {
             file.set_len(committed as u64)
                 .map_err(|e| failed("cannot repair", &path, e))?;
         }
+        #[cfg(windows)]
+        file.seek(SeekFrom::End(0))
+            .map_err(|e| failed("cannot reach the end of", &path, e))?;
         Ok(Self {
             path,
             file,

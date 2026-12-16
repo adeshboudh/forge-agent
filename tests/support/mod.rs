@@ -71,3 +71,18 @@ pub async fn serve(responses: Vec<(u16, String)>) -> Mock {
     });
     Mock { url, seen }
 }
+
+/// What a program started with an empty environment still needs to run.
+///
+/// Tests clear the environment so the host's settings cannot leak in. Unix
+/// programs run fine with nothing. On Windows a program with no `SystemRoot`
+/// cannot open a socket, and with no `PATH` the shell cannot find `touch` or
+/// `ls`. These carry no settings, only the machine's plumbing.
+#[allow(dead_code)]
+pub fn os_basics() -> Vec<(&'static str, std::ffi::OsString)> {
+    ["SystemRoot", "PATH"]
+        .into_iter()
+        .filter(|_| cfg!(windows))
+        .filter_map(|name| std::env::var_os(name).map(|value| (name, value)))
+        .collect()
+}

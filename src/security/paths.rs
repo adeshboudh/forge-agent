@@ -164,6 +164,12 @@ fn resolve_links(path: &Path) -> Result<PathBuf, String> {
         }
         // Pushing "/" replaces the whole path, which is what an absolute link means.
         resolved.push(&part);
+        // A drive prefix (`\\?\C:`) or a root has no name and is never a link.
+        // Windows refuses to read its metadata ("Incorrect function"), so a
+        // canonical Windows path would fail here before its first folder.
+        if resolved.file_name().is_none() {
+            continue;
+        }
 
         match resolved.symlink_metadata() {
             Ok(meta) if meta.file_type().is_symlink() => {

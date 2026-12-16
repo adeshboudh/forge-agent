@@ -23,12 +23,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use rustix::process::{Pid, Signal, kill_process_group};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::bash::is_credential;
 use super::tool::{ToolContext, ToolOutcome, ToolRisk, TypedTool};
+use crate::platform::{self, ProcessTree};
 use crate::session::terminals::{TerminalInfo, TerminalRead, Terminals};
 
 const MAX_TERMINALS: usize = 8;
@@ -100,7 +100,7 @@ struct Terminal {
     /// can block a write, and this runtime has one thread.
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
-    pid: Option<Pid>,
+    tree: ProcessTree,
     /// Dropping the master would hang the program up.
     _master: Mutex<Box<dyn MasterPty + Send>>,
 }
@@ -117,10 +117,7 @@ impl Terminal {
     /// Killing the group takes whatever it started too; killing only the shell
     /// would leave a build or a server running.
     fn kill(&self) {
-        if let Some(pid) = self.pid {
-            // An error means the group is already gone.
-            let _ = kill_process_group(pid, Signal::KILL);
-        }
+        self.tree.kill();
     }
 }
 
@@ -147,8 +144,9 @@ fn spawn(command: &str, cwd: &Path) -> Result<Terminal, String> {
         })
         .map_err(|e| failed("cannot open a terminal", e))?;
 
-    let mut builder = CommandBuilder::new("bash");
-    builder.args(["-c", command]);
+    let shell = platform::shell();
+    let mut builder = CommandBuilder::new(shell.program());
+    builder.args(shell.args(command));
     builder.cwd(cwd);
     // The same rule as `bash`: credentials stay out of what the model runs.
     builder.env_clear();
@@ -196,16 +194,13 @@ fn spawn(command: &str, cwd: &Path) -> Result<Terminal, String> {
         reading.lock().unwrap().eof = true;
     });
 
-    let pid = child
-        .process_id()
-        .and_then(|pid| i32::try_from(pid).ok())
-        .and_then(Pid::from_raw);
+    let tree = ProcessTree::of(child.process_id());
     Ok(Terminal {
         command: command.to_owned(),
         out,
         writer: Arc::new(Mutex::new(writer)),
         child: Mutex::new(child),
-        pid,
+        tree,
         _master: Mutex::new(pair.master),
     })
 }

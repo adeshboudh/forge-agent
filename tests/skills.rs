@@ -1,4 +1,5 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::sync::Arc;
@@ -154,6 +155,7 @@ async fn the_loaded_body_stays_within_the_limit() {
     assert!(output.contains("[truncated:"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn project_links_cannot_reach_secrets_or_leave_the_workspace() {
     let (ws, outside) = dirs();
@@ -178,6 +180,7 @@ async fn project_links_cannot_reach_secrets_or_leave_the_workspace() {
     assert_eq!(discover(ws.path(), None), []);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_refused_project_skill_does_not_hide_the_user_one() {
     let (ws, home) = dirs();
@@ -195,6 +198,7 @@ async fn a_refused_project_skill_does_not_hide_the_user_one() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn user_skill_directories_may_be_links_but_not_to_secrets() {
     let (ws, home) = dirs();
@@ -212,6 +216,7 @@ async fn user_skill_directories_may_be_links_but_not_to_secrets() {
     assert!(outcome.output.unwrap().contains("linked"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn files_swapped_after_discovery_are_checked_again() {
     let (ws, home) = dirs();

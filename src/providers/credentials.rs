@@ -16,7 +16,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -89,14 +88,7 @@ impl Credentials {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
             Err(e) => return Err(failed("cannot read", &path, e)),
         };
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(CredentialError(format!(
-                "{} is readable by other users (mode {mode:o}). Run: chmod 600 {}",
-                path.display(),
-                path.display()
-            )));
-        }
+        crate::platform::check_owner_only(&meta, &path).map_err(CredentialError)?;
         let bytes = fs::read(&path).map_err(|e| failed("cannot read", &path, e))?;
         // The parse error is withheld: serde quotes the text around the fault,
         // and that text is a key.

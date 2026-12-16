@@ -1,4 +1,5 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::sync::Arc;
 
@@ -42,6 +43,7 @@ async fn edit(dir: &TempDir, path: &str, old: &str, new: &str) -> ToolOutcome {
     call(Arc::new(EditFile), dir, args, false).await
 }
 
+#[cfg(unix)]
 async fn write(dir: &TempDir, path: &str, content: &str) -> ToolOutcome {
     let args = json!({"path": path, "content": content});
     call(Arc::new(WriteFile), dir, args, false).await
@@ -104,6 +106,7 @@ async fn edit_explains_a_line_ending_mismatch() {
     assert!(outcome.error.unwrap().contains("CRLF"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn write_creates_parents_and_replaces_keeping_permissions() {
     let dir = fixture();
@@ -126,6 +129,7 @@ async fn write_creates_parents_and_replaces_keeping_permissions() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn writes_cannot_reach_protected_places() {
     let dir = fixture();

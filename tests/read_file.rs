@@ -1,5 +1,6 @@
 use std::fs;
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 
 use forge::tools::read_file::ReadFile;
@@ -144,6 +145,8 @@ async fn failures_are_data_with_a_useful_message() {
     }
 }
 
+// Windows has no FIFOs (named pipes live in another namespace).
+#[cfg(unix)]
 #[tokio::test]
 async fn fifo_is_refused_without_blocking() {
     let dir = fixture();

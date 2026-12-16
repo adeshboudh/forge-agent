@@ -2,6 +2,7 @@
 
 pub mod control;
 pub mod follow;
+pub mod ipc;
 pub mod list;
 pub mod repair;
 pub mod state;

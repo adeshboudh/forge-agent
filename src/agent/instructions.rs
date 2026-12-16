@@ -28,9 +28,12 @@ pub fn load(workspace: &Path) -> Option<Instructions> {
     let mut paths = Vec::new();
     let mut text = String::new();
     for name in FILES {
-        let Ok(found) = resolve_in_workspace(name, workspace) else {
-            tracing::warn!(name, "project instructions refused by the path check");
-            continue;
+        let found = match resolve_in_workspace(name, workspace) {
+            Ok(found) => found,
+            Err(error) => {
+                tracing::warn!(name, %error, "project instructions refused by the path check");
+                continue;
+            }
         };
         if !found.absolute.is_file() {
             continue;

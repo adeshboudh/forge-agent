@@ -18,11 +18,13 @@ REPO="adeshboudh/forge-agent"
 
 fail() { printf 'forge install: %s\n' "$1" >&2; exit 1; }
 
-# forge needs Unix sockets, PTYs and /proc. Windows users run it inside WSL.
+# Windows has its own installer, scripts/install.ps1 (this one runs only under
+# Linux, macOS or WSL).
 case "$(uname -s)" in
   Linux)  os=unknown-linux-gnu ;;
   Darwin) os=apple-darwin ;;
-  *) fail "unsupported OS '$(uname -s)'. On Windows, run this inside WSL." ;;
+  MINGW*|MSYS*|CYGWIN*) fail "this is Windows: in PowerShell run: irm https://raw.githubusercontent.com/$REPO/main/scripts/install.ps1 | iex" ;;
+  *) fail "unsupported OS '$(uname -s)'" ;;
 esac
 case "$(uname -m)" in
   x86_64|amd64)  arch=x86_64 ;;
