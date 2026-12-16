@@ -4,6 +4,7 @@ pub mod dispatcher;
 pub mod edit_file;
 pub mod find_files;
 pub mod grep;
+mod keys;
 pub mod list_directory;
 mod listing;
 pub mod load_skill;

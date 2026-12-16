@@ -40,8 +40,8 @@ question hangs until the timeout, and the model cannot answer a program that is 
   returns at once.
 - **`portable-pty`** for spawning, as the architecture names it, instead of raw `openpty`. It also gives the child
   its own session; we kill by process group like Codex.
-- **Environment:** credentials stripped exactly as for `bash` (one shared function), plus Codex's terminal
-  variables so output is plain.
+- **Environment:** credentials stripped exactly as for `bash` (one shared function), plus Codex's pager and colour
+  variables so output is plain. `TERM` differs from Codex: see the last section.
 - **NAIVE, labelled in the code:** at most 8 live terminals, with no pruning. Terminals do not survive a
   resume: the process owns them. (Escape sequences used to be stripped by a byte state machine; see the next
   section.)
@@ -71,7 +71,24 @@ disagree.
 after it scrolled off; a prompt that gets an answer shows the echo and the answer; 200 000 lines of `seq` keep the
 end and say what was dropped; a half-received UTF-8 character is not broken.
 
-**What breaks next.** `TERM` is still `dumb`, so `vim` and `less` do not enter the alternate screen by themselves.
-Changing it needs the emulator to *answer* the questions programs ask a terminal (cursor position, device
-attributes), or they wait forever. Colours and styles are dropped, so a highlighted menu entry is invisible. The
-`forge tui` terminal strip still shows stripped bytes. A wrapped line that scrolls off exactly at a look may be split.
+**What breaks next.** Colours and styles are dropped, so a highlighted menu entry is invisible. The `forge tui`
+terminal strip still shows stripped bytes. A wrapped line that scrolls off exactly at a look may be split.
+
+## Real full-screen programs: `TERM`, answers and keys (2026-12)
+
+Decided in a grilling session before the code; the reasons are in the commit.
+
+- **`TERM=xterm-256color`.** `NO_COLOR` and the pagers stay off. Checked against real `less` and `vim` on Linux: `less`
+  shows lines 1 to 23 with its `:` prompt and the cursor at row 24; `vim` shows its empty buffer, the status line and the
+  cursor, edits a file and saves it.
+- **The terminal answers two questions.** `vt100` leaves a program's "where is the cursor" (`ESC[6n`) and "what are you"
+  (`ESC[c`) to the caller (`unhandled_csi`). We answer those two and nothing else; an unanswered optional query costs a
+  program a short wait. The answers go through the same locked writer as typing, so one never lands inside a typed
+  line, from their own thread so a program that stops reading input cannot stall the reader. They are protocol, not
+  input, so nothing logs them.
+- **`pty_write` takes `keys`.** Escape, arrows and Ctrl-C are not characters, and models write names far more reliably
+  than raw control bytes. A closed list (Enter, Tab, Esc, Backspace, Delete, arrows, Home, End, PageUp, PageDown,
+  F1 to F12, Ctrl-letter); anything else is an error before anything is typed or approved. Arrow keys follow the mode the
+  program switched on (`ESC O A` or `ESC [ A`), read from the emulator.
+- **Not done:** only the Linux pseudo-terminal was exercised; ConPTY on Windows was not. The 24 x 80 size is fixed.
+  Terminals the person watches in `forge tui` still show stripped bytes.

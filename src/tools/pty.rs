@@ -14,10 +14,13 @@
 //! `forge tui` still gets stripped bytes; moving it to the same view is its own
 //! change.
 //!
-//! NAIVE, each on purpose: at most 8 terminals, never pruned; terminals run as
-//! `TERM=dumb` (see `screen` for why); and since typing into a program is as
-//! powerful as `bash`, every `pty_write` asks, which only the OS sandbox
-//! (checkpoint 5) can relax.
+//! Terminals run as `TERM=xterm-256color`, so full-screen programs work: the
+//! emulator answers the questions such a program asks its terminal, and
+//! `pty_write` can press named keys (`keys`), which text cannot express.
+//!
+//! NAIVE, each on purpose: at most 8 terminals, never pruned; a fixed 24 x 80
+//! screen; and since typing into a program is as powerful as `bash`, every
+//! `pty_write` asks, which only the OS sandbox (checkpoint 5) can relax.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -30,6 +33,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::bash::is_credential;
+use super::keys;
 use super::screen::{COLS, Emulator, ROWS};
 use super::tool::{ToolContext, ToolOutcome, ToolRisk, TypedTool};
 use crate::platform::{self, ProcessTree};
@@ -51,10 +55,11 @@ const MAX_WAIT_MS: u64 = 30_000;
 /// Codex bounds stdin the same way.
 const MAX_TYPED_BYTES: usize = 8_000;
 
-/// Asks programs not to draw. Escape sequences are far easier to prevent than
-/// to parse, and this is what Codex CLI does.
+/// A real terminal type, because the emulator reads what programs draw. Colour
+/// and pagers stay off: the model cannot see colour, and a pager would wait for
+/// a key nobody presses.
 const TERMINAL_ENV: [(&str, &str); 8] = [
-    ("TERM", "dumb"),
+    ("TERM", "xterm-256color"),
     ("NO_COLOR", "1"),
     ("COLORTERM", ""),
     ("PAGER", "cat"),
@@ -80,16 +85,18 @@ struct Output {
 }
 
 impl Output {
-    fn push(&mut self, bytes: &[u8]) {
+    /// Returns what the terminal answers the program, if it asked something.
+    fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
         self.history.extend_from_slice(bytes);
         if self.history.len() > HISTORY_CAP {
             let excess = self.history.len() - HISTORY_CAP;
             self.history.drain(..excess);
             self.history_start += excess as u64;
         }
-        self.screen.feed(bytes);
+        let replies = self.screen.feed(bytes);
         self.fresh = true;
         self.last = Instant::now();
+        replies
     }
 }
 
@@ -181,14 +188,34 @@ fn spawn(command: &str, cwd: &Path) -> Result<Terminal, String> {
         history: Vec::new(),
         history_start: 0,
     }));
+    let writer = Arc::new(Mutex::new(writer));
     let reading = out.clone();
+    // The terminal's answers to the program ("the cursor is at row 3") are
+    // typed into it, so they use the same writer and lock as a person or the
+    // model typing: one lock means an answer never lands in the middle of a
+    // typed line. They are protocol, not input, so nothing records them.
+    let (answers, to_send) = std::sync::mpsc::channel::<Vec<u8>>();
+    let replying = writer.clone();
+    // Its own thread: a program that stops reading its input blocks this write,
+    // and the thread below must keep draining the program's output regardless.
+    std::thread::spawn(move || {
+        for bytes in to_send {
+            let mut writer = replying.lock().unwrap();
+            let _ = writer.write_all(&bytes).and_then(|()| writer.flush());
+        }
+    });
     // A plain thread: the master is a blocking file descriptor.
     std::thread::spawn(move || {
         let mut chunk = [0u8; 4096];
         loop {
             match reader.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
-                Ok(n) => reading.lock().unwrap().push(&chunk[..n]),
+                Ok(n) => {
+                    let replies = reading.lock().unwrap().push(&chunk[..n]);
+                    if !replies.is_empty() {
+                        let _ = answers.send(replies);
+                    }
+                }
             }
         }
         reading.lock().unwrap().eof = true;
@@ -198,7 +225,7 @@ fn spawn(command: &str, cwd: &Path) -> Result<Terminal, String> {
     Ok(Terminal {
         command: command.to_owned(),
         out,
-        writer: Arc::new(Mutex::new(writer)),
+        writer,
         child: Mutex::new(child),
         tree,
         _master: Mutex::new(pair.master),
@@ -567,6 +594,11 @@ pub struct PtyWriteArgs {
     /// What to type, as typed: end a line with a newline. Empty types nothing
     /// and just reads output that has arrived since. At most 8000 bytes.
     text: Option<String>,
+    /// Keys to press after the text, in order, by name: Enter, Tab, Esc,
+    /// Backspace, Delete, Up, Down, Left, Right, Home, End, PageUp, PageDown,
+    /// F1 to F12, and Ctrl-<letter> such as Ctrl-C. Use these for anything that
+    /// is not a character, such as leaving vim with ["Esc"].
+    keys: Option<Vec<String>>,
     /// How long to wait for output, in milliseconds. Defaults to 2000, at most
     /// 30000.
     wait_ms: Option<u64>,
@@ -591,8 +623,10 @@ impl TypedTool for PtyWrite {
 
     fn description(&self) -> &'static str {
         "Type into a terminal started with pty_start and return what it printed in reply. \
-         End a line with a newline. With empty text it only reads new output, which is how to \
-         wait for a slow program."
+         End a line with a newline. Press keys that are not characters (Esc, arrows, Ctrl-C) \
+         with `keys`, by name. With nothing to send it only reads new output, which is how to \
+         wait for a slow program. A full-screen program (vim, less, top) is returned as its \
+         screen as it looks now, with the cursor position."
     }
 
     fn risk(&self) -> ToolRisk {
@@ -608,6 +642,10 @@ impl TypedTool for PtyWrite {
         {
             return Err(format!("text is at most {MAX_TYPED_BYTES} bytes"));
         }
+        // An unknown key is refused before anything is typed or approved.
+        if let Some(names) = &args.keys {
+            keys::encode(names, false)?;
+        }
         check_wait(args.wait_ms)
     }
 
@@ -616,14 +654,23 @@ impl TypedTool for PtyWrite {
             Ok(terminal) => terminal,
             Err(error) => return ToolOutcome::fail(error),
         };
-        let typed = args.text.unwrap_or_default();
+        let mut typed = args.text.unwrap_or_default().into_bytes();
+        if let Some(names) = &args.keys {
+            // Arrow keys depend on a mode the program may have just switched on.
+            let application = terminal.out.lock().unwrap().screen.application_cursor();
+            match keys::encode(names, application) {
+                Ok(bytes) => typed.extend(bytes),
+                Err(error) => return ToolOutcome::fail(error),
+            }
+        }
+        if typed.len() > MAX_TYPED_BYTES {
+            return ToolOutcome::fail(format!("at most {MAX_TYPED_BYTES} bytes at once"));
+        }
         if !typed.is_empty() {
             let writer = terminal.writer.clone();
             let written = tokio::task::spawn_blocking(move || {
                 let mut writer = writer.lock().unwrap();
-                writer
-                    .write_all(typed.as_bytes())
-                    .and_then(|()| writer.flush())
+                writer.write_all(&typed).and_then(|()| writer.flush())
             })
             .await;
             // A program that has already exited cannot be typed to; its last

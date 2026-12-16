@@ -20,13 +20,17 @@
 //!   "since last time", only how it looks now: the answer is a snapshot, with
 //!   the cursor, because that is where the program is waiting.
 //!
+//! A real terminal also *answers* programs. A full-screen program asks "where
+//! is the cursor?" and "what are you?" by printing a code, then waits for the
+//! terminal to type the answer back. `feed` returns those answers; the caller
+//! writes them to the program. Only those two are answered; others (colours,
+//! version) go unanswered, which costs the program a short wait, not a hang.
+//!
 //! NAIVE, on purpose: the screen is a fixed 24 x 80 (the program is not told
 //! otherwise and cannot be resized); colours and styles are dropped, so the
-//! model cannot see which menu entry is highlighted; a line that wraps exactly
-//! as it scrolls past a `take` may be split in two; and the terminal's replies
-//! to a program's questions (cursor position, device attributes) are not sent,
-//! which is why terminals still run as `TERM=dumb`. Each is a milestone of its
-//! own, not a reason to keep the old byte-stripper.
+//! model cannot see which menu entry is highlighted; and a line that wraps
+//! exactly as it scrolls past a `take` may be split in two. Each is a
+//! milestone of its own, not a reason to keep the old byte-stripper.
 
 use std::num::NonZeroU16;
 
@@ -49,9 +53,38 @@ struct Scrolled {
     /// newline: the next row (or the screen) supplies it.
     text: String,
     dropped: usize,
+    /// What the terminal says back to the program, collected during `feed`.
+    replies: Vec<u8>,
 }
 
 impl Callbacks for Scrolled {
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        i1: Option<u8>,
+        i2: Option<u8>,
+        params: &[&[u16]],
+        c: char,
+    ) {
+        // Only the plain forms; `ESC[?6n` and the like are different questions.
+        if i1.is_some() || i2.is_some() {
+            return;
+        }
+        let first = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
+        match (c, first) {
+            // Cursor position report: where the next character would go.
+            ('n', 6) => {
+                let (row, col) = screen.cursor_position();
+                self.replies
+                    .extend(format!("\x1b[{};{}R", row + 1, col + 1).bytes());
+            }
+            // Device attributes: "a VT100 with the advanced video option", the
+            // plainest answer that still counts as an answer.
+            ('c', 0) => self.replies.extend_from_slice(b"\x1b[?1;2c"),
+            _ => {}
+        }
+    }
+
     fn on_scroll(&mut self, row: RowContents<'_>, alternate_screen: bool) {
         // A full-screen program redraws; its rows scrolling away are not output.
         if alternate_screen {
@@ -105,8 +138,17 @@ impl Emulator {
         }
     }
 
-    pub fn feed(&mut self, bytes: &[u8]) {
+    /// Process what the program printed. Returns what the terminal answers, to
+    /// be written back to the program (empty almost always).
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         self.parser.process(bytes);
+        std::mem::take(&mut self.parser.callbacks_mut().replies)
+    }
+
+    /// Whether arrow keys are to be sent in the program's own mode (`ESC O A`)
+    /// rather than the default (`ESC [ A`). `less` and `vim` switch it on.
+    pub fn application_cursor(&self) -> bool {
+        self.parser.screen().application_cursor()
     }
 
     /// Everything the model has not yet seen, and marks it seen.
@@ -287,6 +329,38 @@ mod tests {
         assert!(taken.dropped > 0, "the start was discarded");
         assert!(taken.text.len() <= 2 * KEEP + 1000, "{}", taken.text.len());
         assert!(taken.text.ends_with("200000"));
+    }
+
+    #[test]
+    fn the_terminal_answers_where_the_cursor_is() {
+        let mut term = Emulator::new();
+        // After "abc" the next character would go to row 1, column 4 (1-based).
+        assert_eq!(term.feed(b"abc\x1b[6n"), b"\x1b[1;4R");
+        assert_eq!(term.feed(b"\r\n\r\nxy\x1b[6n"), b"\x1b[3;3R");
+        // Asked in two pieces, answered once the question is complete.
+        assert_eq!(term.feed(b"\x1b["), b"");
+        assert_eq!(term.feed(b"6n"), b"\x1b[3;3R");
+    }
+
+    #[test]
+    fn the_terminal_says_what_it_is_and_ignores_questions_it_was_not_asked_to_answer() {
+        let mut term = Emulator::new();
+        assert_eq!(term.feed(b"\x1b[c"), b"\x1b[?1;2c");
+        assert_eq!(term.feed(b"\x1b[0c"), b"\x1b[?1;2c");
+        // Secondary attributes, the `?` forms and a status request: not answered.
+        assert_eq!(term.feed(b"\x1b[>c\x1b[?6n\x1b[5n\x1b[>q"), b"");
+        // Ordinary output answers nothing.
+        assert_eq!(term.feed(b"hello\r\n"), b"");
+    }
+
+    #[test]
+    fn arrow_keys_follow_the_mode_the_program_asked_for() {
+        let mut term = Emulator::new();
+        assert!(!term.application_cursor());
+        term.feed(b"\x1b[?1h");
+        assert!(term.application_cursor());
+        term.feed(b"\x1b[?1l");
+        assert!(!term.application_cursor());
     }
 
     #[test]

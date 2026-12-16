@@ -31,3 +31,10 @@ The forge agent attached to a space.
 
 **Sub-agent**
 Another agent program (such as Claude Code or Codex) running in a pane that the main agent started and gave a task. Forge does not govern what it does inside its pane.
+
+**Terminal**
+A program the agent started that behaves as if someone ran it at a keyboard and screen: it can ask questions, redraw, or run until stopped. The agent reads its screen and types into it. A person watching the session sees the same terminal. Not a pane: that term is parked with the workspace design.
+_Avoid_: pane, pty (in prose; `pty_start` and the other tool names keep the word)
+
+**Terminal log**
+The plain text a terminal has finished printing, kept so the agent can search it after it has scrolled out of view. It holds finished lines only, not the part of the screen still changing, and not a full-screen program's picture. It lasts no longer than the session that started the terminal, and only recent output is kept: older output is dropped.

@@ -67,6 +67,15 @@ impl Rig {
             .await
     }
 
+    async fn press(&self, id: u32, text: &str, keys: &[&str], wait_ms: u64) -> ToolOutcome {
+        let tool = Arc::new(PtyWrite::new(self.ptys.clone()));
+        self.run(
+            tool,
+            json!({"id": id, "text": text, "keys": keys, "wait_ms": wait_ms}),
+        )
+        .await
+    }
+
     async fn close(&self, id: u32) -> ToolOutcome {
         let tool = Arc::new(PtyClose::new(self.ptys.clone()));
         self.run(tool, json!({"id": id})).await
@@ -107,8 +116,8 @@ async fn the_command_really_has_a_terminal() {
     let out = shown(&rig.start("tty; echo term=$TERM", 5_000).await);
     assert!(out.contains("/dev/pts/"), "{out}");
     assert!(
-        out.contains("term=dumb"),
-        "programs are asked not to draw: {out}"
+        out.contains("term=xterm-256color"),
+        "a real terminal type, so full-screen programs work: {out}"
     );
 }
 
@@ -302,6 +311,91 @@ async fn a_full_screen_program_comes_back_as_a_snapshot_with_its_cursor() {
         again.contains("> item one"),
         "still the screen when asked again: {again:?}"
     );
+}
+
+#[tokio::test]
+async fn a_program_that_asks_where_the_cursor_is_gets_an_answer() {
+    let rig = Rig::new();
+    // Raw mode, so the answer reaches `read` without waiting for a newline.
+    let out = shown(
+        &rig.start(
+            r#"stty raw -echo; printf 'ab\033[6n'; IFS='[;' read -r -d R -t 3 _ row col; stty sane; echo "row=$row col=$col""#,
+            6_000,
+        )
+        .await,
+    );
+    assert!(out.contains("row=1 col=3"), "{out:?}");
+}
+
+#[tokio::test]
+async fn text_then_keys_are_typed_and_ctrl_d_ends_the_program() {
+    let rig = Rig::new();
+    let id = id_of(&shown(&rig.start("cat", 500).await));
+    let echoed = shown(&rig.press(id, "hello", &["Enter"], 1_000).await);
+    assert!(echoed.contains("hello"), "{echoed:?}");
+    let ended = shown(&rig.press(id, "", &["Ctrl-D"], 2_000).await);
+    assert!(ended.contains("exited with code 0"), "{ended:?}");
+}
+
+#[tokio::test]
+async fn an_unknown_key_is_refused_before_anything_is_typed() {
+    let rig = Rig::new();
+    let id = id_of(&shown(&rig.start("cat", 500).await));
+    let refused = rig.press(id, "should not appear", &["Hyper"], 500).await;
+    assert!(!refused.ok, "{refused:?}");
+    let message = format!("{refused:?}");
+    assert!(
+        message.contains("unknown key") && message.contains("PageDown"),
+        "{message}"
+    );
+    // Nothing was typed: closing it shows no echo of the text.
+    let after = shown(&rig.write(id, "", 500).await);
+    assert!(!after.contains("should not appear"), "{after:?}");
+}
+
+#[tokio::test]
+async fn less_is_a_screen_you_can_scroll_and_leave() {
+    let rig = Rig::new();
+    let first = shown(&rig.start("seq 1 100 | less", 4_000).await);
+    assert!(
+        first.contains("a full-screen program is running"),
+        "{first}"
+    );
+    assert!(
+        first.contains("\n23\n") || first.contains("\n23"),
+        "{first}"
+    );
+    assert!(
+        !first.contains("\n40"),
+        "line 40 is not on the first screen: {first}"
+    );
+    let id = id_of(&first);
+    let later = shown(&rig.press(id, "", &["PageDown"], 1_500).await);
+    assert!(
+        later.contains("\n40") || later.contains("\n30"),
+        "scrolled: {later}"
+    );
+    let gone = shown(&rig.press(id, "q", &[], 3_000).await);
+    assert!(gone.contains("exited with code 0"), "{gone}");
+}
+
+#[tokio::test]
+async fn vim_can_edit_and_save_a_file() {
+    let rig = Rig::new();
+    let first = shown(&rig.start("vim -u NONE -N -n notes.txt", 5_000).await);
+    assert!(
+        first.contains("a full-screen program is running"),
+        "{first}"
+    );
+    let id = id_of(&first);
+    shown(
+        &rig.press(id, "ihello from the model", &["Esc"], 1_500)
+            .await,
+    );
+    let done = shown(&rig.press(id, ":wq", &["Enter"], 3_000).await);
+    assert!(done.contains("exited with code 0"), "{done}");
+    let saved = std::fs::read_to_string(rig.dir.path().join("notes.txt")).unwrap();
+    assert_eq!(saved.trim_end(), "hello from the model");
 }
 
 #[tokio::test]
