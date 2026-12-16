@@ -93,6 +93,8 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr h, uint m, S
             Write-Host "added $dir to your PATH. Open a new terminal to use forge."
         }
     } finally { $key.Close() }
+    # ASCII on purpose: a script has no way to know the console can draw more.
+    Write-Host "`n \`n  \    *`n  /`n /    ___   forge`n"
     Write-Host 'next: run `forge`, then type /connect to add a provider key.'
 } finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp

@@ -1,4 +1,5 @@
-# forge
+<p align="center"><img src="docs/brand/lockup.svg" alt="forge" width="360"></p>
+
 
 A coding agent for your terminal, written in Rust. It explores your code, edits it, runs commands and tests, and asks before anything that changes your machine.
 

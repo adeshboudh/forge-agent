@@ -74,4 +74,5 @@ case ":$PATH:" in
   *":$dir:"*) ;;
   *) printf 'note: %s is not on your PATH. Add this to your shell profile:\n  export PATH="%s:$PATH"\n' "$dir" "$dir" ;;
 esac
+printf '\n \\\n  \\    *\n  /\n /    ___   forge\n\n'
 printf 'next: run `forge`, then type /connect to add a provider key.\n'

@@ -418,10 +418,13 @@ impl App {
             ..r
         };
         frame.render_widget(
-            Paragraph::new(Span::styled(
-                "forge",
-                Style::new().fg(amber).add_modifier(Modifier::BOLD),
-            ))
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    forge::brand::spark(forge::brand::Mood::Ready),
+                    Style::new().fg(Color::Rgb(0xff, 0xb3, 0x47)),
+                ),
+                Span::styled("forge", Style::new().fg(amber).add_modifier(Modifier::BOLD)),
+            ]))
             .alignment(Alignment::Center),
             title,
         );

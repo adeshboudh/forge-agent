@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Spark, the forge mascot">
+  <title>Spark, the forge mascot</title>
+  <path fill="#ffe9c7" d="M128 16l22 82 82 22-82 22-22 82-22-82-82-22 82-22z"/>
+  <path fill="#ffb347" d="M128 56l12 60 60 12-60 12-12 60-12-60-60-12 60-12z" opacity=".55"/>
+  <ellipse cx="108" cy="124" rx="7" ry="10" fill="#16181f"/>
+  <ellipse cx="148" cy="124" rx="7" ry="10" fill="#16181f"/>
+  <circle cx="110" cy="120" r="2.6" fill="#fff"/>
+  <circle cx="150" cy="120" r="2.6" fill="#fff"/>
+</svg>

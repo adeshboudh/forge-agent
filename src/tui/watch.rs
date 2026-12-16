@@ -14,6 +14,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use forge::agent::events::{ApprovalChoice, EventPayload, StopReason};
+use forge::brand::{Mood, spark};
 use forge::session::SessionError;
 use forge::session::follow::Follower;
 use forge::session::state::SessionState;
@@ -52,6 +53,8 @@ const SIDEBAR_MIN_SCREEN: u16 = 100;
 const ALLOW_GUARD: Duration = Duration::from_millis(500);
 
 const AMBER: Color = Color::Rgb(0xf0, 0xa0, 0x4b);
+/// The logo's spark colour (docs/brand/BRAND.md).
+const GLOW: Color = Color::Rgb(0xff, 0xb3, 0x47);
 const BLUE: Color = Color::Rgb(0x7f, 0xb0, 0xd6);
 const GREEN: Color = Color::Rgb(0x8f, 0xbf, 0x7f);
 const RED: Color = Color::Rgb(0xe0, 0x6c, 0x5a);
@@ -1143,7 +1146,7 @@ pub fn draw(
 ) {
     let reading = look.reading;
     let [header, main] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
-    draw_header(frame, header, watch, look.level);
+    draw_header(frame, header, watch, look.level, look.tick);
     let side_w = watch.sidebar_width(main.width);
     let [left, side] =
         Layout::horizontal([Constraint::Min(0), Constraint::Length(side_w)]).areas(main);
@@ -1484,9 +1487,22 @@ fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch) {
     frame.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
 }
 
-fn draw_header(frame: &mut Frame, area: Rect, watch: &Watch, level: Level) {
+fn draw_header(frame: &mut Frame, area: Rect, watch: &Watch, level: Level, tick: u64) {
     let dim = Style::new().fg(DIM);
+    // Spark shows the state at a glance, before any words.
+    let mood = if !watch.asking.is_empty() {
+        Mood::Asking
+    } else if matches!(watch.ended, Some(reason) if reason != StopReason::FinalResponse)
+        || matches!(watch.state, Some(SessionState::Failed))
+    {
+        Mood::Failed
+    } else if watch.working() {
+        Mood::Working(tick)
+    } else {
+        Mood::Ready
+    };
     let left = Line::from(vec![
+        Span::styled(spark(mood), Style::new().fg(GLOW)),
         Span::styled("forge", Style::new().fg(AMBER).add_modifier(Modifier::BOLD)),
         Span::styled("  session ", dim),
         Span::raw(one_line(&watch.id, 40)),
@@ -2369,6 +2385,41 @@ mod tests {
         result(&mut w, "c1", true);
         let done = screen_tick(&w, 0);
         assert!(done.contains("✓") && !done.contains(SPINNER[0]), "{done}");
+    }
+
+    /// The header's first characters: Spark in whichever character set this
+    /// machine uses. The tests compare against `brand::spark` so they hold in a
+    /// UTF-8 terminal and in a plain one alike.
+    fn spark_shown(w: &Watch, mood: forge::brand::Mood) -> bool {
+        let header = screen_tick(w, 0).lines().next().unwrap().to_owned();
+        header.starts_with(forge::brand::spark(mood))
+    }
+
+    #[test]
+    fn spark_in_the_header_shows_what_the_agent_is_doing() {
+        use forge::brand::Mood;
+        // Nothing running and nothing asked: ready.
+        let mut w = watch();
+        w.state = Some(SessionState::Completed);
+        assert!(spark_shown(&w, Mood::Ready), "{}", screen_tick(&w, 0));
+
+        // Running: it twinkles, so two ticks apart it is a different star.
+        w.state = Some(SessionState::Running);
+        assert!(spark_shown(&w, Mood::Working(0)));
+        let (a, b) = (
+            forge::brand::spark(Mood::Working(0)),
+            forge::brand::spark(Mood::Working(4)),
+        );
+        assert_ne!(a, b);
+
+        // A question is open: asking, even though the session is "running".
+        require(&mut w, "c1", json!({"command": "ls"}));
+        assert!(spark_shown(&w, Mood::Asking), "{}", screen_tick(&w, 0));
+
+        // A run that ended badly.
+        let mut w = watch();
+        w.ended = Some(StopReason::Error);
+        assert!(spark_shown(&w, Mood::Failed), "{}", screen_tick(&w, 0));
     }
 
     fn screen_tick(w: &Watch, tick: u64) -> String {

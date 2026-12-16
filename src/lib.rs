@@ -1,6 +1,7 @@
 //! forge: a coding-agent harness. See `docs/ARCHITECTURE.md`.
 
 pub mod agent;
+pub mod brand;
 pub mod platform;
 pub mod private_file;
 pub mod providers;

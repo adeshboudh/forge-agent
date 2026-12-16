@@ -7,6 +7,14 @@ transcripts live under `~/.claude` on the old machine), so this file and `docs/n
 **Read first, in order:** `AGENTS.md` (what this is, the rules), `CLAUDE.md` (how the assistant must behave: this is a
 teaching project, the user's understanding is the deliverable), then this file.
 
+## 0. Brand
+
+The identity is in `docs/brand/` (read `BRAND.md`): a prompt chevron, a spark and an ingot cursor; the mascot is **Spark**.
+In code it is `src/brand.rs`: Spark's four moods (ready, working, asking, failed) as header glyphs, and a plain-ASCII twin
+of every mark because the stars are Unicode, not ASCII. `FORGE_ASCII=1` forces ASCII, `=0` forces Unicode; otherwise it is
+guessed from `TERM`, the locale and, on Windows, whether the terminal is a modern one. The guess is NAIVE (env vars, not a
+terminal query). Applied: the `forge tui` watch header and home screen, the installers, the README. Not yet: `forge --version`.
+
 ## 1. Set up
 
 ```

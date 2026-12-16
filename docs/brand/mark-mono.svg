@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="forge">
+  <title>forge (one colour)</title>
+  <path d="M62 54l92 74-92 74" fill="none" stroke="currentColor" stroke-width="38" stroke-linejoin="miter" stroke-miterlimit="10"/>
+  <path fill="currentColor" d="M200 76l8 28 28 8-28 8-8 28-8-28-28-8 28-8z"/>
+  <path fill="currentColor" d="M150 190h70l-8 26h-54z"/>
+</svg>
