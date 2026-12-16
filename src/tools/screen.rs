@@ -160,6 +160,13 @@ impl Emulator {
         std::mem::take(&mut self.parser.callbacks_mut().log_text)
     }
 
+    /// The screen as it is now, trailing blank rows dropped, for a person
+    /// watching. Unlike `take` it consumes nothing. A full-screen program shows
+    /// as the picture it has drawn, which is the point of watching it.
+    pub fn view(&self) -> String {
+        lines_of(&self.parser.screen().contents()).join("\n")
+    }
+
     /// What is on the screen now, as lines: what a terminal that has ended
     /// leaves behind. Empty for a full-screen program, whose screen is a
     /// picture and not output.

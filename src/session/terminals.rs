@@ -41,25 +41,28 @@ pub struct TerminalInfo {
     pub running: bool,
 }
 
-/// Output since an offset. Offsets count bytes the terminal has ever printed,
-/// so a viewer asks "from where I stopped" and any number of viewers can read
-/// without taking anything from the model.
+/// What a terminal looks like now. A snapshot, not a stream: a viewer asks
+/// again and replaces what it drew, so one that stops for a while has nothing
+/// to catch up on and nothing to get out of step (an earlier version sent
+/// bytes by offset and had to tell a viewer it had missed some).
+///
+/// Only the screen: 24 rows, as the model's own reading sees it. Output that
+/// has scrolled off is in the terminal's log, which is for searching.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalRead {
-    pub text: String,
-    /// Where to ask from next time.
-    pub next: u64,
-    /// The viewer fell behind and the terminal's history no longer reaches
-    /// back to where it asked: some output is missing before `text`.
-    pub lost: bool,
+    pub screen: String,
     pub running: bool,
     pub exit: Option<u32>,
+    /// Why nothing is being logged, if that is so: the disk is full, say. A
+    /// person watching should know before the model needs the log.
+    #[serde(default)]
+    pub log_trouble: Option<String>,
 }
 
 pub trait Terminals: Send + Sync {
     fn list(&self) -> Vec<TerminalInfo>;
     /// `None` when there is no such terminal.
-    fn read(&self, id: u32, from: u64) -> Option<TerminalRead>;
+    fn read(&self, id: u32) -> Option<TerminalRead>;
 
     /// A person types into a terminal. Blocking, so a caller on an async
     /// runtime must not call it on a runtime thread: a program that is not

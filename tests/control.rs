@@ -203,13 +203,12 @@ impl Terminals for One {
             running: true,
         }]
     }
-    fn read(&self, id: u32, from: u64) -> Option<TerminalRead> {
+    fn read(&self, id: u32) -> Option<TerminalRead> {
         (id == 1).then(|| TerminalRead {
-            text: format!("from {from}"),
-            next: from + 7,
-            lost: false,
+            screen: "on screen".into(),
             running: true,
             exit: None,
+            log_trouble: Some("disk full".into()),
         })
     }
 }
@@ -228,32 +227,23 @@ async fn a_viewer_gets_an_answer_about_the_terminals() {
     };
     assert_eq!(list[0].command, "make");
 
-    let read = within(ask(
-        dir.path(),
-        "s1",
-        &Request::ReadTerminal { id: 1, from: 40 },
-    ))
-    .await
-    .unwrap();
+    let read = within(ask(dir.path(), "s1", &Request::ReadTerminal { id: 1 }))
+        .await
+        .unwrap();
     assert_eq!(
         read,
         Reply::Read {
             read: Some(TerminalRead {
-                text: "from 40".into(),
-                next: 47,
-                lost: false,
+                screen: "on screen".into(),
                 running: true,
-                exit: None
+                exit: None,
+                log_trouble: Some("disk full".into()),
             })
         }
     );
-    let missing = within(ask(
-        dir.path(),
-        "s1",
-        &Request::ReadTerminal { id: 9, from: 0 },
-    ))
-    .await
-    .unwrap();
+    let missing = within(ask(dir.path(), "s1", &Request::ReadTerminal { id: 9 }))
+        .await
+        .unwrap();
     assert_eq!(missing, Reply::Read { read: None });
 }
 
@@ -288,7 +278,7 @@ impl Terminals for Records {
     fn list(&self) -> Vec<TerminalInfo> {
         vec![]
     }
-    fn read(&self, _: u32, _: u64) -> Option<TerminalRead> {
+    fn read(&self, _: u32) -> Option<TerminalRead> {
         None
     }
     fn write(&self, id: u32, text: &str) -> Result<(), String> {

@@ -42,10 +42,6 @@ use crate::platform::{self, ProcessTree};
 use crate::session::terminals::{TerminalInfo, TerminalRead, Terminals};
 
 const MAX_TERMINALS: usize = 8;
-/// What a viewer can still read back. Unlike what the model takes it is never
-/// consumed, so watching cannot cost the model any output. NAIVE: a fixed ring
-/// of the last 64 KiB, so a viewer that stops for long enough misses some.
-const HISTORY_CAP: usize = 64 * 1024;
 /// A call returns once output has arrived and then been quiet this long: the
 /// program is waiting for us, and waiting out the deadline would be pointless.
 const SETTLE: Duration = Duration::from_millis(150);
@@ -81,21 +77,12 @@ struct Output {
     /// The program closed its end: nothing more will come.
     eof: bool,
     last: Instant,
-    /// A copy for viewers, and the number of bytes that came before it.
-    history: Vec<u8>,
-    history_start: u64,
 }
 
 impl Output {
     /// Returns what the terminal answers the program (if it asked something),
     /// and the lines that finished scrolling, for the log.
     fn push(&mut self, bytes: &[u8]) -> (Vec<u8>, String) {
-        self.history.extend_from_slice(bytes);
-        if self.history.len() > HISTORY_CAP {
-            let excess = self.history.len() - HISTORY_CAP;
-            self.history.drain(..excess);
-            self.history_start += excess as u64;
-        }
         let replies = self.screen.feed(bytes);
         self.fresh = true;
         self.last = Instant::now();
@@ -114,17 +101,29 @@ struct Terminal {
     /// Everything it has finished printing, kept for searching (`termlog`).
     /// `None` when there is nowhere to keep it or it could not be made.
     log: Option<Arc<Mutex<TerminalLog>>>,
-    /// Why there is no log, said to the model once.
-    log_problem: Mutex<Option<String>>,
+    /// Why there is no log, if it could not be made.
+    log_problem: Option<String>,
     /// The model has been told where the log is.
     announced: AtomicBool,
-    /// ...and that it stopped, if it did.
+    /// ...and that there is none, or it stopped. Said once: the person
+    /// watching is told for as long as it is true (`log_trouble`).
     told_failure: AtomicBool,
     /// Dropping the master would hang the program up.
     _master: Mutex<Box<dyn MasterPty + Send>>,
 }
 
 impl Terminal {
+    /// Why this terminal's log is not being kept, if it is not: it could not
+    /// be made, or stopped being written. Both the model (once) and the person
+    /// watching (all the while) are told.
+    fn log_trouble(&self) -> Option<String> {
+        if let Some(problem) = &self.log_problem {
+            return Some(problem.clone());
+        }
+        let log = self.log.as_ref()?.lock().unwrap();
+        log.failure().map(str::to_owned)
+    }
+
     fn exit_code(&self) -> Option<u32> {
         match self.child.lock().unwrap().try_wait() {
             Ok(Some(status)) => Some(status.exit_code()),
@@ -198,8 +197,6 @@ fn spawn(command: &str, cwd: &Path, log_dir: Option<&Path>) -> Result<Terminal, 
         fresh: false,
         eof: false,
         last: Instant::now(),
-        history: Vec::new(),
-        history_start: 0,
     }));
     let writer = Arc::new(Mutex::new(writer));
     let reading = out.clone();
@@ -260,7 +257,7 @@ fn spawn(command: &str, cwd: &Path, log_dir: Option<&Path>) -> Result<Terminal, 
         child: Mutex::new(child),
         tree,
         log,
-        log_problem: Mutex::new(log_problem),
+        log_problem,
         announced: AtomicBool::new(false),
         told_failure: AtomicBool::new(false),
         _master: Mutex::new(pair.master),
@@ -356,22 +353,17 @@ impl Terminals for Ptys {
         found
     }
 
-    fn read(&self, id: u32, from: u64) -> Option<TerminalRead> {
+    fn read(&self, id: u32) -> Option<TerminalRead> {
         let terminal = self.registry.lock().unwrap().live.get(&id).cloned()?;
         let exit = terminal.exit_code();
-        let out = terminal.out.lock().unwrap();
-        let end = out.history_start + out.history.len() as u64;
-        let lost = from < out.history_start;
-        let from = from.clamp(out.history_start, end);
-        let bytes = &out.history[(from - out.history_start) as usize..];
-        // A read that ends in the middle of a character waits for the rest.
-        let whole = complete_prefix(bytes);
+        // The screen as it is, from the same emulator the model reads. Looking
+        // takes nothing from it, so any number of viewers may.
+        let screen = terminal.out.lock().unwrap().screen.view();
         Some(TerminalRead {
-            text: clean(&bytes[..whole]),
-            next: from + whole as u64,
-            lost,
+            screen,
             running: exit.is_none(),
             exit,
+            log_trouble: terminal.log_trouble(),
         })
     }
 
@@ -405,17 +397,6 @@ impl Ptys {
     }
 }
 
-/// How many leading bytes end on a character boundary.
-fn complete_prefix(bytes: &[u8]) -> usize {
-    match std::str::from_utf8(bytes) {
-        Ok(_) => bytes.len(),
-        // `None` means the text is cut short at the end, not corrupt: wait.
-        Err(e) if e.error_len().is_none() => e.valid_up_to(),
-        // Corrupt in the middle: let `clean` replace it and move on.
-        Err(_) => bytes.len(),
-    }
-}
-
 impl Drop for Ptys {
     fn drop(&mut self) {
         let registry = self.registry.lock().unwrap();
@@ -427,56 +408,6 @@ impl Drop for Ptys {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
-}
-
-/// Drop escape sequences and normalize line ends. Lossy by design: see the
-/// module notes.
-fn clean(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\u{1b}' => match chars.peek().copied() {
-                // CSI: parameters, then a final byte in @ to ~.
-                Some('[') => {
-                    chars.next();
-                    for c in chars.by_ref() {
-                        if ('\u{40}'..='\u{7e}').contains(&c) {
-                            break;
-                        }
-                    }
-                }
-                // OSC (a window title, say): ends at BEL or ESC \.
-                Some(']') => {
-                    chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\u{7}' {
-                            break;
-                        }
-                        if c == '\u{1b}' {
-                            chars.next_if_eq(&'\\');
-                            break;
-                        }
-                    }
-                }
-                Some(_) => {
-                    chars.next();
-                }
-                None => {}
-            },
-            // A terminal ends a line with CR LF; a CR alone is a redraw.
-            '\r' => {
-                if chars.peek() != Some(&'\n') {
-                    out.push('\n');
-                }
-            }
-            '\n' | '\t' => out.push(c),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// The end of `text`, which is what a terminal's reader wants, within `max`
@@ -567,14 +498,11 @@ async fn collect(terminal: &Terminal, wait: Duration, ctx: &ToolContext) -> Coll
 /// (the rest is in there), and once if no log is being kept. Silence otherwise:
 /// it is not worth tokens on every call.
 fn log_note(terminal: &Terminal, cut: bool) -> Option<String> {
-    if let Some(problem) = terminal.log_problem.lock().unwrap().take() {
-        return Some(format!("no log is being kept for this terminal: {problem}"));
+    if let Some(problem) = terminal.log_trouble() {
+        return (!terminal.told_failure.swap(true, Ordering::Relaxed))
+            .then(|| format!("no log is being kept for this terminal: {problem}"));
     }
     let log = terminal.log.as_ref()?.lock().unwrap();
-    if let Some(why) = log.failure() {
-        return (!terminal.told_failure.swap(true, Ordering::Relaxed))
-            .then(|| format!("the log of this terminal stopped being written: {why}"));
-    }
     let first = !terminal.announced.swap(true, Ordering::Relaxed);
     (first || cut).then(|| {
         format!(
@@ -838,21 +766,5 @@ impl TypedTool for PtyClose {
             }
             None => ToolOutcome::fail(format!("no terminal {}", args.id)),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::complete_prefix;
-
-    #[test]
-    fn a_read_never_ends_in_the_middle_of_a_character() {
-        let e_acute = "é".as_bytes();
-        assert_eq!(e_acute.len(), 2);
-        assert_eq!(complete_prefix(b"ab"), 2);
-        assert_eq!(complete_prefix(&[b'a', e_acute[0]]), 1, "wait for the rest");
-        assert_eq!(complete_prefix(e_acute), 2);
-        // Bytes that can never become a character are not worth waiting for.
-        assert_eq!(complete_prefix(&[b'a', 0xff, b'b']), 3);
     }
 }

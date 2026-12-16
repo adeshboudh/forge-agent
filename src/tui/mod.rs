@@ -282,8 +282,8 @@ impl App {
                 return;
             }
         }
-        for (terminal, from) in watch.terminal_cursors() {
-            match ask_one(Request::ReadTerminal { id: terminal, from }) {
+        for terminal in watch.terminal_ids() {
+            match ask_one(Request::ReadTerminal { id: terminal }) {
                 Ok(Ok(Reply::Read { read })) => watch.terminal_read(terminal, read),
                 _ => {
                     self.next_terms = Instant::now() + TERMS_BACKOFF;
@@ -1245,17 +1245,12 @@ mod tests {
                 running: true,
             }]
         }
-        fn read(&self, _: u32, from: u64) -> Option<forge::session::terminals::TerminalRead> {
+        fn read(&self, _: u32) -> Option<forge::session::terminals::TerminalRead> {
             Some(forge::session::terminals::TerminalRead {
-                text: if from == 0 {
-                    "compiling\n".into()
-                } else {
-                    String::new()
-                },
-                next: 10,
-                lost: false,
+                screen: "compiling".into(),
                 running: true,
                 exit: None,
+                log_trouble: None,
             })
         }
     }
@@ -1307,13 +1302,12 @@ mod tests {
                 running: true,
             }]
         }
-        fn read(&self, _: u32, _: u64) -> Option<forge::session::terminals::TerminalRead> {
+        fn read(&self, _: u32) -> Option<forge::session::terminals::TerminalRead> {
             Some(forge::session::terminals::TerminalRead {
-                text: String::new(),
-                next: 0,
-                lost: false,
+                screen: String::new(),
                 running: true,
                 exit: None,
+                log_trouble: None,
             })
         }
         fn write(&self, id: u32, text: &str) -> Result<(), String> {

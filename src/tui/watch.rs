@@ -138,18 +138,17 @@ pub enum Action {
 
 /// Rows the terminal strip takes, border included.
 const TERM_ROWS: u16 = 8;
-/// What the pane keeps of one terminal's output. The session keeps more.
-const TERM_KEEP: usize = 16 * 1024;
 
-/// One of the session's terminals, as last seen. The text arrives in pieces,
-/// each asked for from `next`.
+/// One of the session's terminals, as last seen: the whole screen, replaced by
+/// each reading, so there is nothing here to get out of step.
 struct TermView {
     id: u32,
     command: String,
     running: bool,
     exit: Option<u32>,
-    next: u64,
-    text: String,
+    screen: String,
+    /// Why its log is not being kept, shown for as long as that is so.
+    log_trouble: Option<String>,
 }
 
 /// A message longer than this cannot be typed. The socket takes 64 KiB a request.
@@ -445,8 +444,8 @@ impl Watch {
                     command: String::new(),
                     running: true,
                     exit: None,
-                    next: 0,
-                    text: String::new(),
+                    screen: String::new(),
+                    log_trouble: None,
                 },
             };
             view.command = info.command;
@@ -461,9 +460,9 @@ impl Watch {
         }
     }
 
-    /// Where to read each terminal from.
-    pub fn terminal_cursors(&self) -> Vec<(u32, u64)> {
-        self.terms.iter().map(|t| (t.id, t.next)).collect()
+    /// The terminals to read.
+    pub fn terminal_ids(&self) -> Vec<u32> {
+        self.terms.iter().map(|t| t.id).collect()
     }
 
     /// What a read of terminal `id` returned. `None`: it is gone.
@@ -478,20 +477,10 @@ impl Watch {
             return;
         };
         let term = &mut self.terms[i];
-        if read.lost {
-            term.text.push_str("[... output missed ...]\n");
-        }
-        term.text.push_str(&read.text);
-        if term.text.len() > TERM_KEEP {
-            let mut cut = term.text.len() - TERM_KEEP;
-            while !term.text.is_char_boundary(cut) {
-                cut += 1;
-            }
-            term.text.drain(..cut);
-        }
-        term.next = read.next;
+        term.screen = read.screen;
         term.running = read.running;
         term.exit = read.exit;
+        term.log_trouble = read.log_trouble;
     }
 
     /// Keys while typing into a terminal. `None` means "not mine": scrolling,
@@ -500,8 +489,9 @@ impl Watch {
     /// NAIVE, on purpose: a line at a time. Enter sends the line and its
     /// newline as one request. Sending each key would use a separate socket
     /// connection per key, which can arrive out of order (`ls` as `sl`); a
-    /// persistent ordered stream would fix that, and is not built. Full-screen
-    /// programs do not work in these terminals anyway (`TERM=dumb`).
+    /// persistent ordered stream would fix that, and is not built. So a person
+    /// cannot drive a full-screen program from here yet, though they can watch
+    /// one; the model can (`pty_write` takes named keys).
     fn on_terminal_key(&mut self, key: KeyEvent) -> Option<Action> {
         let id = self.typing_to?;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -1546,17 +1536,22 @@ fn draw_terminal(frame: &mut Frame, area: Rect, watch: &Watch) {
     let inner = block.inner(area);
     // Program output is untrusted on a screen that interprets escapes, the
     // same as model text.
-    let mut lines: Vec<&str> = term.text.split('\n').collect();
-    if lines.last().is_some_and(|l| l.is_empty()) {
-        lines.pop();
-    }
-    let shown: Vec<Line> = lines
+    let lines: Vec<&str> = term.screen.split('\n').collect();
+    // The last row is for a notice, when there is one: the model is told in
+    // its own reply, and the person should not find out only when a search
+    // comes up empty. A row and not the title, which is too narrow for a reason.
+    let room = (inner.height as usize).saturating_sub(usize::from(term.log_trouble.is_some()));
+    let mut shown: Vec<Line> = lines
         .iter()
         .rev()
-        .take(inner.height as usize)
+        .take(room)
         .rev()
         .map(|l| Line::from(one_line(l, 400)))
         .collect();
+    if let Some(why) = &term.log_trouble {
+        let notice = format!("no log is being kept: {}", one_line(why, 200));
+        shown.push(Line::styled(notice, Style::new().fg(AMBER)));
+    }
     frame.render_widget(Paragraph::new(shown).block(block), area);
 }
 
@@ -2107,13 +2102,12 @@ mod tests {
         }
     }
 
-    fn read(text: &str, next: u64) -> Option<TerminalRead> {
+    fn read(screen: &str) -> Option<TerminalRead> {
         Some(TerminalRead {
-            text: text.into(),
-            next,
-            lost: false,
+            screen: screen.into(),
             running: true,
             exit: None,
+            log_trouble: None,
         })
     }
 
@@ -2122,22 +2116,22 @@ mod tests {
         let mut w = watch();
         assert!(!screen(&w, 100, 30).contains("pty"));
         w.terminals_listed(vec![info(1, "npm test")]);
-        w.terminal_read(1, read("PASS a.test\nFAIL b.test\n", 24));
+        w.terminal_read(1, read("PASS a.test\nFAIL b.test"));
         let shown = screen(&w, 100, 30);
         assert!(shown.contains("pty 1 · running · npm test"), "{shown}");
         assert!(shown.contains("FAIL b.test"), "{shown}");
-        assert_eq!(w.terminal_cursors(), [(1, 24)], "the next read starts here");
-        // New output is appended to what is there.
-        w.terminal_read(1, read("PASS c.test\n", 36));
-        assert!(screen(&w, 100, 30).contains("PASS c.test"));
-        assert!(screen(&w, 100, 30).contains("FAIL b.test"));
+        // Each reading is the whole screen, and replaces the one before it.
+        w.terminal_read(1, read("PASS c.test"));
+        let shown = screen(&w, 100, 30);
+        assert!(shown.contains("PASS c.test"), "{shown}");
+        assert!(!shown.contains("FAIL b.test"), "{shown}");
     }
 
     #[test]
     fn tab_cycles_terminals_and_f2_gives_one_the_whole_pane() {
         let mut w = watch();
         w.terminals_listed(vec![info(1, "one"), info(2, "two")]);
-        w.terminal_read(2, read("from-two\n", 9));
+        w.terminal_read(2, read("from-two"));
         assert!(screen(&w, 100, 30).contains("pty 1"));
         w.on_key(press(KeyCode::Tab), SCREEN);
         let shown = screen(&w, 100, 30);
@@ -2165,7 +2159,7 @@ mod tests {
         w.terminals_listed(vec![info(1, "one"), info(2, "two")]);
         w.on_key(press(KeyCode::F(2)), SCREEN);
         w.terminal_read(2, None);
-        assert_eq!(w.terminal_cursors().len(), 1);
+        assert_eq!(w.terminal_ids(), [1]);
         w.terminals_listed(vec![]);
         assert!(!w.has_terminals());
         w.push(Tone::Agent, "TRANSCRIPT-ROW");
@@ -2176,36 +2170,46 @@ mod tests {
     }
 
     #[test]
-    fn missed_output_is_marked_and_old_output_is_dropped_from_the_front() {
+    fn the_strip_shows_the_newest_rows_of_the_screen_and_says_when_the_log_is_off() {
         let mut w = watch();
         w.terminals_listed(vec![info(1, "chatty")]);
+        let many: Vec<String> = (1..=24).map(|n| format!("row {n:02}")).collect();
+        w.terminal_read(1, read(&many.join("\n")));
+        let shown = screen(&w, 100, 30);
+        assert!(
+            shown.contains("row 24") && !shown.contains("row 01"),
+            "{shown}"
+        );
+        assert!(!shown.contains("no log"), "nothing to say yet: {shown}");
+
         w.terminal_read(
             1,
             Some(TerminalRead {
-                text: "after-the-gap\n".into(),
-                next: 99,
-                lost: true,
+                screen: "row 24".into(),
                 running: true,
                 exit: None,
+                log_trouble: Some("No space left on device".into()),
             }),
         );
         let shown = screen(&w, 100, 30);
         assert!(
-            shown.contains("output missed") && shown.contains("after-the-gap"),
+            shown.contains("no log is being kept: No space left"),
             "{shown}"
         );
-
-        let long = "x".repeat(TERM_KEEP);
-        w.terminal_read(1, read(&format!("{long}\nthe-end\n"), 200));
-        assert!(w.terms[0].text.len() <= TERM_KEEP);
-        assert!(w.terms[0].text.ends_with("the-end\n"), "the newest is kept");
+        assert!(
+            shown.contains("row 24"),
+            "the screen is still there: {shown}"
+        );
+        // It is true for as long as it is true, and stops being said when it stops.
+        w.terminal_read(1, read("row 24"));
+        assert!(!screen(&w, 100, 30).contains("no log"));
     }
 
     #[test]
     fn a_program_cannot_inject_terminal_control_sequences_through_its_output() {
         let mut w = watch();
         w.terminals_listed(vec![info(1, "evil")]);
-        w.terminal_read(1, read("\u{1b}[2Jhi\u{202e}\n", 5));
+        w.terminal_read(1, read("\u{1b}[2Jhi\u{202e}"));
         let shown = screen(&w, 100, 30);
         assert!(shown.contains("hi"));
         assert!(!shown.contains('\u{1b}') && !shown.contains('\u{202e}'));

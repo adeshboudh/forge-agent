@@ -116,3 +116,31 @@ rejected options are in `docs/adr/0002`.
   removal) fails the test meant to catch it.
 - **Not done:** the person watching in `forge tui` is not yet told when a log stops (the next piece). On Windows the
   logs are written and cleaned the same way, but only the unit tests ran there, not a real terminal.
+
+## The viewer reads the same screen (2026-12)
+
+`forge tui`'s terminal strip used to be fed raw bytes by offset, stripped of escapes by a `clean()` function: a 64 KiB
+byte ring in the session, `next`/`lost` in every reply, and a viewer that had to be told when it had missed some. All of
+that existed to let a second process re-read a byte stream, and none of it could draw a program that moves the cursor.
+
+Now `ReadTerminal { id }` answers with the emulator's screen (`TerminalRead { screen, running, exit, log_trouble }`) and
+the viewer replaces what it drew. A snapshot has no position to lose, so the ring, the offsets, `lost`, `clean()` and
+`complete_prefix` are gone, and a viewer that stops for a minute has nothing to catch up on. The strip shows the newest
+rows of the screen; zoom shows the whole screen (24 rows). It does not scroll back: what has scrolled off is in the
+terminal's log, which is for searching, and a pager in the pane would be a different feature.
+
+- **Rejected: a second emulator in the viewer process, fed raw bytes.** It would draw identically, but it needs the byte
+  ring back, needs the viewer to know when it missed bytes (its screen would then be wrong, silently), and ships raw
+  program output over the socket. The snapshot is about 2 KB a poll at 100 ms.
+- **The disk-full notice.** `log_trouble` is `None` while the log works. When it could not be made or stopped being
+  written, the strip's last row says `no log is being kept: <reason>` (amber; the title is too narrow to hold a reason) for as long as that is true. The model hears it once, in its own
+  reply; the person sees it all the while, because they are not reading replies. `#[serde(default)]`, so an older
+  session that does not send it reads as "fine".
+- **A wire change.** `ReadTerminal` lost its `from`, so a `forge tui` and a session from different versions will not
+  agree on terminals until both are updated (the rest of the viewer keeps working: a failed read just backs off).
+- **Checked on Linux with real terminals:** `seq 1 200` shows at most 24 rows and the start has scrolled off; a program
+  that clears the screen and draws at row 5, column 10 shows as that picture; a log that cannot be made, and one whose
+  folder is deleted mid-run, both reach the viewer as `log_trouble`; blanking `view()` fails five tests, and reporting no
+  trouble fails the two log ones.
+- **Still not done:** a person cannot press keys into a full-screen program from the pane (the pane types a line at a
+  time); the model can, through `pty_write`'s `keys`.

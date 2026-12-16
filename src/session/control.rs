@@ -49,8 +49,8 @@ pub enum Request {
     Say { text: String },
     /// The live terminals. Answered with `Reply::Terminals`.
     Terminals,
-    /// Output of one terminal from a byte offset. Answered with `Reply::Read`.
-    ReadTerminal { id: u32, from: u64 },
+    /// What one terminal looks like now. Answered with `Reply::Read`.
+    ReadTerminal { id: u32 },
     /// A person types into a terminal, without the approval the model's
     /// `pty_write` needs. Answered with `Reply::Typed` only after the write
     /// has happened, so a client that waits for it keeps its lines in order.
@@ -200,8 +200,8 @@ async fn handle(
             ) => {
                 let shared = terminals.get().cloned();
                 let reply = match request {
-                    Request::ReadTerminal { id, from } => Reply::Read {
-                        read: shared.and_then(|t| t.read(id, from)),
+                    Request::ReadTerminal { id } => Reply::Read {
+                        read: shared.and_then(|t| t.read(id)),
                     },
                     Request::Type { id, text } => Reply::Typed {
                         error: type_into(shared, id, text).await,

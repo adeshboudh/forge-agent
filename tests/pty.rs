@@ -667,17 +667,16 @@ async fn a_viewer_reads_a_terminal_without_taking_anything_from_the_model() {
     // A viewer sees both lines once the second has been printed...
     let mut seen = String::new();
     eventually(|| {
-        seen = rig.ptys.read(id, 0).unwrap().text;
+        seen = rig.ptys.read(id).unwrap().screen;
         seen.contains("two")
     })
     .await;
     assert!(seen.contains("one") && seen.contains("two"), "{seen:?}");
 
-    // ...a second viewer asking from the start sees the same...
-    assert_eq!(rig.ptys.read(id, 0).unwrap().text, seen);
-    // ...asking from where the first stopped sees nothing new...
-    let read = rig.ptys.read(id, 0).unwrap();
-    assert_eq!(rig.ptys.read(id, read.next).unwrap().text, "");
+    // ...a second viewer, and the first looking again, see the same: a look
+    // takes nothing, because each is a snapshot and not a share of a stream...
+    assert_eq!(rig.ptys.read(id).unwrap().screen, seen);
+    assert_eq!(rig.ptys.read(id).unwrap().screen, seen);
 
     // ...and the model still gets the line it had not read yet.
     let polled = shown(&rig.write(id, "", 1_000).await);
@@ -688,35 +687,93 @@ async fn a_viewer_reads_a_terminal_without_taking_anything_from_the_model() {
 async fn a_finished_terminal_is_listed_as_exited_with_its_code() {
     let rig = Rig::new();
     let id = id_of(&shown(&rig.start("sleep 0.3; exit 3", 50).await));
-    eventually(|| rig.ptys.read(id, 0).unwrap().exit == Some(3)).await;
+    eventually(|| rig.ptys.read(id).unwrap().exit == Some(3)).await;
     assert!(!rig.ptys.list()[0].running);
-    assert!(!rig.ptys.read(id, 0).unwrap().running);
+    assert!(!rig.ptys.read(id).unwrap().running);
 }
 
 #[tokio::test]
-async fn a_viewer_that_falls_behind_is_told_it_missed_something() {
+async fn a_viewer_sees_the_screen_as_it_is_not_everything_that_scrolled_by() {
     let rig = Rig::new();
-    // About 100 KiB, past the 64 KiB a viewer can read back.
-    let id = id_of(&shown(
-        &rig.start("yes xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx | head -c 100000; echo the-end; sleep 30", 3_000)
-            .await,
-    ));
-    let mut read = rig.ptys.read(id, 0).unwrap();
+    let id = id_of(&shown(&rig.start("seq 1 200; sleep 30", 3_000).await));
+    let mut screen = String::new();
     eventually(|| {
-        read = rig.ptys.read(id, 0).unwrap();
-        read.text.contains("the-end")
+        screen = rig.ptys.read(id).unwrap().screen;
+        screen.contains("200")
     })
     .await;
-    assert!(read.lost, "the start is gone");
-    assert!(read.text.len() <= 65 * 1024);
-    // Asking again from where it stopped is not "lost".
-    assert!(!rig.ptys.read(id, read.next).unwrap().lost);
+    let rows = screen.lines().count();
+    assert!(rows <= 24, "{rows} rows: one screen, like a real terminal");
+    assert!(
+        !screen.contains("\n1\n"),
+        "the start has scrolled off: {screen}"
+    );
+    // What scrolled off is in the log, for searching.
+}
+
+#[tokio::test]
+async fn a_viewer_sees_a_full_screen_program_as_the_picture_it_drew() {
+    let rig = Rig::new();
+    // Clear the screen, draw at a position: only an emulator gets this right.
+    let id = id_of(&shown(
+        &rig.start(
+            "printf 'junk\\n\\033[2J\\033[5;10HDRAWN HERE\\033[1;1HTOP'; sleep 30",
+            1_000,
+        )
+        .await,
+    ));
+    let mut screen = String::new();
+    eventually(|| {
+        screen = rig.ptys.read(id).unwrap().screen;
+        screen.contains("DRAWN HERE")
+    })
+    .await;
+    let rows: Vec<&str> = screen.lines().collect();
+    assert_eq!(rows[0], "TOP", "{screen:?}");
+    assert_eq!(
+        rows[4], "         DRAWN HERE",
+        "row 5, column 10: {screen:?}"
+    );
+    assert!(!screen.contains("junk"), "cleared: {screen:?}");
+}
+
+#[tokio::test]
+async fn a_viewer_is_told_a_log_could_not_be_made() {
+    let rig = Rig::logged();
+    // A file where the artifacts folder should be: nothing can be created.
+    std::fs::write(rig.artifacts().unwrap(), "in the way").unwrap();
+    let id = id_of(&shown(&rig.start("sleep 30", 300).await));
+    let trouble = rig.ptys.read(id).unwrap().log_trouble;
+    assert!(trouble.is_some_and(|t| !t.is_empty()));
+}
+
+#[tokio::test]
+async fn a_viewer_is_told_when_the_log_stops_being_written_and_not_before() {
+    let rig = Rig::logged();
+    let out = shown(
+        &rig.start("bash -c 'seq 1 5; read go; seq 1 100; sleep 30'", 1_000)
+            .await,
+    );
+    let id = id_of(&out);
+    assert_eq!(rig.ptys.read(id).unwrap().log_trouble, None, "{out}");
+    // The disk goes away under the terminal: its log folder is deleted.
+    std::fs::remove_dir_all(log_dir(&out)).unwrap();
+    rig.write(id, "go\n", 500).await;
+    let mut trouble = None;
+    eventually(|| {
+        trouble = rig.ptys.read(id).unwrap().log_trouble;
+        trouble.is_some()
+    })
+    .await;
+    assert!(trouble.is_some_and(|t| !t.is_empty()));
+    // The terminal itself carries on.
+    assert!(rig.ptys.read(id).unwrap().running);
 }
 
 #[tokio::test]
 async fn there_is_nothing_to_read_from_a_terminal_that_does_not_exist() {
     let rig = Rig::new();
-    assert!(rig.ptys.read(9, 0).is_none());
+    assert!(rig.ptys.read(9).is_none());
     assert!(rig.ptys.list().is_empty());
 }
 
@@ -724,7 +781,7 @@ async fn there_is_nothing_to_read_from_a_terminal_that_does_not_exist() {
 
 /// What a viewer has read of a terminal so far.
 fn everything(rig: &Rig, id: u32) -> String {
-    rig.ptys.read(id, 0).unwrap().text
+    rig.ptys.read(id).unwrap().screen
 }
 
 #[tokio::test]
@@ -741,8 +798,11 @@ async fn what_a_person_types_reaches_the_program() {
 
 #[tokio::test]
 async fn the_model_and_a_person_can_both_type_and_neither_line_is_torn() {
-    let rig = Rig::new();
-    let id = id_of(&shown(&rig.start("cat", 200).await));
+    // Logged, because 30 lines and their echoes are more than a screen: what
+    // scrolled off is in the log, the rest is on the screen.
+    let rig = Rig::logged();
+    let started = shown(&rig.start("cat", 200).await);
+    let (id, logs) = (id_of(&started), log_dir(&started));
     for i in 0..15 {
         let ptys = rig.ptys.clone();
         let person =
@@ -753,9 +813,17 @@ async fn the_model_and_a_person_can_both_type_and_neither_line_is_torn() {
         person.unwrap().unwrap();
         assert!(model.ok);
     }
-    eventually(|| everything(&rig, id).contains("HUMAN-LINE-14")).await;
-    eventually(|| everything(&rig, id).contains("MODEL-LINE-14")).await;
-    let seen = everything(&rig, id);
+    let everything_so_far = || {
+        let mut text = String::new();
+        for entry in std::fs::read_dir(&logs).into_iter().flatten().flatten() {
+            text.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
+        }
+        text.push('\n');
+        text + &self::everything(&rig, id)
+    };
+    eventually(|| everything_so_far().contains("MODEL-LINE-14")).await;
+    eventually(|| everything_so_far().contains("HUMAN-LINE-14")).await;
+    let seen = everything_so_far();
     for line in seen.lines() {
         assert!(
             !(line.contains("HUMAN") && line.contains("MODEL")),
@@ -788,6 +856,6 @@ async fn typing_to_nothing_or_too_much_is_an_error_not_a_hang() {
     );
 
     // Once the program has ended there is nobody to type to.
-    eventually(|| !rig.ptys.read(id, 0).unwrap().running).await;
+    eventually(|| !rig.ptys.read(id).unwrap().running).await;
     assert!(rig.ptys.write(id, "hi\n").unwrap_err().contains("exited"));
 }

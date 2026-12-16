@@ -184,17 +184,12 @@ impl forge::session::terminals::Terminals for Compiling {
             running: true,
         }]
     }
-    fn read(&self, _: u32, from: u64) -> Option<forge::session::terminals::TerminalRead> {
+    fn read(&self, _: u32) -> Option<forge::session::terminals::TerminalRead> {
         Some(forge::session::terminals::TerminalRead {
-            text: if from == 0 {
-                "Compiling-forge\n".into()
-            } else {
-                String::new()
-            },
-            next: 16,
-            lost: false,
+            screen: "Compiling-forge".into(),
             running: true,
             exit: None,
+            log_trouble: None,
         })
     }
 }
@@ -227,13 +222,12 @@ impl forge::session::terminals::Terminals for Records {
             running: true,
         }]
     }
-    fn read(&self, _: u32, _: u64) -> Option<forge::session::terminals::TerminalRead> {
+    fn read(&self, _: u32) -> Option<forge::session::terminals::TerminalRead> {
         Some(forge::session::terminals::TerminalRead {
-            text: String::new(),
-            next: 0,
-            lost: false,
+            screen: String::new(),
             running: true,
             exit: None,
+            log_trouble: None,
         })
     }
     fn write(&self, _: u32, text: &str) -> Result<(), String> {
