@@ -1,5 +1,7 @@
 # Glossary
 
+> **Parked (2026-12-16).** The terms below (server, space, tab, pane) belong to the workspace design, which is set aside (ADR 0001). The code lives at the tag `parked/workspace-tui`; `feat/rust-core` does not use these terms yet.
+
 **Server**
 The one long-lived forge process per user. It owns every space, shell and agent. Closing the terminal does not stop it.
 

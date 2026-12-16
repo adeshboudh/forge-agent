@@ -1,6 +1,8 @@
 ---
-status: accepted
+status: parked
 ---
+
+> **Parked (2026-12-16).** The terminal multiplexer and its server were set aside to focus on the agent and its TUI (`forge tui`). The code is kept at the tag `parked/workspace-tui`. The decision below is not rejected, only not being built: `feat/rust-core` still uses one worker process and socket per session. Reopen it if the workspace work resumes.
 
 # One per-user server hosts every space, shell and agent loop
 

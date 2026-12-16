@@ -1,5 +1,7 @@
 # Spec: forge workspace, one screen with spaces, tabs and panes
 
+> **Parked (2026-12-16).** Not being built. The workspace, spaces, tabs and panes were implemented on `feat/workspace` (tag `parked/workspace-tui`) and then set aside to focus on the agent and its TUI. `feat/rust-core` has the single-agent `forge tui` instead. See ADR 0001, also parked.
+
 Status: approved. Nothing is built. Vocabulary is in `GLOSSARY.md`; the process decision is `docs/adr/0001-one-server-hosts-everything.md`.
 
 ## Problem Statement
