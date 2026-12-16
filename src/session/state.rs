@@ -25,7 +25,7 @@ pub enum SessionState {
 ///
 /// NAIVE: a writer that opens during the probe is wrongly told the session is
 /// in use. The window is microseconds; a per-session socket replaces this.
-fn is_held(dir: &Path, id: &str) -> Result<bool, SessionError> {
+pub(super) fn is_held(dir: &Path, id: &str) -> Result<bool, SessionError> {
     let path = lock_path(dir, id);
     let file = match File::open(&path) {
         Ok(file) => file,

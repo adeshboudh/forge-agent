@@ -80,7 +80,10 @@ pub fn is_secret(relative: &Path) -> bool {
 }
 
 /// Resolve a path that is about to be read. Besides the workspace, this
-/// session's own saved command output is readable.
+/// session's own artifacts folder is readable: saved command output, and the
+/// logs of its terminals. A folder inside it may be named too (so one `grep`
+/// can search every segment of a terminal's log), nothing else outside the
+/// workspace may, and nothing here is writable (see `resolve_for_write`).
 pub fn resolve_for_read(
     input: &str,
     workspace_root: &Path,
@@ -92,7 +95,7 @@ pub fn resolve_for_read(
         && let Some(Ok(dir)) = artifacts_dir.map(Path::canonicalize)
         && let Ok(file) = requested.canonicalize()
         && file.starts_with(&dir)
-        && file.is_file()
+        && (file.is_file() || file.is_dir())
     {
         return Ok(Resolved {
             absolute: file.clone(),

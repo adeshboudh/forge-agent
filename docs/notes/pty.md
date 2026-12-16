@@ -92,3 +92,27 @@ Decided in a grilling session before the code; the reasons are in the commit.
   program switched on (`ESC O A` or `ESC [ A`), read from the emulator.
 - **Not done:** only the Linux pseudo-terminal was exercised; ConPTY on Windows was not. The 24 x 80 size is fixed.
   Terminals the person watches in `forge tui` still show stripped bytes.
+
+## The terminal log (2026-12)
+
+The model sees at most 20 000 bytes a call, so the start of a long build was lost. Each terminal now writes its
+finished lines to `<session>/artifacts/terminals/<id>/NNNN.log`; the reply names the folder (on the first call, and
+whenever it cut the output) and `grep` or `read_file` search it. Decided in a grilling session; the reasons and the
+rejected options are in `docs/adr/0002`.
+
+- **Reuse, found by reading the code.** The plan was a new read-only exception in `security/paths.rs`. It already
+  existed: bash saves long output under `artifacts/` and `resolve_for_read` lets `grep` and `read_file` read it. The
+  change is one condition (a folder inside it may be named).
+- **Whole lines, no raw bytes.** The emulator hands each finished row over a second time (its own copy, so the log
+  does not depend on when the model looks). Plain text, wrapped lines joined, no colour. A full-screen program's screen
+  is not logged. At the end of a terminal's life the screen it left is added.
+- **Segments.** 25 MiB or an hour, deleted at 12 hours since their newest line, 50 MiB total. The clock is passed in, so
+  the tests move it forward 13 hours instead of waiting. No timer: it sweeps when a segment closes and when the model
+  looks.
+- **Checked on Linux with real terminals:** `seq 1 200000` is cut to its end for the model, and `grep '^123456$'` over
+  the log folder finds the line the model never saw; a finished command's log is still searchable; the logs are gone
+  when the session ends; a crashed run's leftovers are cleared; an unwritable log is reported once and the terminal
+  carries on. Each of four mutations (stop writing, forbid folders, skip the clean-up, skip the end-of-session
+  removal) fails the test meant to catch it.
+- **Not done:** the person watching in `forge tui` is not yet told when a log stops (the next piece). On Windows the
+  logs are written and cleaned the same way, but only the unit tests ran there, not a real terminal.

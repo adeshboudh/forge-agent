@@ -635,6 +635,8 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     if !worker {
         eprintln!("session: {id}");
     }
+    // What a crashed session's terminals printed is not needed any more.
+    forge::session::terminals::purge_dead_logs(&sessions);
 
     let instructions = instructions::load(&workspace);
     // Only a fallback: the board names the model once something is connected.

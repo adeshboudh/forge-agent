@@ -12,6 +12,7 @@ pub mod pty;
 pub mod read_file;
 pub mod registry;
 mod screen;
+mod termlog;
 pub mod todo_write;
 pub mod tool;
 mod walk;

@@ -8,7 +8,31 @@
 //! Live only, never in the log: output is a view of something that happened,
 //! like a streaming delta, and the model's own tool result is the durable copy.
 
+use std::fs;
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
+
+use super::state::is_held;
+
+/// Delete the terminal logs of sessions whose process is gone. A session that
+/// ends normally removes its own; one that crashed leaves them, and this runs
+/// whenever a session starts, so they do not pile up. A session whose lock is
+/// held (or cannot be checked) is alive for this purpose and is left alone.
+pub fn purge_dead_logs(sessions: &Path) {
+    let Ok(entries) = fs::read_dir(sessions) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let logs = entry.path().join("artifacts").join("terminals");
+        let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if logs.is_dir() && matches!(is_held(sessions, &id), Ok(false)) {
+            let _ = fs::remove_dir_all(&logs);
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalInfo {

@@ -5,11 +5,13 @@
 //! Interactive commands in a terminal (docs/notes/pty.md): started, driven,
 //! polled and closed by the model.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use forge::tools::grep::Grep;
 use forge::tools::pty::{PtyClose, PtyStart, PtyWrite, Ptys};
+use forge::tools::read_file::ReadFile;
 use forge::tools::tool::{Tool, ToolContext, ToolOutcome, ToolRisk};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -18,6 +20,9 @@ use tokio_util::sync::CancellationToken;
 struct Rig {
     dir: TempDir,
     ptys: Arc<Ptys>,
+    /// A session folder beside the workspace, as in a real run, so that
+    /// reading a log needs the artifacts exception and not the workspace.
+    session: Option<TempDir>,
 }
 
 impl Rig {
@@ -25,7 +30,20 @@ impl Rig {
         Self {
             dir: tempfile::tempdir().unwrap(),
             ptys: Arc::new(Ptys::default()),
+            session: None,
         }
+    }
+
+    /// A rig whose terminals keep logs.
+    fn logged() -> Self {
+        Self {
+            session: Some(tempfile::tempdir().unwrap()),
+            ..Self::new()
+        }
+    }
+
+    fn artifacts(&self) -> Option<PathBuf> {
+        self.session.as_ref().map(|s| s.path().join("artifacts"))
     }
 
     fn ctx(&self, cancel: CancellationToken) -> ToolContext {
@@ -35,7 +53,7 @@ impl Rig {
             cancel,
             max_output_bytes: 20_000,
             call_id: "c1".into(),
-            artifacts_dir: None,
+            artifacts_dir: self.artifacts(),
         }
     }
 
@@ -396,6 +414,155 @@ async fn vim_can_edit_and_save_a_file() {
     assert!(done.contains("exited with code 0"), "{done}");
     let saved = std::fs::read_to_string(rig.dir.path().join("notes.txt")).unwrap();
     assert_eq!(saved.trim_end(), "hello from the model");
+}
+
+/// The folder named on the `log:` line of a result.
+fn log_dir(out: &str) -> PathBuf {
+    let line = out
+        .lines()
+        .find_map(|l| l.strip_prefix("log: "))
+        .unwrap_or_else(|| panic!("no log line in {out:?}"));
+    PathBuf::from(line.split(" (").next().unwrap())
+}
+
+/// Grep the log until the line is there: the terminal writes it from another
+/// thread, a moment after the call that returned.
+async fn grep_until_found(rig: &Rig, pattern: &str, path: &Path) -> String {
+    for _ in 0..100 {
+        let outcome = rig
+            .run(
+                Arc::new(Grep),
+                json!({"pattern": pattern, "path": path.to_str().unwrap()}),
+            )
+            .await;
+        let text = outcome.output.clone().unwrap_or_default();
+        if outcome.ok && !text.starts_with("No matches") {
+            return text;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{pattern} never reached the log");
+}
+
+#[tokio::test]
+async fn output_past_what_the_model_saw_is_in_the_log_and_grep_finds_it() {
+    let rig = Rig::logged();
+    let out = shown(&rig.start("seq 1 200000", 20_000).await);
+    assert!(out.contains("omitted"), "the model was shown only the end");
+    assert!(
+        !out.contains("\n123456\n"),
+        "line 123456 was cut from what it saw"
+    );
+    let dir = log_dir(&out);
+    assert!(dir.starts_with(rig.artifacts().unwrap()), "{dir:?}");
+    // The session folder is outside the workspace, so this is the exception at work.
+    assert!(!dir.starts_with(rig.dir.path()));
+    let found = grep_until_found(&rig, "^123456$", &dir).await;
+    assert!(found.contains("123456"), "{found}");
+}
+
+#[tokio::test]
+async fn a_segment_can_be_read_with_read_file_too() {
+    let rig = Rig::logged();
+    let out = shown(&rig.start("echo first; echo second", 5_000).await);
+    let dir = log_dir(&out);
+    let mut text = String::new();
+    eventually(|| {
+        let segment = std::fs::read_dir(&dir)
+            .ok()
+            .and_then(|mut d| d.next())
+            .and_then(Result::ok);
+        text = segment
+            .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default())
+            .unwrap_or_default();
+        text.contains("second")
+    })
+    .await;
+    assert_eq!(text, "first\nsecond\n", "plain text, whole lines");
+    let first = dir.join("0001.log");
+    let read = shown(
+        &rig.run(Arc::new(ReadFile), json!({"path": first.to_str().unwrap()}))
+            .await,
+    );
+    assert!(read.contains("second"), "{read}");
+}
+
+#[tokio::test]
+async fn the_log_is_announced_once_and_again_only_when_output_was_cut() {
+    let rig = Rig::logged();
+    let first = shown(
+        &rig.start("bash -c 'read go; seq 1 100000; sleep 30'", 1_000)
+            .await,
+    );
+    assert!(first.contains("log: "), "{first}");
+    let id = id_of(&first);
+    let quiet = shown(&rig.write(id, "", 300).await);
+    assert!(!quiet.contains("log: "), "nothing to say: {quiet}");
+    let flood = shown(&rig.write(id, "go\n", 3_000).await);
+    assert!(
+        flood.contains("omitted") && flood.contains("log: "),
+        "cut output points to the log"
+    );
+}
+
+#[tokio::test]
+async fn a_terminal_with_nowhere_to_keep_a_log_never_mentions_one() {
+    let rig = Rig::new();
+    let out = shown(&rig.start("echo plain", 3_000).await);
+    assert!(out.contains("plain") && !out.contains("log"), "{out}");
+}
+
+#[tokio::test]
+async fn the_logs_go_when_the_session_ends_and_a_finished_commands_log_stays_until_then() {
+    let rig = Rig::logged();
+    let out = shown(&rig.start("seq 1 50000", 10_000).await);
+    assert!(
+        out.contains("exited with code 0"),
+        "the command is already over"
+    );
+    let dir = log_dir(&out);
+    grep_until_found(&rig, "^50000$", &dir).await;
+    assert!(dir.is_dir(), "searchable although the terminal is gone");
+    let Rig { ptys, session, .. } = rig;
+    drop(ptys);
+    assert!(!dir.exists(), "the session is over, and so is its log");
+    drop(session);
+}
+
+#[tokio::test]
+async fn what_a_crashed_run_left_behind_is_cleared_when_the_first_terminal_starts() {
+    let rig = Rig::logged();
+    let stale = rig.artifacts().unwrap().join("terminals/1");
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::write(stale.join("0001.log"), "from the dead run\n").unwrap();
+    let out = shown(&rig.start("echo fresh", 3_000).await);
+    let dir = log_dir(&out);
+    assert_eq!(dir, stale, "ids start again at 1");
+    let mut text = String::new();
+    eventually(|| {
+        text = std::fs::read_to_string(dir.join("0001.log")).unwrap_or_default();
+        text.contains("fresh")
+    })
+    .await;
+    assert!(!text.contains("from the dead run"), "{text:?}");
+}
+
+#[tokio::test]
+async fn a_log_that_cannot_be_made_is_said_once_and_the_terminal_still_works() {
+    let mut rig = Rig::logged();
+    // A file where the artifacts folder should be: nothing can be created.
+    let session = rig.session.take().unwrap();
+    std::fs::write(session.path().join("artifacts"), "in the way").unwrap();
+    rig.session = Some(session);
+    let first = shown(&rig.start("bash -c 'echo up; sleep 30'", 2_000).await);
+    assert!(first.contains("up"), "the terminal works: {first}");
+    assert!(first.contains("no log is being kept"), "{first}");
+    let id = id_of(&first);
+    let second = shown(&rig.write(id, "", 300).await);
+    assert!(
+        !second.contains("no log"),
+        "said once, not every call: {second}"
+    );
 }
 
 #[tokio::test]

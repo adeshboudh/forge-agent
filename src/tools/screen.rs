@@ -55,6 +55,11 @@ struct Scrolled {
     dropped: usize,
     /// What the terminal says back to the program, collected during `feed`.
     replies: Vec<u8>,
+    /// The same finished rows again, for the terminal log. A second copy
+    /// because the model's is consumed by every look and the log must not
+    /// depend on when the model looks.
+    log_state: BasicFormattedCaptureState,
+    log_text: String,
 }
 
 impl Callbacks for Scrolled {
@@ -94,6 +99,9 @@ impl Callbacks for Scrolled {
         // Writing to a `String` cannot fail.
         let _ = row.write_formatted_basic(&mut formatted, &mut self.state);
         self.text.extend(basic_formatted_to_plain(&formatted));
+        let mut for_log = String::new();
+        let _ = row.write_formatted_basic(&mut for_log, &mut self.log_state);
+        self.log_text.extend(basic_formatted_to_plain(&for_log));
         if self.text.len() > 2 * KEEP {
             let mut cut = self.text.len() - KEEP;
             while !self.text.is_char_boundary(cut) {
@@ -143,6 +151,24 @@ impl Emulator {
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         self.parser.process(bytes);
         std::mem::take(&mut self.parser.callbacks_mut().replies)
+    }
+
+    /// The rows that have scrolled off since the last call, as plain text for
+    /// the terminal log. Rows after the first begin with the line break that
+    /// ends the row before, so successive calls join into the right text.
+    pub fn drain_log(&mut self) -> String {
+        std::mem::take(&mut self.parser.callbacks_mut().log_text)
+    }
+
+    /// What is on the screen now, as lines: what a terminal that has ended
+    /// leaves behind. Empty for a full-screen program, whose screen is a
+    /// picture and not output.
+    pub fn final_lines(&self) -> String {
+        let screen = self.parser.screen();
+        if screen.alternate_screen() {
+            return String::new();
+        }
+        lines_of(&screen.contents()).join("\n")
     }
 
     /// Whether arrow keys are to be sent in the program's own mode (`ESC O A`)
@@ -361,6 +387,40 @@ mod tests {
         assert!(term.application_cursor());
         term.feed(b"\x1b[?1l");
         assert!(!term.application_cursor());
+    }
+
+    #[test]
+    fn the_log_gets_every_finished_line_whether_or_not_the_model_looks() {
+        let mut term = Emulator::new();
+        let mut log = String::new();
+        // 100 lines in pieces, with the model looking at none of them.
+        for chunk in (1..=100).collect::<Vec<u32>>().chunks(7) {
+            let text: String = chunk.iter().map(|i| format!("line {i}\r\n")).collect();
+            term.feed(text.as_bytes());
+            log.push_str(&term.drain_log());
+        }
+        // 23 lines and the blank row the cursor is on stay on the screen.
+        let want: Vec<String> = (1..=77).map(|i| format!("line {i}")).collect();
+        assert_eq!(log, want.join("\n"), "no gaps, no repeats, no stray breaks");
+        assert!(
+            term.final_lines().starts_with("line 78\nline 79"),
+            "{}",
+            term.final_lines()
+        );
+        assert!(term.final_lines().ends_with("line 100"));
+        // The model's own view is untouched by the log draining.
+        assert!(term.take().text.starts_with("line 1\nline 2"));
+    }
+
+    #[test]
+    fn a_full_screen_program_leaves_nothing_for_the_log() {
+        let mut term = Emulator::new();
+        term.feed(b"\x1b[?1049h\x1b[2JMENU");
+        for _ in 0..40 {
+            term.feed(b"\r\nredrawn");
+        }
+        assert_eq!(term.drain_log(), "");
+        assert_eq!(term.final_lines(), "");
     }
 
     #[test]

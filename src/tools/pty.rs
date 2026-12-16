@@ -24,9 +24,10 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use schemars::JsonSchema;
@@ -35,6 +36,7 @@ use serde::Deserialize;
 use super::bash::is_credential;
 use super::keys;
 use super::screen::{COLS, Emulator, ROWS};
+use super::termlog::{Limits, TerminalLog};
 use super::tool::{ToolContext, ToolOutcome, ToolRisk, TypedTool};
 use crate::platform::{self, ProcessTree};
 use crate::session::terminals::{TerminalInfo, TerminalRead, Terminals};
@@ -85,8 +87,9 @@ struct Output {
 }
 
 impl Output {
-    /// Returns what the terminal answers the program, if it asked something.
-    fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
+    /// Returns what the terminal answers the program (if it asked something),
+    /// and the lines that finished scrolling, for the log.
+    fn push(&mut self, bytes: &[u8]) -> (Vec<u8>, String) {
         self.history.extend_from_slice(bytes);
         if self.history.len() > HISTORY_CAP {
             let excess = self.history.len() - HISTORY_CAP;
@@ -96,7 +99,7 @@ impl Output {
         let replies = self.screen.feed(bytes);
         self.fresh = true;
         self.last = Instant::now();
-        replies
+        (replies, self.screen.drain_log())
     }
 }
 
@@ -108,6 +111,15 @@ struct Terminal {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
     tree: ProcessTree,
+    /// Everything it has finished printing, kept for searching (`termlog`).
+    /// `None` when there is nowhere to keep it or it could not be made.
+    log: Option<Arc<Mutex<TerminalLog>>>,
+    /// Why there is no log, said to the model once.
+    log_problem: Mutex<Option<String>>,
+    /// The model has been told where the log is.
+    announced: AtomicBool,
+    /// ...and that it stopped, if it did.
+    told_failure: AtomicBool,
     /// Dropping the master would hang the program up.
     _master: Mutex<Box<dyn MasterPty + Send>>,
 }
@@ -141,7 +153,8 @@ fn failed(what: &str, error: impl std::fmt::Display) -> String {
     format!("{what}: {error}")
 }
 
-fn spawn(command: &str, cwd: &Path) -> Result<Terminal, String> {
+/// `log_dir` is where this terminal's log goes, if it keeps one.
+fn spawn(command: &str, cwd: &Path, log_dir: Option<&Path>) -> Result<Terminal, String> {
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: ROWS,
@@ -190,6 +203,12 @@ fn spawn(command: &str, cwd: &Path) -> Result<Terminal, String> {
     }));
     let writer = Arc::new(Mutex::new(writer));
     let reading = out.clone();
+    let (log, log_problem) = match log_dir.map(|dir| TerminalLog::create(dir, Limits::default())) {
+        Some(Ok(log)) => (Some(Arc::new(Mutex::new(log))), None),
+        Some(Err(problem)) => (None, Some(problem)),
+        None => (None, None),
+    };
+    let logging = log.clone();
     // The terminal's answers to the program ("the cursor is at row 3") are
     // typed into it, so they use the same writer and lock as a person or the
     // model typing: one lock means an answer never lands in the middle of a
@@ -211,14 +230,26 @@ fn spawn(command: &str, cwd: &Path) -> Result<Terminal, String> {
             match reader.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    let replies = reading.lock().unwrap().push(&chunk[..n]);
+                    let (replies, finished) = reading.lock().unwrap().push(&chunk[..n]);
                     if !replies.is_empty() {
                         let _ = answers.send(replies);
+                    }
+                    // Outside the screen's lock: a slow disk must not hold up
+                    // anyone who wants to look at the terminal.
+                    if let Some(log) = &logging {
+                        log.lock().unwrap().append(&finished, SystemTime::now());
                     }
                 }
             }
         }
-        reading.lock().unwrap().eof = true;
+        let last_screen = {
+            let mut out = reading.lock().unwrap();
+            out.eof = true;
+            out.screen.final_lines()
+        };
+        if let Some(log) = &logging {
+            log.lock().unwrap().finish(&last_screen, SystemTime::now());
+        }
     });
 
     let tree = ProcessTree::of(child.process_id());
@@ -228,6 +259,10 @@ fn spawn(command: &str, cwd: &Path) -> Result<Terminal, String> {
         writer,
         child: Mutex::new(child),
         tree,
+        log,
+        log_problem: Mutex::new(log_problem),
+        announced: AtomicBool::new(false),
+        told_failure: AtomicBool::new(false),
         _master: Mutex::new(pair.master),
     })
 }
@@ -236,6 +271,11 @@ fn spawn(command: &str, cwd: &Path) -> Result<Terminal, String> {
 struct Registry {
     next: u32,
     live: HashMap<u32, Arc<Terminal>>,
+    /// Folders holding terminal logs, kept until the session ends: the model
+    /// may want to search a build that has already finished.
+    log_dirs: Vec<PathBuf>,
+    /// Leftovers from a run that crashed have been cleared.
+    swept: bool,
 }
 
 /// The session's terminals. Shared by the three tools.
@@ -260,18 +300,39 @@ impl Ptys {
             })
     }
 
-    fn add(&self, terminal: Terminal) -> Result<(u32, Arc<Terminal>), String> {
+    /// A number for the next terminal, taken before it starts so its log can
+    /// be named after it.
+    fn next_id(&self) -> u32 {
+        let mut registry = self.registry.lock().unwrap();
+        registry.next += 1;
+        registry.next
+    }
+
+    /// Where terminal `id` keeps its log, under the session's artifacts folder
+    /// (the model may already read there). The first time, whatever an earlier
+    /// run of this session left is cleared: ids start again at 1.
+    fn log_dir(&self, artifacts: Option<&Path>, id: u32) -> Option<PathBuf> {
+        let root = artifacts?.join("terminals");
+        let mut registry = self.registry.lock().unwrap();
+        if !registry.swept {
+            registry.swept = true;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        let dir = root.join(id.to_string());
+        registry.log_dirs.push(dir.clone());
+        Some(dir)
+    }
+
+    fn add(&self, id: u32, terminal: Terminal) -> Result<Arc<Terminal>, String> {
         let mut registry = self.registry.lock().unwrap();
         if registry.live.len() >= MAX_TERMINALS {
             return Err(format!(
                 "{MAX_TERMINALS} terminals are already open. Close one with pty_close first."
             ));
         }
-        registry.next += 1;
-        let id = registry.next;
         let terminal = Arc::new(terminal);
         registry.live.insert(id, terminal.clone());
-        Ok((id, terminal))
+        Ok(terminal)
     }
 
     fn remove(&self, id: u32) -> Option<Arc<Terminal>> {
@@ -357,8 +418,13 @@ fn complete_prefix(bytes: &[u8]) -> usize {
 
 impl Drop for Ptys {
     fn drop(&mut self) {
-        for terminal in self.registry.lock().unwrap().live.values() {
+        let registry = self.registry.lock().unwrap();
+        for terminal in registry.live.values() {
             terminal.kill();
+        }
+        // The session is over, and so is what its terminals printed.
+        for dir in &registry.log_dirs {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }
@@ -433,6 +499,8 @@ struct Collected {
     text: String,
     /// `Some` once the program has ended.
     exit: Option<u32>,
+    /// What the model reads is not all there was.
+    cut: bool,
 }
 
 /// Wait for the program to say something, then take what it said.
@@ -474,7 +542,13 @@ async fn collect(terminal: &Terminal, wait: Duration, ctx: &ToolContext) -> Coll
         out.fresh = false;
         out.screen.take()
     };
+    // The only moment anyone could notice a stale segment is when the model
+    // looks, so that is when old ones are cleared (there is no timer).
+    if let Some(log) = &terminal.log {
+        log.lock().unwrap().sweep(SystemTime::now());
+    }
     let mut text = taken.text;
+    let cut = taken.dropped > 0 || text.len() > ctx.max_output_bytes;
     if taken.dropped > 0 {
         text = format!(
             "[... {} earlier bytes lost: too much output at once ...]\n{text}",
@@ -484,11 +558,36 @@ async fn collect(terminal: &Terminal, wait: Duration, ctx: &ToolContext) -> Coll
     Collected {
         text: tail(text, ctx.max_output_bytes),
         exit,
+        cut,
     }
 }
 
+/// A line about the log, when the model needs one: where it is the first time
+/// it hears of the terminal, again whenever what it was shown was cut short
+/// (the rest is in there), and once if no log is being kept. Silence otherwise:
+/// it is not worth tokens on every call.
+fn log_note(terminal: &Terminal, cut: bool) -> Option<String> {
+    if let Some(problem) = terminal.log_problem.lock().unwrap().take() {
+        return Some(format!("no log is being kept for this terminal: {problem}"));
+    }
+    let log = terminal.log.as_ref()?.lock().unwrap();
+    if let Some(why) = log.failure() {
+        return (!terminal.told_failure.swap(true, Ordering::Relaxed))
+            .then(|| format!("the log of this terminal stopped being written: {why}"));
+    }
+    let first = !terminal.announced.swap(true, Ordering::Relaxed);
+    (first || cut).then(|| {
+        format!(
+            "log: {} ({} lines so far; only the last 12 hours are kept. Search it with grep, or \
+             read a file in it with read_file)",
+            platform::slashed(log.dir()),
+            log.lines()
+        )
+    })
+}
+
 /// What the model reads: which terminal, whether it is alive, what it printed.
-fn report(id: u32, collected: &Collected) -> String {
+fn report(id: u32, collected: &Collected, note: Option<String>) -> String {
     let state = match collected.exit {
         Some(code) => format!("exited with code {code}"),
         None => "running".into(),
@@ -498,7 +597,10 @@ fn report(id: u32, collected: &Collected) -> String {
     } else {
         collected.text.trim_end()
     };
-    format!("pty {id} · {state}\n{body}")
+    match note {
+        Some(note) => format!("pty {id} · {state}\n{body}\n\n{note}"),
+        None => format!("pty {id} · {state}\n{body}"),
+    }
 }
 
 fn wait_for(wait_ms: Option<u64>) -> Duration {
@@ -546,8 +648,9 @@ impl TypedTool for PtyStart {
          that ask questions, need a terminal, or keep running (a REPL, an installer, a dev \
          server). If it is still running the reply says so and gives its terminal number: use \
          pty_write with that number to type to it or to read more output, and pty_close when \
-         done. A command that finishes at once needs no number. For ordinary one-shot \
-         commands use bash."
+         done. A command that finishes at once needs no number. Everything a terminal \
+         prints is also saved in a log whose folder the reply names: search it with grep when \
+         a long output was cut short. For ordinary one-shot commands use bash."
     }
 
     fn risk(&self) -> ToolRisk {
@@ -568,20 +671,24 @@ impl TypedTool for PtyStart {
                 "{MAX_TERMINALS} terminals are already open. Close one with pty_close first."
             ));
         }
-        let terminal = match spawn(&args.command, &ctx.workspace_root) {
+        let id = self.ptys.next_id();
+        let log_dir = self.ptys.log_dir(ctx.artifacts_dir.as_deref(), id);
+        let terminal = match spawn(&args.command, &ctx.workspace_root, log_dir.as_deref()) {
             Ok(terminal) => terminal,
             Err(error) => return ToolOutcome::fail(error),
         };
-        let (id, terminal) = match self.ptys.add(terminal) {
+        let terminal = match self.ptys.add(id, terminal) {
             Ok(added) => added,
             Err(error) => return ToolOutcome::fail(error),
         };
         let collected = collect(&terminal, wait_for(args.wait_ms), &ctx).await;
+        let note = log_note(&terminal, collected.cut);
         if collected.exit.is_some() {
-            // Finished, and its output is in the reply: nothing to come back to.
+            // Finished, and its output is in the reply: nothing to come back to
+            // (its log stays, for the model to search, until the session ends).
             self.ptys.remove(id);
         }
-        ToolOutcome::success(report(id, &collected))
+        ToolOutcome::success(report(id, &collected, note))
     }
 }
 
@@ -680,10 +787,11 @@ impl TypedTool for PtyWrite {
             }
         }
         let collected = collect(&terminal, wait_for(args.wait_ms), &ctx).await;
+        let note = log_note(&terminal, collected.cut);
         if collected.exit.is_some() {
             self.ptys.remove(args.id);
         }
-        ToolOutcome::success(report(args.id, &collected))
+        ToolOutcome::success(report(args.id, &collected, note))
     }
 }
 
