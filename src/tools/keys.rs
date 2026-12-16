@@ -117,6 +117,40 @@ mod tests {
         names.iter().map(|n| (*n).to_owned()).collect()
     }
 
+    /// The `terminals` skill lists the keys by name. If a key is added here or
+    /// one is renamed and the skill is not, the model is told to press a key
+    /// that does not exist, which no other test would notice.
+    #[test]
+    fn every_key_the_terminals_skill_lists_is_one_this_encoder_knows() {
+        let skill = include_str!("../skills/terminals.md");
+        let line = skill
+            .lines()
+            .find(|l| l.starts_with("Keys, by name: "))
+            .expect("the skill lists the keys on a line that starts `Keys, by name: `");
+        let list = line
+            .trim_start_matches("Keys, by name: ")
+            .split_once(", and ")
+            .unwrap()
+            .0;
+        let mut seen = 0;
+        for name in list.split(", ") {
+            if name == "F1 to F12" {
+                for n in 1..=12 {
+                    assert!(encode(&keys(&[&format!("F{n}")]), false).is_ok(), "F{n}");
+                }
+            } else {
+                assert!(encode(&keys(&[name]), false).is_ok(), "{name} is not a key");
+            }
+            seen += 1;
+        }
+        assert!(seen >= 13, "only {seen} names were listed");
+        // And the other way: the list the encoder reports is the one the skill gives.
+        assert!(
+            NAMES.starts_with(list.replace('\n', " ").as_str()),
+            "{NAMES}"
+        );
+    }
+
     #[test]
     fn the_editing_keys_send_what_a_keyboard_sends() {
         let sent = encode(

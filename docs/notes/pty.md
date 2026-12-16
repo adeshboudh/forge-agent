@@ -144,3 +144,27 @@ terminal's log, which is for searching, and a pager in the pane would be a diffe
   trouble fails the two log ones.
 - **Still not done:** a person cannot press keys into a full-screen program from the pane (the pane types a line at a
   time); the model can, through `pty_write`'s `keys`.
+
+## The built-in `terminals` skill (2026-12)
+
+The terminal tools now take named keys, show full-screen programs as a screen, and keep a log, which is too much for
+a one-line tool description. `load_skill "terminals"` returns a page on when to use a terminal rather than bash, the
+three calls, the key names, driving `less` and `vim` one screen at a time, searching the log, and what the "no log"
+message means. The tool descriptions keep their short rules, and `pty_start` ends with one sentence pointing at the skill.
+
+- **Compiled in, not an install-directory file.** `include_str!("skills/terminals.md")`, so it exists on any machine the
+  binary is copied to and cannot be a different version from the tools it describes. Codex and Gemini CLI ship their
+  defaults as files; I did not read how they find them, so I cannot say what they do about a copied binary. This is a
+  choice for a single-binary tool, not a finding.
+- **A third, lowest tier.** `skills::with_builtin(found)` adds what is missing and sorts by name (the manifest is part of
+  the cached prefix). A project or user skill of the same name replaces it, so a team can write its own rules. `discover`
+  is unchanged, so what a folder holds is still testable on its own.
+- **Always registered.** With a built-in there is always at least one skill, so `load_skill` is always a tool and the
+  pointer in the `pty_start` description never leads nowhere.
+- **Said to be built in.** The line before the text reads "built into forge" instead of "from a file", because it is not
+  one. Same rule as any skill: it cannot change permissions.
+- **A guard against drift.** A skill is prose, so nothing would notice if it said to press a key that no longer exists.
+  A unit test reads the key list out of the skill and asks the encoder to accept every name, and checks that
+  it matches the list the encoder reports. Renaming `Esc` to `Escape` in the skill fails it.
+- **Not checked:** whether a model reads the skill and uses it well. That needs a real model on real tasks, which I did
+  not run; the tests show the skill is found, loads, and agrees with the tools.

@@ -607,7 +607,7 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
             tracing::warn!(%error, "cannot leave the terminal's session");
         }
     }
-    let skills = skills::discover(&workspace, Some(&home));
+    let skills = skills::with_builtin(skills::discover(&workspace, Some(&home)));
     let skill_manifest = skills::manifest(&skills);
     // A tool that could load nothing would only cost tokens.
     if !skills.is_empty() {

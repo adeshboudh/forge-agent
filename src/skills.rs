@@ -23,7 +23,37 @@ pub(crate) const MAX_BODY: usize = 20_000;
 pub struct Skill {
     pub name: String,
     pub description: String,
+    /// Where the file is. Empty for a built-in skill, which has no file.
     pub path: PathBuf,
+    /// The text of a skill that is part of forge itself.
+    pub builtin: Option<&'static str>,
+}
+
+/// Skills that come with forge, compiled into the binary so they are there on
+/// any machine and cannot drift from the version of the tools they describe.
+/// A file of the same name, in the project or the user's folder, replaces one.
+///
+/// NAIVE: one skill, listed by hand. Gemini CLI and Codex ship defaults as
+/// files in an install directory; a binary that can be copied anywhere has no
+/// install directory to read from.
+const BUILTIN: [(&str, &str); 1] = [("terminals", include_str!("skills/terminals.md"))];
+
+/// `found` plus the built-in skills it does not already have, sorted by name
+/// (the manifest is part of the cached prefix, so its order must not change).
+pub fn with_builtin(mut found: Vec<Skill>) -> Vec<Skill> {
+    for (name, text) in BUILTIN {
+        if found.iter().all(|skill| skill.name != name) {
+            found.push(Skill {
+                name: name.into(),
+                description: description(text),
+                path: PathBuf::new(),
+                builtin: Some(text),
+            });
+        }
+    }
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    found.truncate(MAX_SKILLS);
+    found
 }
 
 /// The start of a skill file, never more than one byte past `MAX_BODY`.
@@ -68,6 +98,7 @@ pub fn discover(workspace_root: &Path, home: Option<&Path>) -> Vec<Skill> {
                     name: name.clone(),
                     description: description(&file.text),
                     path,
+                    builtin: None,
                 })
             })
         })

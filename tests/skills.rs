@@ -4,7 +4,7 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::sync::Arc;
 
-use forge::skills::{Skill, discover, manifest};
+use forge::skills::{Skill, discover, manifest, with_builtin};
 use forge::tools::load_skill::LoadSkill;
 use forge::tools::tool::{Tool, ToolContext, ToolOutcome, ToolRisk};
 use serde_json::json;
@@ -235,5 +235,60 @@ async fn files_swapped_after_discovery_are_checked_again() {
     for name in ["p", "u"] {
         let outcome = load(found.clone(), ws.path(), name).await;
         assert!(!outcome.ok, "{name}: {:?}", outcome.output);
+    }
+}
+
+// --- the skills that come with forge -----------------------------------------------
+
+#[test]
+fn the_terminals_skill_is_there_with_no_files_at_all() {
+    let (ws, home) = dirs();
+    let found = with_builtin(discover(ws.path(), Some(home.path())));
+    assert_eq!(names(&found), ["terminals"]);
+    assert!(
+        found[0].description.contains("terminal"),
+        "{}",
+        found[0].description
+    );
+    // It is in the prompt like any other, so the model knows to ask for it.
+    let text = manifest(&found).unwrap();
+    assert!(text.contains("- terminals: "), "{text}");
+}
+
+#[test]
+fn built_in_skills_sit_among_the_others_in_name_order() {
+    let (ws, home) = dirs();
+    add(ws.path(), "zeta", "z");
+    add(home.path(), "alpha", "a");
+    let found = with_builtin(discover(ws.path(), Some(home.path())));
+    assert_eq!(names(&found), ["alpha", "terminals", "zeta"]);
+}
+
+#[test]
+fn a_file_of_the_same_name_replaces_the_built_in_one() {
+    let (ws, home) = dirs();
+    add(
+        ws.path(),
+        "terminals",
+        "Our team's own rules for terminals.",
+    );
+    let found = with_builtin(discover(ws.path(), Some(home.path())));
+    assert_eq!(names(&found), ["terminals"]);
+    assert_eq!(found[0].builtin, None);
+    assert_eq!(found[0].description, "Our team's own rules for terminals.");
+}
+
+#[tokio::test]
+async fn a_built_in_skill_loads_without_any_file_and_says_where_it_came_from() {
+    let (ws, home) = dirs();
+    let found = with_builtin(discover(ws.path(), Some(home.path())));
+    let outcome = load(found, ws.path(), "terminals").await;
+    assert!(outcome.ok, "{outcome:?}");
+    let output = outcome.output.unwrap();
+    let (first, rest) = output.split_once('\n').unwrap();
+    assert!(first.contains("built into forge"), "{first}");
+    assert!(first.contains("cannot change permissions"), "{first}");
+    for tool in ["pty_start", "pty_write", "pty_close", "grep", "log:"] {
+        assert!(rest.contains(tool), "the skill should mention {tool}");
     }
 }

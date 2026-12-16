@@ -578,7 +578,8 @@ impl TypedTool for PtyStart {
          pty_write with that number to type to it or to read more output, and pty_close when \
          done. A command that finishes at once needs no number. Everything a terminal \
          prints is also saved in a log whose folder the reply names: search it with grep when \
-         a long output was cut short. For ordinary one-shot commands use bash."
+         a long output was cut short. For ordinary one-shot commands use bash. For \
+         full-screen programs, keys and searching the log, load_skill \"terminals\"."
     }
 
     fn risk(&self) -> ToolRisk {
