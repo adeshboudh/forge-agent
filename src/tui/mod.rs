@@ -112,6 +112,9 @@ struct App {
     /// The session most recently on screen, for the hint printed on exit.
     last: Option<String>,
     reading: Reading,
+    /// What the start screen says is in use: the chosen model, read from the
+    /// selection file when the readings refresh, not on every frame.
+    start_model: Option<String>,
     sampler: Sampler,
     next_refresh: Instant,
     next_terms: Instant,
@@ -149,6 +152,7 @@ impl App {
             },
             last: None,
             reading: Reading::default(),
+            start_model: chosen_model(sessions.parent().unwrap_or(sessions)),
             sampler: Sampler::default(),
             next_refresh: Instant::now(),
             next_terms: Instant::now(),
@@ -248,6 +252,7 @@ impl App {
         }
         self.next_refresh = Instant::now() + REFRESH;
         self.reading = self.sampler.sample();
+        self.start_model = chosen_model(&self.accounts.dir);
         if let Screen::Watch(watch) = &mut self.screen {
             watch.state = session_state(&self.sessions, &watch.id).ok();
         }
@@ -399,6 +404,25 @@ impl App {
         let amber = Color::Rgb(0xf0, 0xa0, 0x4b);
         let dim = Style::new().fg(Color::Rgb(0x9a, 0x8e, 0x80));
         let side_w = if area.width >= 100 { 38 } else { 0 };
+        // No sidebar to hold the figures: one line above the box, as on the
+        // watch screen, so the start screen is never without them.
+        let area = if side_w == 0 && area.height >= 8 {
+            let [strip, rest] =
+                Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+            frame.render_widget(
+                Paragraph::new(watch::figures_line(
+                    Some(self.start_model()),
+                    "--",
+                    "$0.0000",
+                    &self.reading,
+                    strip.width,
+                )),
+                strip,
+            );
+            rest
+        } else {
+            area
+        };
         let [main, side] =
             Layout::horizontal([Constraint::Min(0), Constraint::Length(side_w)]).areas(area);
         let [_, title, _, label, input, hint, _] = Layout::vertical([
@@ -471,12 +495,21 @@ impl App {
                 .ram
                 .map_or("--".to_owned(), metrics::format_ram);
             frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled("cpu ", dim),
-                    Span::raw(cpu),
-                    Span::styled(" · ram ", dim),
-                    Span::raw(ram),
-                ]))
+                Paragraph::new(vec![
+                    Line::from(vec![
+                        Span::styled("model ", dim),
+                        Span::raw(self.start_model().to_owned()),
+                    ]),
+                    // Nothing has run: there is no context in use and nothing spent.
+                    Line::from(vec![Span::styled("ctx ", dim), Span::raw("--")]),
+                    Line::from(vec![Span::styled("cost ", dim), Span::raw("$0.0000")]),
+                    Line::from(vec![
+                        Span::styled("cpu ", dim),
+                        Span::raw(cpu),
+                        Span::styled(" · ram ", dim),
+                        Span::raw(ram),
+                    ]),
+                ])
                 .block(
                     Block::new()
                         .borders(ratatui::widgets::Borders::LEFT)
@@ -486,6 +519,13 @@ impl App {
                 side,
             );
         }
+    }
+
+    /// The model a new session will use, or how to get one.
+    fn start_model(&self) -> &str {
+        self.start_model
+            .as_deref()
+            .unwrap_or("not connected: /connect")
     }
 
     fn on_key(&mut self, key: KeyEvent, screen: Size) -> Flow {
@@ -892,6 +932,15 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
 }
 
 /// A screen as plain text, one string per row, for tests to look at.
+/// The model chosen with `/connect` or `/model`, if any.
+fn chosen_model(dir: &Path) -> Option<String> {
+    forge::providers::selection::Selection::in_dir(dir)
+        .selected()
+        .ok()
+        .flatten()
+        .map(|s| s.model)
+}
+
 #[cfg(test)]
 pub(crate) fn text(buffer: &ratatui::buffer::Buffer) -> String {
     (0..buffer.area.height)
@@ -996,6 +1045,49 @@ mod tests {
         app.open("s1").unwrap();
         app.tick();
         app
+    }
+
+    fn render_at(app: &App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        text(terminal.backend().buffer())
+    }
+
+    /// An app on its start screen whose forge dir has `model` chosen.
+    fn fresh_with_model(dir: &Path, rt: &tokio::runtime::Runtime, model: Option<&str>) -> App {
+        if let Some(model) = model {
+            forge::providers::selection::Selection::in_dir(dir)
+                .select("meta", model)
+                .unwrap();
+        }
+        App::new(&dir.join("sessions"), rt.handle().clone(), Vec::new())
+    }
+
+    #[test]
+    fn a_fresh_start_screen_already_shows_the_model_and_the_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let app = fresh_with_model(dir.path(), &rt, Some("muse-spark-1.3"));
+        // Wide: in the sidebar. Narrow: on one line above the box.
+        for (w, h) in [(120, 30), (80, 30)] {
+            let shown = render_at(&app, w, h);
+            for want in ["muse-spark-1.3", "ctx ", "cost $0.0000", "cpu ", "ram "] {
+                assert!(
+                    shown.contains(want),
+                    "{want:?} missing at {w}x{h}:\n{shown}"
+                );
+            }
+            assert!(shown.contains("what should the agent do?"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn with_no_model_chosen_the_start_screen_says_how_to_get_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let app = fresh_with_model(dir.path(), &rt, None);
+        let shown = render_at(&app, 120, 30);
+        assert!(shown.contains("not connected: /connect"), "{shown}");
     }
 
     #[test]

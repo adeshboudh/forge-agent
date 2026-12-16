@@ -1227,6 +1227,24 @@ pub fn draw(
 /// the context in use, what it has cost and the machine's load. Cut at the
 /// right edge rather than wrapped, so it is always exactly one row.
 fn metrics_line(watch: &Watch, reading: &Reading, width: u16) -> Line<'static> {
+    figures_line(
+        watch.model.as_deref(),
+        &context(watch),
+        &money(watch.cost, watch.unpriced),
+        reading,
+        width,
+    )
+}
+
+/// The same line from plain values, so the start screen (no session yet) draws
+/// exactly what a running one does.
+pub(super) fn figures_line(
+    model: Option<&str>,
+    context: &str,
+    cost: &str,
+    reading: &Reading,
+    width: u16,
+) -> Line<'static> {
     let dim = Style::new().fg(DIM);
     let hi = Style::new();
     let mut spans = vec![Span::styled(" ", dim)];
@@ -1239,9 +1257,9 @@ fn metrics_line(watch: &Watch, reading: &Reading, width: u16) -> Line<'static> {
         }
         spans.push(Span::styled(value, hi));
     };
-    part("", watch.model.clone().unwrap_or_else(|| "--".into()));
-    part("ctx", context(watch));
-    part("cost", money(watch.cost, watch.unpriced));
+    part("", model.unwrap_or("--").to_owned());
+    part("ctx", context.to_owned());
+    part("cost", cost.to_owned());
     part(
         "cpu",
         reading
