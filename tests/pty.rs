@@ -263,6 +263,48 @@ async fn escape_sequences_are_removed_before_the_model_sees_them() {
 }
 
 #[tokio::test]
+async fn a_progress_bar_arrives_as_its_final_state_not_a_line_per_redraw() {
+    let rig = Rig::new();
+    let out = shown(
+        &rig.start(
+            r#"echo building; for p in 10 50 100; do printf '\rprogress %s%%' $p; sleep 0.05; done; echo; echo done"#,
+            5_000,
+        )
+        .await,
+    );
+    assert!(out.contains("building\nprogress 100%\ndone"), "{out:?}");
+    assert!(
+        !out.contains("progress 10%") && !out.contains("progress 50%"),
+        "{out:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_full_screen_program_comes_back_as_a_snapshot_with_its_cursor() {
+    let rig = Rig::new();
+    // What `vim` and `less` do first: switch to the other screen and draw.
+    let out = shown(
+        &rig.start(
+            r#"printf '\033[?1049h\033[2J\033[HMENU\033[3;1H> item one'; sleep 30"#,
+            3_000,
+        )
+        .await,
+    );
+    assert!(out.contains("a full-screen program is running"), "{out:?}");
+    assert!(
+        out.contains("MENU") && out.contains("> item one"),
+        "{out:?}"
+    );
+    assert!(out.contains("cursor at row 3 column 11"), "{out:?}");
+    let id = id_of(&out);
+    let again = shown(&rig.write(id, "", 500).await);
+    assert!(
+        again.contains("> item one"),
+        "still the screen when asked again: {again:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_flood_of_output_is_bounded_and_keeps_the_end() {
     let rig = Rig::new();
     let out = shown(&rig.start("seq 1 200000", 20_000).await);

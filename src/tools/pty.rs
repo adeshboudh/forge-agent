@@ -9,12 +9,15 @@
 //! The terminals belong to the session process and die with it. They are not
 //! recorded, so after a resume the old ids are gone and the model is told so.
 //!
-//! NAIVE, each on purpose: escape sequences are stripped by a small state
-//! machine, and a lone carriage return becomes a newline, so a progress bar
-//! prints a line per redraw (a terminal emulator such as `vt100` would give the
-//! real screen); at most 8 terminals, never pruned; and since typing into a
-//! program is as powerful as `bash`, every `pty_write` asks, which only the OS
-//! sandbox (checkpoint 5) can relax.
+//! What the model reads is a terminal emulator's view (`screen`), so a progress
+//! bar is its last state and a full-screen program is a snapshot. The viewer in
+//! `forge tui` still gets stripped bytes; moving it to the same view is its own
+//! change.
+//!
+//! NAIVE, each on purpose: at most 8 terminals, never pruned; terminals run as
+//! `TERM=dumb` (see `screen` for why); and since typing into a program is as
+//! powerful as `bash`, every `pty_write` asks, which only the OS sandbox
+//! (checkpoint 5) can relax.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -27,17 +30,15 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::bash::is_credential;
+use super::screen::{COLS, Emulator, ROWS};
 use super::tool::{ToolContext, ToolOutcome, ToolRisk, TypedTool};
 use crate::platform::{self, ProcessTree};
 use crate::session::terminals::{TerminalInfo, TerminalRead, Terminals};
 
 const MAX_TERMINALS: usize = 8;
-/// Output nobody has collected yet. Past this the oldest is dropped, as in a
-/// terminal's scrollback.
-const BUFFER_CAP: usize = 256 * 1024;
-/// What a viewer can still read back. Unlike `pending` it is never taken, so
-/// watching cannot cost the model any output. NAIVE: a fixed ring of the last
-/// 64 KiB, so a viewer that stops for long enough misses some.
+/// What a viewer can still read back. Unlike what the model takes it is never
+/// consumed, so watching cannot cost the model any output. NAIVE: a fixed ring
+/// of the last 64 KiB, so a viewer that stops for long enough misses some.
 const HISTORY_CAP: usize = 64 * 1024;
 /// A call returns once output has arrived and then been quiet this long: the
 /// program is waiting for us, and waiting out the deadline would be pointless.
@@ -63,10 +64,13 @@ const TERMINAL_ENV: [(&str, &str); 8] = [
     ("LC_ALL", "C.UTF-8"),
 ];
 
-/// What a terminal has printed that nobody has read yet.
+/// What a terminal has printed.
 struct Output {
-    pending: Vec<u8>,
-    dropped: usize,
+    /// The terminal as the model sees it: everything is fed in, and a look
+    /// takes what the model has not been shown.
+    screen: Emulator,
+    /// Bytes have arrived since the model last looked.
+    fresh: bool,
     /// The program closed its end: nothing more will come.
     eof: bool,
     last: Instant,
@@ -83,13 +87,9 @@ impl Output {
             self.history.drain(..excess);
             self.history_start += excess as u64;
         }
-        self.pending.extend_from_slice(bytes);
+        self.screen.feed(bytes);
+        self.fresh = true;
         self.last = Instant::now();
-        if self.pending.len() > BUFFER_CAP {
-            let excess = self.pending.len() - BUFFER_CAP;
-            self.pending.drain(..excess);
-            self.dropped += excess;
-        }
     }
 }
 
@@ -137,8 +137,8 @@ fn failed(what: &str, error: impl std::fmt::Display) -> String {
 fn spawn(command: &str, cwd: &Path) -> Result<Terminal, String> {
     let pair = native_pty_system()
         .openpty(PtySize {
-            rows: 24,
-            cols: 80,
+            rows: ROWS,
+            cols: COLS,
             pixel_width: 0,
             pixel_height: 0,
         })
@@ -174,8 +174,8 @@ fn spawn(command: &str, cwd: &Path) -> Result<Terminal, String> {
         .map_err(|e| failed("cannot write to the terminal", e))?;
 
     let out = Arc::new(Mutex::new(Output {
-        pending: Vec::new(),
-        dropped: 0,
+        screen: Emulator::new(),
+        fresh: false,
         eof: false,
         last: Instant::now(),
         history: Vec::new(),
@@ -429,7 +429,7 @@ async fn collect(terminal: &Terminal, wait: Duration, ctx: &ToolContext) -> Coll
             if exit.is_some() && (out.eof || exited_at.elapsed() >= EXIT_GRACE) {
                 break;
             }
-            if exit.is_none() && !out.pending.is_empty() && out.last.elapsed() >= SETTLE {
+            if exit.is_none() && out.fresh && out.last.elapsed() >= SETTLE {
                 break;
             }
         }
@@ -442,16 +442,17 @@ async fn collect(terminal: &Terminal, wait: Duration, ctx: &ToolContext) -> Coll
         }
     }
 
-    let (bytes, dropped) = {
+    let taken = {
         let mut out = terminal.out.lock().unwrap();
-        (
-            std::mem::take(&mut out.pending),
-            std::mem::take(&mut out.dropped),
-        )
+        out.fresh = false;
+        out.screen.take()
     };
-    let mut text = clean(&bytes);
-    if dropped > 0 {
-        text = format!("[... {dropped} earlier bytes lost: too much output at once ...]\n{text}");
+    let mut text = taken.text;
+    if taken.dropped > 0 {
+        text = format!(
+            "[... {} earlier bytes lost: too much output at once ...]\n{text}",
+            taken.dropped
+        );
     }
     Collected {
         text: tail(text, ctx.max_output_bytes),

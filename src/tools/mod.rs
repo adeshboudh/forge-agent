@@ -10,6 +10,7 @@ pub mod load_skill;
 pub mod pty;
 pub mod read_file;
 pub mod registry;
+mod screen;
 pub mod todo_write;
 pub mod tool;
 mod walk;

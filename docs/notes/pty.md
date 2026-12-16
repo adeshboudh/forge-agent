@@ -42,9 +42,36 @@ question hangs until the timeout, and the model cannot answer a program that is 
   its own session; we kill by process group like Codex.
 - **Environment:** credentials stripped exactly as for `bash` (one shared function), plus Codex's terminal
   variables so output is plain.
-- **NAIVE, labelled in the code:** escape sequences are stripped by a small state machine and a lone carriage
-  return becomes a newline, so a progress bar prints one line per redraw. A terminal emulator crate such as
-  `vt100` would give the real screen. At most 8 live terminals, with no pruning. Terminals do not survive a
-  resume: the process owns them.
+- **NAIVE, labelled in the code:** at most 8 live terminals, with no pruning. Terminals do not survive a
+  resume: the process owns them. (Escape sequences used to be stripped by a byte state machine; see the next
+  section.)
 - **Permissions:** `pty_start` and `pty_write` are external effects, so in work mode **every write asks**. That is
   safe and tedious. Approving a program but not each keystroke needs the OS sandbox (checkpoint 5).
+
+## A terminal emulator for what the model reads (2026-12)
+
+Read from `vt100` 0.18.1's source and tried in a scratch crate before use. Rust 1.85, so under our 1.91; it adds
+`vte`, `unicode-width` and `itoa`.
+
+**The problem.** A program writes commands, not text. Stripped as bytes, a progress bar is a hundred lines and a
+full-screen program (`vim`, `less`) is nothing readable. **How others do it.** Codex avoids the problem: `TERM=dumb`
+and no parsing (above). The architecture note we were given (a multiplexer) wants the emulator and two projections,
+clean text and a grid snapshot. (tmux-based agent harnesses read `capture-pane`; that is from memory, not read.)
+
+**Our choice.** `src/tools/screen.rs` wraps `vt100` with *scrollback 0*. Then `on_scroll` fires for every row that
+leaves the top of the screen, which is a lossless, ordered stream of finished lines; the 24 x 80 screen is the part
+that can still change. A look returns finished lines plus the screen, minus the lines the model has already seen
+(the common prefix with what it was shown last time). A full-screen program (alternate screen) is returned as a
+snapshot with the cursor instead, since there is no "since last time". **Rejected:** `vt100`'s own scrollback and
+stepping `set_scrollback`; its length is capped, so "how many lines are new" is unknowable once it fills, and
+`on_scroll` has no such limit. **Rejected for now:** keeping the stripper beside it; two views of one stream
+disagree.
+
+**Checked, not assumed:** a progress bar collapses to its last state; a 200-column line is one line, on screen and
+after it scrolled off; a prompt that gets an answer shows the echo and the answer; 200 000 lines of `seq` keep the
+end and say what was dropped; a half-received UTF-8 character is not broken.
+
+**What breaks next.** `TERM` is still `dumb`, so `vim` and `less` do not enter the alternate screen by themselves.
+Changing it needs the emulator to *answer* the questions programs ask a terminal (cursor position, device
+attributes), or they wait forever. Colours and styles are dropped, so a highlighted menu entry is invisible. The
+`forge tui` terminal strip still shows stripped bytes. A wrapped line that scrolls off exactly at a look may be split.

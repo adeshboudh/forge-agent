@@ -1,0 +1,300 @@
+//! What a terminal looks like, as text for the model (docs/notes/pty.md).
+//!
+//! A program writes to a terminal in *commands*, not text: "go back to column
+//! 0", "erase this line", "switch to the other screen". Read as a stream they
+//! make a progress bar print a hundred lines, and a full-screen program
+//! (`vim`, `less`, `top`) print nothing a person could read. A terminal
+//! emulator applies the commands and keeps the result, which is what a person
+//! looking at the window sees. `vt100` is that emulator; this wraps it.
+//!
+//! The model asks "what happened since I last looked", not "what is on the
+//! screen", so the emulator alone is not enough. Two kinds of program:
+//!
+//! - **Line programs** (`cargo build`, `pytest`, a REPL): output scrolls. A
+//!   row is *final* once it scrolls off the top, so with no scrollback the
+//!   emulator's `on_scroll` callback hands over every final row, in order,
+//!   losslessly. What has not scrolled yet is still on the 24-row screen and
+//!   may yet change (a progress bar). The answer is the final rows plus the
+//!   screen, minus the lines the model has already been shown.
+//! - **Full-screen programs** switch to the alternate screen. There is no
+//!   "since last time", only how it looks now: the answer is a snapshot, with
+//!   the cursor, because that is where the program is waiting.
+//!
+//! NAIVE, on purpose: the screen is a fixed 24 x 80 (the program is not told
+//! otherwise and cannot be resized); colours and styles are dropped, so the
+//! model cannot see which menu entry is highlighted; a line that wraps exactly
+//! as it scrolls past a `take` may be split in two; and the terminal's replies
+//! to a program's questions (cursor position, device attributes) are not sent,
+//! which is why terminals still run as `TERM=dumb`. Each is a milestone of its
+//! own, not a reason to keep the old byte-stripper.
+
+use std::num::NonZeroU16;
+
+use vt100::capture::{BasicFormattedCaptureState, RowContents, basic_formatted_to_plain};
+use vt100::{Callbacks, Parser};
+
+pub const ROWS: u16 = 24;
+pub const COLS: u16 = 80;
+
+/// Final lines kept between two looks. Past twice this the oldest are dropped
+/// (cutting once per doubling, not per line: shifting a quarter megabyte for
+/// every line of `seq 1 200000` would cost more than the program).
+const KEEP: usize = 256 * 1024;
+
+#[derive(Default)]
+struct Scrolled {
+    /// Wrap-aware, so a long line that took three rows comes out as one.
+    state: BasicFormattedCaptureState,
+    /// Plain text of the rows that scrolled off, newest last. No trailing
+    /// newline: the next row (or the screen) supplies it.
+    text: String,
+    dropped: usize,
+}
+
+impl Callbacks for Scrolled {
+    fn on_scroll(&mut self, row: RowContents<'_>, alternate_screen: bool) {
+        // A full-screen program redraws; its rows scrolling away are not output.
+        if alternate_screen {
+            return;
+        }
+        let mut formatted = String::new();
+        // Writing to a `String` cannot fail.
+        let _ = row.write_formatted_basic(&mut formatted, &mut self.state);
+        self.text.extend(basic_formatted_to_plain(&formatted));
+        if self.text.len() > 2 * KEEP {
+            let mut cut = self.text.len() - KEEP;
+            while !self.text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.text.drain(..cut);
+            self.dropped += cut;
+        }
+    }
+}
+
+/// What the model is told after a look.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Taken {
+    pub text: String,
+    /// Bytes of final output discarded because nobody looked for too long.
+    pub dropped: usize,
+}
+
+pub struct Emulator {
+    parser: Parser<Scrolled>,
+    /// The screen's lines as of the last look, which the model has been shown.
+    shown: Vec<String>,
+}
+
+impl Default for Emulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Emulator {
+    pub fn new() -> Self {
+        let (rows, cols) = (
+            NonZeroU16::new(ROWS).expect("nonzero"),
+            NonZeroU16::new(COLS).expect("nonzero"),
+        );
+        // Scrollback 0: rows go to `on_scroll` instead of piling up inside.
+        Self {
+            parser: Parser::new_with_callbacks(rows, cols, 0, Scrolled::default()),
+            shown: Vec::new(),
+        }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        self.parser.process(bytes);
+    }
+
+    /// Everything the model has not yet seen, and marks it seen.
+    pub fn take(&mut self) -> Taken {
+        let screen = self.parser.screen();
+        if screen.alternate_screen() {
+            let (row, col) = screen.cursor_position();
+            let body = lines_of(&screen.contents()).join("\n");
+            return Taken {
+                text: format!(
+                    "[a full-screen program is running; this is the screen as it is now, \
+                     cursor at row {} column {}]\n{body}",
+                    row + 1,
+                    col + 1
+                ),
+                dropped: 0,
+            };
+        }
+        let visible = lines_of(&screen.contents());
+        let scrolled = self.parser.callbacks_mut();
+        let text = std::mem::take(&mut scrolled.text);
+        let dropped = std::mem::take(&mut scrolled.dropped);
+        // The next stretch of rows starts at the top of the screen, not
+        // mid-way through a wrapped line.
+        scrolled.state = BasicFormattedCaptureState::default();
+
+        // Rows that scrolled off, then rows still on screen: the order they
+        // were written. What the model was shown last time is the top of this
+        // (those rows are either still on screen or scrolled off since), unless
+        // the program rewrote them, so only the lines from the first difference
+        // on are new.
+        let mut all: Vec<String> = Vec::new();
+        if !text.is_empty() {
+            all.extend(text.split('\n').map(|line| line.trim_end().to_owned()));
+        }
+        all.extend(visible.iter().cloned());
+        trim_blank_tail(&mut all);
+        let same = all
+            .iter()
+            .zip(&self.shown)
+            .take_while(|(now, before)| now == before)
+            .count();
+        let fresh = all[same..].join("\n");
+        self.shown = visible;
+        Taken {
+            text: fresh,
+            dropped,
+        }
+    }
+}
+
+/// The screen's text as lines, without the blank rows under the last one.
+fn lines_of(contents: &str) -> Vec<String> {
+    let mut lines: Vec<String> = contents
+        .split('\n')
+        .map(|line| line.trim_end().to_owned())
+        .collect();
+    trim_blank_tail(&mut lines);
+    lines
+}
+
+fn trim_blank_tail(lines: &mut Vec<String>) {
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(n: usize) -> String {
+        (1..=n).map(|i| format!("line {i}\r\n")).collect()
+    }
+
+    #[test]
+    fn a_progress_bar_is_its_last_state_not_a_line_per_redraw() {
+        let mut term = Emulator::new();
+        term.feed(b"building\r\n\rprogress 10%\rprogress 50%\rprogress 100%\r\ndone\r\n");
+        assert_eq!(term.take().text, "building\nprogress 100%\ndone");
+    }
+
+    #[test]
+    fn output_longer_than_the_screen_loses_nothing_and_stays_in_order() {
+        let mut term = Emulator::new();
+        term.feed(lines(100).as_bytes());
+        let text = term.take().text;
+        let want: Vec<String> = (1..=100).map(|i| format!("line {i}")).collect();
+        assert_eq!(text.split('\n').collect::<Vec<_>>(), want);
+    }
+
+    #[test]
+    fn a_second_look_shows_only_what_is_new() {
+        let mut term = Emulator::new();
+        term.feed(lines(60).as_bytes());
+        term.take();
+        assert_eq!(term.take().text, "", "nothing happened in between");
+        term.feed(b"line 61\r\nline 62\r\n");
+        assert_eq!(term.take().text, "line 61\nline 62");
+        // Enough to scroll everything shown last time off the screen.
+        let more: String = (1..=100).map(|i| format!("more {i}\r\n")).collect();
+        term.feed(more.as_bytes());
+        let text = term.take().text;
+        assert_eq!(text.split('\n').count(), 100, "{text}");
+        assert!(!text.contains("line "), "nothing from before is repeated");
+    }
+
+    #[test]
+    fn a_prompt_that_gets_an_answer_shows_the_answer() {
+        let mut term = Emulator::new();
+        term.feed(b"Python 3.12\r\n>>> ");
+        assert_eq!(term.take().text, "Python 3.12\n>>>");
+        // The program echoes the typed line, prints the result and prompts again.
+        term.feed(b"1+1\r\n2\r\n>>> ");
+        assert_eq!(term.take().text, ">>> 1+1\n2\n>>>");
+    }
+
+    #[test]
+    fn colours_and_window_titles_never_reach_the_model() {
+        let mut term = Emulator::new();
+        let mut bytes = Vec::new();
+        for _ in 0..40 {
+            bytes.extend_from_slice(b"\x1b[31mred\x1b[0m plain\x1b]0;title\x07 done\r\n");
+        }
+        term.feed(&bytes);
+        let text = term.take().text;
+        assert!(
+            !text.contains('\u{1b}') && !text.contains("title"),
+            "{text}"
+        );
+        assert_eq!(text.matches("red plain done").count(), 40);
+    }
+
+    #[test]
+    fn a_long_line_that_wraps_is_still_one_line() {
+        let long = "x".repeat(200);
+        let mut term = Emulator::new();
+        term.feed(format!("{long}\r\n").as_bytes());
+        assert_eq!(term.take().text, long, "on the screen");
+        // Pushed off the top, where only the scroll callback sees it.
+        let mut term = Emulator::new();
+        term.feed(format!("{long}\r\n{}", lines(60)).as_bytes());
+        let text = term.take().text;
+        assert_eq!(text.lines().next(), Some(long.as_str()), "scrolled off");
+    }
+
+    #[test]
+    fn a_full_screen_program_is_shown_as_the_screen_with_its_cursor() {
+        let mut term = Emulator::new();
+        term.feed(b"$ vim\r\n");
+        term.take();
+        term.feed(b"\x1b[?1049h\x1b[2J\x1b[HFILE: notes.txt\x1b[3;1H-- INSERT --");
+        let text = term.take().text;
+        assert!(text.starts_with("[a full-screen program"), "{text}");
+        assert!(text.contains("FILE: notes.txt") && text.contains("-- INSERT --"));
+        assert!(text.contains("cursor at row 3 column 13"), "{text}");
+        // Asked again while it is still up, it is still the screen.
+        assert!(term.take().text.contains("-- INSERT --"));
+        // On exit the shell is back and what was there is not repeated.
+        term.feed(b"\x1b[?1049l");
+        assert_eq!(term.take().text, "");
+        term.feed(b"$ ");
+        assert_eq!(
+            term.take().text,
+            "$",
+            "the earlier `$ vim` was already shown"
+        );
+    }
+
+    #[test]
+    fn a_flood_is_bounded_and_keeps_the_end() {
+        let mut term = Emulator::new();
+        for chunk in (1..=200_000).collect::<Vec<u32>>().chunks(1000) {
+            let text: String = chunk.iter().map(|i| format!("{i}\r\n")).collect();
+            term.feed(text.as_bytes());
+        }
+        let taken = term.take();
+        assert!(taken.dropped > 0, "the start was discarded");
+        assert!(taken.text.len() <= 2 * KEEP + 1000, "{}", taken.text.len());
+        assert!(taken.text.ends_with("200000"));
+    }
+
+    #[test]
+    fn a_character_split_between_two_reads_is_not_broken() {
+        let bytes = "héllo wörld\r\n".as_bytes();
+        let mut term = Emulator::new();
+        term.feed(&bytes[..2]);
+        term.feed(&bytes[2..]);
+        assert_eq!(term.take().text, "héllo wörld");
+    }
+}
