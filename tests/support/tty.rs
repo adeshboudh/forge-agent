@@ -35,6 +35,8 @@ impl Tty {
         command.env("HOME", home);
         command.env("PATH", std::env::var_os("PATH").unwrap_or_default());
         command.env("TERM", "xterm");
+        // Tests must not reach the network for the price list.
+        command.env("FORGE_PRICES_URL", "off");
         for (name, value) in env {
             command.env(name, value);
         }

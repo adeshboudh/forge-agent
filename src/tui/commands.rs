@@ -1,0 +1,237 @@
+//! Slash commands: the `/` popup (docs/notes/tui-commands.md).
+//!
+//! Pure: this decides which commands match a draft and draws the list. What a
+//! command *does* is the App's business (it owns the screens and the socket).
+//!
+//! Boundary 3: a line that starts with `/` is never sent to the model. It is a
+//! command or an "unknown command" notice. `//` is the escape for a message
+//! that really starts with a slash.
+
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cmd {
+    Help,
+    Connect,
+    Model,
+    New,
+    Sessions,
+    Diff,
+    Cancel,
+    Exit,
+}
+
+pub struct Command {
+    pub name: &'static str,
+    pub aliases: &'static [&'static str],
+    pub help: &'static str,
+    pub cmd: Cmd,
+    /// Needs a watched session (there is nothing to cancel on the start screen).
+    pub in_session: bool,
+}
+
+/// Alphabetical, as opencode lists them.
+pub const ALL: &[Command] = &[
+    Command {
+        name: "cancel",
+        aliases: &["stop"],
+        help: "stop the current run (the session stays)",
+        cmd: Cmd::Cancel,
+        in_session: true,
+    },
+    Command {
+        name: "connect",
+        aliases: &["login"],
+        help: "add a provider: pick it, paste its key, choose a model",
+        cmd: Cmd::Connect,
+        in_session: false,
+    },
+    Command {
+        name: "diff",
+        aliases: &["changes"],
+        help: "show the files the agent changed",
+        cmd: Cmd::Diff,
+        in_session: true,
+    },
+    Command {
+        name: "exit",
+        aliases: &["quit"],
+        help: "leave; the session keeps running",
+        cmd: Cmd::Exit,
+        in_session: false,
+    },
+    Command {
+        name: "help",
+        aliases: &["?"],
+        help: "commands and keys",
+        cmd: Cmd::Help,
+        in_session: false,
+    },
+    Command {
+        name: "model",
+        aliases: &["models"],
+        help: "choose another model from the connected provider",
+        cmd: Cmd::Model,
+        in_session: false,
+    },
+    Command {
+        name: "new",
+        aliases: &[],
+        help: "start another task (this session keeps running)",
+        cmd: Cmd::New,
+        in_session: true,
+    },
+    Command {
+        name: "sessions",
+        aliases: &["resume"],
+        help: "switch to another session",
+        cmd: Cmd::Sessions,
+        in_session: false,
+    },
+];
+
+/// What follows the slash, when the draft is a command being typed: starts
+/// with one `/` and has no space yet (after a space it is an argument, and we
+/// have no commands with arguments).
+pub fn query(draft: &str) -> Option<&str> {
+    let rest = draft.strip_prefix('/')?;
+    (!rest.starts_with('/') && !rest.contains(char::is_whitespace)).then_some(rest)
+}
+
+/// The commands `query` matches, best first. NAIVE: names (and aliases) that
+/// start with it, then ones that contain it in the name or description.
+/// opencode uses a fuzzy scorer; six commands do not need one.
+pub fn matching(query: &str, in_session: bool) -> Vec<&'static Command> {
+    let q = query.to_lowercase();
+    let usable = |c: &&Command| in_session || !c.in_session;
+    let named = |c: &Command| c.name.starts_with(&q) || c.aliases.iter().any(|a| a.starts_with(&q));
+    let mut out: Vec<&Command> = ALL.iter().filter(usable).filter(|c| named(c)).collect();
+    out.extend(
+        ALL.iter()
+            .filter(usable)
+            .filter(|c| !named(c) && (c.name.contains(&q) || c.help.contains(&q))),
+    );
+    out
+}
+
+const AMBER: Color = Color::Rgb(0xf0, 0xa0, 0x4b);
+const DIM: Color = Color::Rgb(0x9a, 0x8e, 0x80);
+
+/// The list as a pop-up sitting on top of `input`, inside `within`.
+pub fn draw_popup(
+    frame: &mut Frame,
+    within: Rect,
+    input: Rect,
+    found: &[&Command],
+    selected: usize,
+) {
+    let rows = found.len().clamp(1, 8) as u16;
+    let height = (rows + 2).min(input.y.saturating_sub(within.y));
+    if height < 3 {
+        return;
+    }
+    let width = within.width.saturating_sub(2).min(70);
+    let area = Rect {
+        x: input.x,
+        y: input.y - height,
+        width,
+        height,
+    };
+    let pad = found.iter().map(|c| c.name.len()).max().unwrap_or(0) + 2;
+    let lines: Vec<Line> = if found.is_empty() {
+        vec![Line::styled("no such command", Style::new().fg(DIM))]
+    } else {
+        // Scroll so the selected row stays visible.
+        let first = selected.saturating_sub(rows as usize - 1);
+        found
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(rows as usize)
+            .map(|(i, c)| {
+                let on = i == selected;
+                let name = Style::new().fg(AMBER);
+                let help = Style::new().fg(DIM);
+                let (name, help) = if on {
+                    (
+                        name.add_modifier(Modifier::REVERSED),
+                        help.add_modifier(Modifier::REVERSED),
+                    )
+                } else {
+                    (name, help)
+                };
+                Line::from(vec![
+                    Span::styled(format!(" /{:<w$}", c.name, w = pad - 1), name),
+                    Span::styled(format!(" {} ", c.help), help),
+                ])
+            })
+            .collect()
+    };
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::new()
+                .borders(Borders::ALL)
+                .border_style(Style::new().fg(AMBER))
+                .title(" commands · Tab complete · Enter run · Esc close "),
+        ),
+        area,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(q: &str, in_session: bool) -> Vec<&'static str> {
+        matching(q, in_session).iter().map(|c| c.name).collect()
+    }
+
+    #[test]
+    fn a_slash_alone_lists_every_command_alphabetically() {
+        assert_eq!(
+            names("", true),
+            [
+                "cancel", "connect", "diff", "exit", "help", "model", "new", "sessions"
+            ]
+        );
+    }
+
+    #[test]
+    fn names_that_start_with_it_come_before_ones_that_only_contain_it() {
+        // "se" starts "sessions" and is only inside the others' descriptions
+        // ("session keeps running"), so they come after.
+        let found = names("se", true);
+        assert_eq!(found[0], "sessions", "the name match leads: {found:?}");
+        assert!(found.len() > 1, "descriptions follow: {found:?}");
+        // "run" is in no name, but is in cancel's description.
+        assert_eq!(names("run", true), ["cancel", "exit", "new"]);
+    }
+
+    #[test]
+    fn an_alias_finds_its_command() {
+        assert_eq!(names("quit", true), ["exit"]);
+        assert_eq!(names("stop", true), ["cancel"]);
+    }
+
+    #[test]
+    fn commands_that_need_a_session_are_hidden_without_one() {
+        assert_eq!(
+            names("", false),
+            ["connect", "exit", "help", "model", "sessions"]
+        );
+    }
+
+    #[test]
+    fn only_a_single_leading_slash_with_no_space_is_a_command_being_typed() {
+        assert_eq!(query("/he"), Some("he"));
+        assert_eq!(query("/"), Some(""));
+        assert_eq!(query("hello /x"), None);
+        assert_eq!(query("//literal"), None, "// escapes to a message");
+        assert_eq!(query("/tmp/x is broken"), None, "a space ends the command");
+    }
+}

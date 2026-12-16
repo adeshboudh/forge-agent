@@ -1,9 +1,15 @@
-//! `forge tui`: the terminal view over the session logs.
+//! `forge tui`: type a task, watch the agent do it, answer its questions.
 //!
-//! It is a viewer and a remote control, never the agent. The sessions run in
-//! their own processes; this reads their logs and, when asked, sends an
-//! approval or a cancel over the control socket. Closing it changes nothing
-//! about any run (the CLI is not the agent, ARCHITECTURE.md section 16).
+//! It starts the agent the same way `forge --detach` does (a worker process)
+//! and then watches that session: it is a viewer and a remote control, never
+//! the agent. It reads the session's log and, when asked, sends an approval or
+//! a cancel over the control socket. Closing it changes nothing about the run
+//! (the CLI is not the agent, ARCHITECTURE.md section 16); `forge attach <id>`
+//! or `forge tui --session <id>` picks it up again.
+//!
+//! The fleet list and the CPU/RAM bar were deleted when the workspace
+//! experiment was parked: one screen, one agent. `forge ps` still lists
+//! sessions as text.
 //!
 //! The loop is blocking, not async: the work is reading files and waiting for
 //! a key, and `event::poll` already waits with a timeout. The one async call,
@@ -11,26 +17,31 @@
 //! is why `run` must be called from `spawn_blocking`, not from the runtime's
 //! own thread (which `block_on` would deadlock).
 
-mod fleet;
+mod accounts;
+mod changes;
+mod commands;
 mod metrics;
 mod status;
 mod watch;
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use forge::session::control::{Reply, Request, ask, send};
-use forge::session::list::list;
 use forge::session::state::session_state;
 use ratatui::DefaultTerminal;
 use ratatui::Frame;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Constraint, Layout, Size};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect, Size};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Paragraph};
 use tokio::runtime::Handle;
 
-use fleet::View;
+use commands::{Cmd, Command};
 use metrics::{Reading, Sampler};
+use status::{Level, Note};
 use watch::{Action, Watch};
 
 /// How often the session list, the session's state and the load are re-read.
@@ -51,15 +62,38 @@ const TERMS_BACKOFF: Duration = Duration::from_secs(2);
 
 /// `init` switches to the alternate screen and raw mode, and installs a panic
 /// hook that undoes both, so a crash does not leave the shell unusable.
-pub fn run(sessions: &Path, runtime: Handle) -> io::Result<()> {
+///
+/// What to show first: an existing session (`session`), a new one for
+/// `prompt`, or an empty input line. `worker_args` are the model, mode and
+/// other options a new session is started with, minus the prompt. Returns the
+/// id of the session that was on screen last, so the caller can say how to
+/// get back to it.
+pub fn run(
+    sessions: &Path,
+    runtime: Handle,
+    worker_args: Vec<String>,
+    session: Option<String>,
+    prompt: Option<String>,
+) -> io::Result<Option<String>> {
+    let mut app = App::new(sessions, runtime, worker_args);
+    // Opened before the terminal is taken over, so an error prints normally.
+    if let Some(id) = session {
+        app.open(&id).map_err(io::Error::other)?;
+    } else if let Some(prompt) = prompt {
+        app.start(prompt).map_err(io::Error::other)?;
+    }
     let mut terminal = ratatui::init();
-    let result = event_loop(&mut terminal, App::new(sessions, runtime));
+    let result = event_loop(&mut terminal, &mut app);
     ratatui::restore();
-    result
+    result.map(|()| app.last)
 }
 
 enum Screen {
-    Fleet,
+    /// The first screen: one line to say what the agent should do.
+    Start {
+        draft: String,
+        notice: Option<String>,
+    },
     Watch(Box<Watch>),
 }
 
@@ -72,26 +106,126 @@ enum Flow {
 struct App {
     sessions: PathBuf,
     runtime: Handle,
-    fleet: View,
+    /// What a new session's worker is started with, minus the prompt.
+    worker_args: Vec<String>,
     screen: Screen,
+    /// The session most recently on screen, for the hint printed on exit.
+    last: Option<String>,
     reading: Reading,
     sampler: Sampler,
     next_refresh: Instant,
     next_terms: Instant,
+    /// Which row of the `/` popup is highlighted.
+    cmd_sel: usize,
+    /// How the current notice looks: green for done, red for failed.
+    level: Level,
+    /// For animation: frames come from how long the TUI has been up.
+    started: Instant,
+    accounts: accounts::Accounts,
+    /// A full-screen-ish list on top of everything (`/help`, `/sessions`).
+    overlay: Option<Overlay>,
+}
+
+enum Overlay {
+    Help,
+    /// (id, one line about it); Enter opens the highlighted one.
+    Sessions {
+        items: Vec<(String, String)>,
+        sel: usize,
+    },
+    /// `/connect` and `/model`; may hold a key, so nothing here is `Debug`.
+    Account(Box<accounts::Flow>),
 }
 
 impl App {
-    fn new(sessions: &Path, runtime: Handle) -> Self {
+    fn new(sessions: &Path, runtime: Handle, worker_args: Vec<String>) -> Self {
         Self {
             sessions: sessions.to_owned(),
-            runtime,
-            fleet: View::default(),
-            screen: Screen::Fleet,
+            runtime: runtime.clone(),
+            worker_args,
+            screen: Screen::Start {
+                draft: String::new(),
+                notice: None,
+            },
+            last: None,
             reading: Reading::default(),
             sampler: Sampler::default(),
             next_refresh: Instant::now(),
             next_terms: Instant::now(),
+            cmd_sel: 0,
+            level: Level::Info,
+            started: Instant::now(),
+            // `sessions` is `<forge dir>/sessions`; keys and the chosen model
+            // live next to it.
+            accounts: accounts::Accounts {
+                dir: sessions.parent().unwrap_or(sessions).to_owned(),
+                env: std::sync::Arc::new(|name| std::env::var(name).ok()),
+                net: std::sync::Arc::new(accounts::LiveNet),
+                runtime: runtime.clone(),
+            },
+            overlay: None,
         }
+    }
+
+    fn draft(&self) -> &str {
+        match &self.screen {
+            Screen::Start { draft, .. } => draft,
+            Screen::Watch(watch) => watch.draft_text(),
+        }
+    }
+
+    fn set_draft(&mut self, text: String) {
+        match &mut self.screen {
+            Screen::Start { draft, .. } => *draft = text,
+            Screen::Watch(watch) => watch.set_draft(text),
+        }
+    }
+
+    /// An error unless said otherwise.
+    fn notify(&mut self, text: String) {
+        self.notify_with(text, Level::Bad);
+    }
+
+    fn notify_with(&mut self, text: String, level: Level) {
+        self.level = level;
+        match &mut self.screen {
+            Screen::Start { notice, .. } => *notice = Some(text),
+            Screen::Watch(watch) => watch.notice = Some(text),
+        }
+    }
+
+    /// The popup shows while a command is being typed. Not while a question
+    /// is open (the dialog owns that spot, and a reason for denying may start
+    /// with a slash) or while typing into a terminal.
+    fn popup(&self) -> Option<Vec<&'static Command>> {
+        let in_session = match &self.screen {
+            Screen::Watch(w) if w.has_question() || w.typing_to_terminal() => return None,
+            Screen::Watch(_) => true,
+            Screen::Start { .. } => false,
+        };
+        commands::query(self.draft()).map(|q| commands::matching(q, in_session))
+    }
+
+    /// Watch an existing session.
+    fn open(&mut self, id: &str) -> Result<(), String> {
+        let watch = Watch::new(&self.sessions, id).map_err(|e| e.to_string())?;
+        self.last = Some(id.to_owned());
+        self.screen = Screen::Watch(Box::new(watch));
+        Ok(())
+    }
+
+    /// Start the agent on `prompt` in its own process, then watch it.
+    /// NAIVE: this blocks the screen until the worker's socket answers
+    /// (normally well under a second, at most `detach`'s 15 s timeout). A
+    /// "starting..." state with the wait on a task replaces it if that ever
+    /// shows.
+    fn start(&mut self, prompt: String) -> Result<(), String> {
+        let id = crate::new_session_id();
+        let mut args = self.worker_args.clone();
+        args.push(prompt);
+        self.runtime
+            .block_on(crate::detach::start(&self.sessions, &id, &args))?;
+        self.open(&id)
     }
 
     /// Everything that happens without a key: follow the log, and once a
@@ -101,6 +235,12 @@ impl App {
             && let Err(error) = watch.poll()
         {
             watch.notice = Some(error.to_string());
+            self.level = Level::Bad;
+        }
+        if let Some(Overlay::Account(_)) = &self.overlay
+            && let Some(Overlay::Account(flow)) = self.overlay.take()
+        {
+            self.account_next(self.accounts.poll(*flow));
         }
         self.poll_terminals();
         if Instant::now() < self.next_refresh {
@@ -108,11 +248,8 @@ impl App {
         }
         self.next_refresh = Instant::now() + REFRESH;
         self.reading = self.sampler.sample();
-        match &mut self.screen {
-            Screen::Fleet => self
-                .fleet
-                .refresh(list(&self.sessions).map_err(|e| e.to_string())),
-            Screen::Watch(watch) => watch.state = session_state(&self.sessions, &watch.id).ok(),
+        if let Screen::Watch(watch) = &mut self.screen {
+            watch.state = session_state(&self.sessions, &watch.id).ok();
         }
     }
 
@@ -155,7 +292,7 @@ impl App {
     fn wait(&self) -> Duration {
         let until_refresh = self.next_refresh.saturating_duration_since(Instant::now());
         match self.screen {
-            Screen::Fleet => until_refresh,
+            Screen::Start { .. } => until_refresh,
             Screen::Watch(_) => until_refresh.min(FOLLOW),
         }
     }
@@ -163,68 +300,253 @@ impl App {
     fn draw(&self, frame: &mut Frame) {
         let [body, bar] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
+        let found = self.popup();
+        let popup = found.as_deref().map(|f| (f, self.cmd_sel));
         let keys: &[(&str, &str)] = match &self.screen {
-            Screen::Fleet => {
-                fleet::draw(frame, body, &self.fleet, SystemTime::now());
-                &[("Enter", "watch"), ("j/k", "select"), ("q", "quit")]
+            Screen::Start { draft, notice } => {
+                self.draw_start(frame, body, draft, notice.as_deref(), popup);
+                if popup.is_some() {
+                    &[
+                        ("↑↓", "pick"),
+                        ("Tab", "complete"),
+                        ("Enter", "run"),
+                        ("Esc", "close"),
+                    ]
+                } else {
+                    &[("Enter", "start"), ("/", "commands"), ("Esc", "quit")]
+                }
             }
             Screen::Watch(watch) => {
-                watch::draw(frame, body, watch);
-                if watch.typing_to_terminal() {
+                let look = watch::Look {
+                    reading: &self.reading,
+                    level: self.level,
+                    // About 12 frames a second: fast enough to read as motion.
+                    tick: (self.started.elapsed().as_millis() / 80) as u64,
+                };
+                watch::draw(frame, body, watch, &look, popup);
+                if popup.is_some() {
+                    &[
+                        ("↑↓", "pick"),
+                        ("Tab", "complete"),
+                        ("Enter", "run"),
+                        ("Esc", "close"),
+                    ]
+                } else if watch.typing_to_terminal() {
                     &[
                         ("Enter", "send line"),
                         ("Ctrl-C", "interrupt"),
                         ("Esc", "stop typing"),
                         ("F4", "cancel session"),
                     ]
-                } else if watch.composing() && watch.has_question() {
+                } else if watch.has_question() {
                     &[
-                        ("Enter", "deny + send"),
-                        ("Esc", "stop typing"),
-                        ("F4", "cancel session"),
+                        ("Enter", "allow"),
+                        ("Esc", "deny"),
+                        ("Alt ↑↓", "pick file"),
+                        ("F4", "cancel run"),
                     ]
-                } else if watch.has_terminals() && !watch.composing() {
+                } else if watch.has_terminals() {
                     &[
-                        ("y/n", "answer"),
-                        ("i", "type"),
+                        ("Enter", "send"),
                         ("Tab", "next pty"),
                         ("F2", "zoom pty"),
                         ("F3", "type to pty"),
-                        ("F4", "cancel session"),
-                        ("q", "back"),
+                        ("F4", "cancel run"),
+                        ("Esc", "leave (keeps running)"),
                     ]
-                } else if watch.composing() {
+                } else if watch.diff_open() {
                     &[
                         ("Enter", "send"),
-                        ("Esc", "stop typing"),
-                        ("F4", "cancel session"),
+                        ("Alt ↑↓", "pick file"),
+                        ("Alt [ ]", "hunk"),
+                        ("PgUp PgDn", "scroll diff"),
+                        ("Esc", "close diff"),
+                    ]
+                } else if watch.has_changes() {
+                    &[
+                        ("Enter", "send"),
+                        ("↑↓", "scroll"),
+                        ("Alt ↑↓", "show diff"),
+                        ("F4", "cancel run"),
+                        ("Esc", "leave (keeps running)"),
                     ]
                 } else {
                     &[
-                        ("y/n", "answer"),
-                        ("i", "type"),
-                        ("↑↓ PgUp PgDn", "scroll"),
-                        ("F4", "cancel session"),
-                        ("q", "back"),
+                        ("Enter", "send"),
+                        ("↑↓", "scroll"),
+                        ("F4", "cancel run"),
+                        ("Esc", "leave (keeps running)"),
                     ]
                 }
             }
         };
-        status::draw(frame, bar, keys, &self.reading);
+        status::draw(frame, bar, keys);
+        if let Some(overlay) = &self.overlay {
+            draw_overlay(frame, body, overlay, &self.accounts);
+        }
+    }
+
+    /// The first screen: a title, one input line, and the machine's load on
+    /// the right like every other screen.
+    fn draw_start(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        draft: &str,
+        notice: Option<&str>,
+        popup: Option<(&[&Command], usize)>,
+    ) {
+        let amber = Color::Rgb(0xf0, 0xa0, 0x4b);
+        let dim = Style::new().fg(Color::Rgb(0x9a, 0x8e, 0x80));
+        let side_w = if area.width >= 100 { 38 } else { 0 };
+        let [main, side] =
+            Layout::horizontal([Constraint::Min(0), Constraint::Length(side_w)]).areas(area);
+        let [_, title, _, label, input, hint, _] = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(1),
+            Constraint::Length(2),
+            Constraint::Length(1),
+            Constraint::Length(3),
+            Constraint::Length(2),
+            Constraint::Fill(1),
+        ])
+        .areas(main);
+        let width = input.width.min(76);
+        let centred = |r: Rect| Rect {
+            x: r.x + r.width.saturating_sub(width) / 2,
+            width,
+            ..r
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                "forge",
+                Style::new().fg(amber).add_modifier(Modifier::BOLD),
+            ))
+            .alignment(Alignment::Center),
+            title,
+        );
+        frame.render_widget(
+            Paragraph::new(Span::styled("what should the agent do?", dim)),
+            centred(label),
+        );
+        let text: String = draft
+            .chars()
+            .rev()
+            .take(width.saturating_sub(6) as usize)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("› ", Style::new().fg(amber)),
+                Span::raw(text),
+                Span::styled("▏", Style::new().fg(amber)),
+            ]))
+            .block(Block::bordered().border_style(Style::new().fg(amber))),
+            centred(input),
+        );
+        if let Some((found, selected)) = popup {
+            commands::draw_popup(frame, main, centred(input), found, selected);
+        }
+        if let Some(notice) = notice {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    watch_clean(notice),
+                    Style::new().fg(self.level.color()),
+                )),
+                centred(hint),
+            );
+        }
+        if side_w > 0 {
+            let cpu = self
+                .reading
+                .cpu_percent
+                .map_or("--".to_owned(), |p| format!("{p}%"));
+            let ram = self
+                .reading
+                .ram
+                .map_or("--".to_owned(), metrics::format_ram);
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled("cpu ", dim),
+                    Span::raw(cpu),
+                    Span::styled(" · ram ", dim),
+                    Span::raw(ram),
+                ]))
+                .block(
+                    Block::new()
+                        .borders(ratatui::widgets::Borders::LEFT)
+                        .border_style(Style::new().fg(Color::Rgb(0x6f, 0x65, 0x5a)))
+                        .padding(ratatui::widgets::Padding::horizontal(1)),
+                ),
+                side,
+            );
+        }
     }
 
     fn on_key(&mut self, key: KeyEvent, screen: Size) -> Flow {
+        if self.overlay.is_some() {
+            return self.on_overlay_key(key);
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // Ctrl+P is opencode's palette key; here it just types the slash.
+        if ctrl && key.code == KeyCode::Char('p') && self.draft().is_empty() {
+            self.set_draft("/".into());
+            self.cmd_sel = 0;
+            return Flow::Continue;
+        }
+        if let Some(found) = self.popup() {
+            let before = self.draft().to_owned();
+            match key.code {
+                KeyCode::Up if !found.is_empty() => {
+                    self.cmd_sel = (self.cmd_sel + found.len() - 1) % found.len();
+                    return Flow::Continue;
+                }
+                KeyCode::Down if !found.is_empty() => {
+                    self.cmd_sel = (self.cmd_sel + 1) % found.len();
+                    return Flow::Continue;
+                }
+                KeyCode::Tab => {
+                    if let Some(c) = found.get(self.cmd_sel) {
+                        self.set_draft(format!("/{}", c.name));
+                    }
+                    return Flow::Continue;
+                }
+                KeyCode::Esc => {
+                    self.set_draft(String::new());
+                    return Flow::Continue;
+                }
+                KeyCode::Enter => {
+                    let Some(c) = found.get(self.cmd_sel) else {
+                        self.notify(format!("unknown command {} (// sends a slash)", before));
+                        return Flow::Continue;
+                    };
+                    self.set_draft(String::new());
+                    self.cmd_sel = 0;
+                    return self.run_command(c.cmd);
+                }
+                _ => {}
+            }
+            let flow = self.on_screen_key(key, screen);
+            if self.draft() != before {
+                self.cmd_sel = 0;
+            }
+            return flow;
+        }
+        self.on_screen_key(key, screen)
+    }
+
+    fn on_screen_key(&mut self, key: KeyEvent, screen: Size) -> Flow {
         let action = match &mut self.screen {
-            Screen::Fleet => return self.on_fleet_key(key),
+            Screen::Start { .. } => return self.on_start_key(key),
             Screen::Watch(watch) => watch.on_key(key, screen),
         };
         match action {
             Action::None => {}
-            Action::Back => {
-                self.screen = Screen::Fleet;
-                // Show the list as it is now, not as it was a second ago.
-                self.next_refresh = Instant::now();
-            }
+            // With no list to go back to, leaving the watch pane leaves forge.
+            // The session keeps running.
+            Action::Back => return Flow::Quit,
             Action::Cancel => {
                 let result = self.send(Request::Cancel);
                 self.note(result.map(|()| "cancel sent".to_owned()));
@@ -275,28 +597,137 @@ impl App {
         Flow::Continue
     }
 
-    fn on_fleet_key(&mut self, key: KeyEvent) -> Flow {
-        match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => return Flow::Quit,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                return Flow::Quit;
+    fn run_command(&mut self, cmd: Cmd) -> Flow {
+        match cmd {
+            Cmd::Exit => return Flow::Quit,
+            Cmd::Help => self.overlay = Some(Overlay::Help),
+            Cmd::Connect => {
+                self.overlay = Some(Overlay::Account(Box::new(self.accounts.connect())));
             }
-            KeyCode::Char('j') | KeyCode::Down => self.fleet.move_selection(1),
-            KeyCode::Char('k') | KeyCode::Up => self.fleet.move_selection(-1),
-            KeyCode::Enter => self.open(),
+            Cmd::Model => match self.accounts.model() {
+                Ok(flow) => self.overlay = Some(Overlay::Account(Box::new(flow))),
+                Err(why) => self.notify(why),
+            },
+            Cmd::New => {
+                self.screen = Screen::Start {
+                    draft: String::new(),
+                    notice: None,
+                };
+            }
+            Cmd::Cancel => {
+                let result = self.send(Request::Cancel);
+                self.note(result.map(|()| "cancel sent".to_owned()));
+            }
+            Cmd::Diff => {
+                if let Screen::Watch(watch) = &mut self.screen
+                    && !watch.show_diff()
+                {
+                    watch.notice = Some("the agent has not changed any file yet".into());
+                    self.level = Level::Info;
+                }
+            }
+            Cmd::Sessions => match forge::session::list::list(&self.sessions) {
+                Ok(list) if list.is_empty() => {
+                    self.notify_with("no sessions yet".into(), Level::Info)
+                }
+                Ok(list) => {
+                    let items = list
+                        .into_iter()
+                        .map(|l| {
+                            let line = match &l.summary {
+                                Ok(s) => format!(
+                                    "{:<17} {}",
+                                    s.state.label(),
+                                    crate::render::one_line(s.prompt.as_deref().unwrap_or(""), 80)
+                                ),
+                                Err(_) => "unreadable log".to_owned(),
+                            };
+                            (l.id, line)
+                        })
+                        .collect();
+                    self.overlay = Some(Overlay::Sessions { items, sel: 0 });
+                }
+                Err(error) => self.notify(error.to_string()),
+            },
+        }
+        Flow::Continue
+    }
+
+    fn account_next(&mut self, next: accounts::Next) {
+        match next {
+            accounts::Next::Open(flow) => self.overlay = Some(Overlay::Account(Box::new(flow))),
+            accounts::Next::Close(note) => {
+                self.overlay = None;
+                if let Some(Note { text, level }) = note {
+                    self.notify_with(text, level);
+                }
+            }
+        }
+    }
+
+    fn on_overlay_key(&mut self, key: KeyEvent) -> Flow {
+        // A key being typed must not be able to quit by accident, and Ctrl-C
+        // there means "cancel this", which the flow handles itself.
+        if let Some(Overlay::Account(_)) = &self.overlay {
+            let Some(Overlay::Account(flow)) = self.overlay.take() else {
+                return Flow::Continue;
+            };
+            self.account_next(self.accounts.on_key(*flow, key));
+            return Flow::Continue;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('c') {
+            return Flow::Quit;
+        }
+        let Some(Overlay::Sessions { items, sel }) = &mut self.overlay else {
+            // Help: any key closes it.
+            self.overlay = None;
+            return Flow::Continue;
+        };
+        match key.code {
+            KeyCode::Up => *sel = (*sel + items.len() - 1) % items.len(),
+            KeyCode::Down => *sel = (*sel + 1) % items.len(),
+            KeyCode::Enter => {
+                let id = items[*sel].0.clone();
+                self.overlay = None;
+                if let Err(error) = self.open(&id) {
+                    self.notify(error);
+                }
+            }
+            KeyCode::Esc => self.overlay = None,
             _ => {}
         }
         Flow::Continue
     }
 
-    fn open(&mut self) {
-        let Some(id) = self.fleet.selected_id().map(str::to_owned) else {
-            return;
+    fn on_start_key(&mut self, key: KeyEvent) -> Flow {
+        let Screen::Start { draft, notice } = &mut self.screen else {
+            return Flow::Continue;
         };
-        match Watch::new(&self.sessions, &id) {
-            Ok(watch) => self.screen = Screen::Watch(Box::new(watch)),
-            Err(error) => self.fleet.fail(error.to_string()),
+        match key.code {
+            KeyCode::Esc => return Flow::Quit,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return Flow::Quit;
+            }
+            KeyCode::Char(c) => draft.push(c),
+            KeyCode::Backspace => {
+                draft.pop();
+            }
+            KeyCode::Enter if !draft.trim().is_empty() => {
+                let prompt = draft.trim().to_owned();
+                // A failed start (no key, say) keeps the text so it can be
+                // fixed and sent again.
+                if let Err(error) = self.start(prompt)
+                    && let Screen::Start { notice, .. } = &mut self.screen
+                {
+                    *notice = Some(error);
+                }
+                return Flow::Continue;
+            }
+            _ => {}
         }
+        *notice = None;
+        Flow::Continue
     }
 
     /// The control socket client is async; this thread is not. `block_on` is
@@ -356,13 +787,93 @@ impl App {
     }
 
     fn note(&mut self, result: Result<String, String>) {
+        self.level = if result.is_ok() {
+            Level::Info
+        } else {
+            Level::Bad
+        };
         if let Screen::Watch(watch) = &mut self.screen {
             watch.notice = Some(result.unwrap_or_else(|error| error)).filter(|n| !n.is_empty());
         }
     }
 }
 
-fn event_loop(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
+fn draw_overlay(frame: &mut Frame, area: Rect, overlay: &Overlay, accounts: &accounts::Accounts) {
+    let amber = Color::Rgb(0xf0, 0xa0, 0x4b);
+    let dim = Style::new().fg(Color::Rgb(0x9a, 0x8e, 0x80));
+    let (title, lines, selected): (String, Vec<Line>, Option<usize>) = match overlay {
+        Overlay::Account(flow) => accounts::view(flow, accounts),
+        Overlay::Help => {
+            let mut lines: Vec<Line> = commands::ALL
+                .iter()
+                .map(|c| {
+                    Line::from(vec![
+                        Span::styled(format!("/{:<10}", c.name), Style::new().fg(amber)),
+                        Span::styled(c.help, dim),
+                    ])
+                })
+                .collect();
+            lines.push(Line::raw(""));
+            for (k, what) in [
+                ("Enter", "send; with a question open, allow"),
+                ("Esc", "back out: text, then deny, then diff, then leave"),
+                ("Ctrl-P", "open the command list"),
+                ("Alt ↑↓", "pick a changed file, Alt [ ] its hunks"),
+                ("F4", "cancel the run"),
+                ("//", "start a message with a slash"),
+            ] {
+                lines.push(Line::from(vec![
+                    Span::styled(format!("{k:<10}"), Style::new().fg(amber)),
+                    Span::styled(what, dim),
+                ]));
+            }
+            (" help · any key closes ".to_owned(), lines, None)
+        }
+        Overlay::Sessions { items, sel } => (
+            " sessions · ↑↓ pick · Enter open · Esc close ".to_owned(),
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, (id, line))| {
+                    let style = if i == *sel {
+                        Style::new().add_modifier(Modifier::REVERSED)
+                    } else {
+                        Style::new()
+                    };
+                    Line::styled(format!(" {id}  {line}"), style)
+                })
+                .collect(),
+            Some(*sel),
+        ),
+    };
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let width = area.width.min(100);
+    let rect = Rect {
+        x: area.x + area.width.saturating_sub(width) / 2,
+        y: area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    // Keep the highlighted row on screen in a long list.
+    let skip = selected.map_or(0, |s| s.saturating_sub(height.saturating_sub(3) as usize));
+    let shown: Vec<Line> = lines.into_iter().skip(skip).collect();
+    frame.render_widget(ratatui::widgets::Clear, rect);
+    frame.render_widget(
+        Paragraph::new(shown).block(
+            Block::bordered()
+                .title(title)
+                .border_style(Style::new().fg(amber)),
+        ),
+        rect,
+    );
+}
+
+/// Text that came from a person or a worker, made safe for the screen.
+fn watch_clean(text: &str) -> String {
+    crate::render::one_line(text, 200)
+}
+
+fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
     loop {
         app.tick();
         terminal.draw(|frame| app.draw(frame))?;
@@ -398,7 +909,6 @@ mod tests {
     use forge::agent::events::{ApprovalChoice, Event as LogEvent, EventPayload};
     use forge::security::permissions::{ApprovalRequest, Approver};
     use forge::session::control::serve;
-    use metrics::Ram;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use serde_json::json;
@@ -469,60 +979,80 @@ mod tests {
         std::fs::write(dir.join(format!("{id}.jsonl")), text + "\n").unwrap();
     }
 
+    /// Enter ignores a question's first instant; tests act as a slow person.
+    fn age_questions(app: &mut App) {
+        let Screen::Watch(w) = &mut app.screen else {
+            panic!("not watching")
+        };
+        w.age_questions_for_test();
+    }
+
     fn watching(dir: &Path, rt: &tokio::runtime::Runtime) -> App {
         waiting_log(dir, "s1");
-        let mut app = App::new(dir, rt.handle().clone());
-        app.tick();
-        app.on_key(press(KeyCode::Enter), SCREEN);
+        let mut app = App::new(dir, rt.handle().clone(), Vec::new());
+        app.open("s1").unwrap();
         app.tick();
         app
     }
 
     #[test]
-    fn the_status_bar_shows_cpu_and_ram_on_every_screen() {
+    fn it_opens_on_an_input_line_and_typing_fills_it() {
         let rt = runtime();
-        let mut app = App::new(Path::new("/nonexistent"), rt.handle().clone());
-        app.reading = Reading {
-            cpu_percent: Some(12),
-            ram: Some(Ram {
-                used_kb: 6_000_000,
-                total_kb: 16_000_000,
-            }),
-        };
+        let mut app = App::new(Path::new("/nonexistent"), rt.handle().clone(), Vec::new());
+        for c in "fix it".chars() {
+            app.on_key(press(KeyCode::Char(c)), SCREEN);
+        }
+        app.on_key(press(KeyCode::Backspace), SCREEN);
         let shown = render(&app);
         println!("{shown}");
-        assert!(shown.contains("cpu 12%  ram 5.7/15.3G"));
-        assert!(shown.contains(" Enter  watch"));
-
-        app.reading = Reading::default();
-        assert!(
-            render(&app).contains("cpu --  ram --"),
-            "unread is dashes, not zero"
-        );
+        assert!(shown.contains("what should the agent do?"));
+        assert!(shown.contains("› fix i▏"), "{shown}");
+        assert!(shown.contains(" Enter  start"));
     }
 
     #[test]
-    fn enter_watches_the_selected_session_and_q_comes_back() {
+    fn a_task_that_cannot_start_keeps_the_text_and_says_why() {
+        // Not a forge binary and no sessions dir: starting fails, whatever the
+        // reason; the text must survive so it can be sent again.
+        let rt = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(
+            &dir.path().join("sessions"),
+            rt.handle().clone(),
+            vec!["--no-such-flag".into()],
+        );
+        for c in "hello".chars() {
+            app.on_key(press(KeyCode::Char(c)), SCREEN);
+        }
+        assert_eq!(app.on_key(press(KeyCode::Enter), SCREEN), Flow::Continue);
+        let Screen::Start { draft, notice } = &app.screen else {
+            panic!("should still be on the start screen");
+        };
+        assert_eq!(draft, "hello");
+        assert!(notice.is_some(), "the failure is shown");
+    }
+
+    #[test]
+    fn opening_a_session_watches_it_and_esc_leaves_it_running() {
         let dir = tempfile::tempdir().unwrap();
         let rt = runtime();
         let mut app = watching(dir.path(), &rt);
         let shown = render(&app);
         println!("{shown}");
-        assert!(shown.contains("watching s1"));
-        assert!(shown.contains("you   build it"));
+        assert!(shown.contains("session s1"));
+        assert!(shown.contains("› build it"), "{shown}");
         assert!(shown.contains("bash wants to run: runs a command"));
         assert!(shown.contains("make"), "the dialog shows the command");
-        assert!(shown.contains("cpu "), "the bar is still there");
 
-        assert_eq!(
-            app.on_key(press(KeyCode::Char('q')), SCREEN),
-            Flow::Continue
-        );
-        assert!(matches!(app.screen, Screen::Fleet));
+        // Esc with a question open denies it; once that is out of the way it
+        // leaves. Either way the session lives on. Ctrl-C leaves directly.
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(app.on_key(ctrl_c, SCREEN), Flow::Quit);
+        assert_eq!(app.last.as_deref(), Some("s1"));
     }
 
     #[test]
-    fn y_sends_an_allow_that_the_waiting_session_receives() {
+    fn enter_sends_an_allow_that_the_waiting_session_receives() {
         let dir = tempfile::tempdir().unwrap();
         let rt = runtime();
         let (_server, approver) = rt
@@ -540,17 +1070,15 @@ mod tests {
         });
         let mut app = watching(dir.path(), &rt);
 
-        app.on_key(press(KeyCode::Char('y')), SCREEN);
+        age_questions(&mut app);
+        app.on_key(press(KeyCode::Enter), SCREEN);
 
         assert_eq!(rt.block_on(waiting).unwrap(), ApprovalChoice::Allow);
         let Screen::Watch(watch) = &app.screen else {
             panic!("left the watch")
         };
         assert!(watch.notice.is_none(), "{:?}", watch.notice);
-        assert!(
-            !render(&app).contains("deny (default)"),
-            "the dialog closed"
-        );
+        assert!(!render(&app).contains("wants to run"), "the dialog closed");
     }
 
     #[test]
@@ -561,7 +1089,7 @@ mod tests {
             .block_on(async { serve(dir.path(), "s1", CancellationToken::new()) })
             .unwrap();
         let mut app = watching(dir.path(), &rt);
-        for key in "ihello".chars() {
+        for key in "hello".chars() {
             app.on_key(press(KeyCode::Char(key)), SCREEN);
         }
         app.on_key(press(KeyCode::Enter), SCREEN);
@@ -597,7 +1125,7 @@ mod tests {
                 .await
         });
         let mut app = watching(dir.path(), &rt);
-        for key in "iuse ninja".chars() {
+        for key in "use ninja".chars() {
             app.on_key(press(KeyCode::Char(key)), SCREEN);
         }
         app.on_key(press(KeyCode::Enter), SCREEN);
@@ -769,7 +1297,7 @@ mod tests {
         let rt = runtime();
         // No server: nobody is listening on the socket.
         let mut app = watching(dir.path(), &rt);
-        for key in "ihello".chars() {
+        for key in "hello".chars() {
             app.on_key(press(KeyCode::Char(key)), SCREEN);
         }
         app.on_key(press(KeyCode::Enter), SCREEN);
@@ -786,7 +1314,7 @@ mod tests {
     }
 
     #[test]
-    fn n_sends_a_deny() {
+    fn esc_sends_a_deny() {
         let dir = tempfile::tempdir().unwrap();
         let rt = runtime();
         let (_server, approver) = rt
@@ -803,12 +1331,12 @@ mod tests {
                 .await
         });
         let mut app = watching(dir.path(), &rt);
-        app.on_key(press(KeyCode::Char('n')), SCREEN);
+        app.on_key(press(KeyCode::Esc), SCREEN);
         assert_eq!(rt.block_on(waiting).unwrap(), ApprovalChoice::Deny);
     }
 
     #[test]
-    fn f4_cancels_the_session_and_q_does_not() {
+    fn f4_cancels_the_session_and_leaving_does_not() {
         let dir = tempfile::tempdir().unwrap();
         let rt = runtime();
         let cancel = CancellationToken::new();
@@ -817,7 +1345,10 @@ mod tests {
             .unwrap();
         let mut app = watching(dir.path(), &rt);
 
-        app.on_key(press(KeyCode::Char('q')), SCREEN);
+        app.on_key(
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            SCREEN,
+        );
         std::thread::sleep(Duration::from_millis(100));
         assert!(!cancel.is_cancelled(), "leaving must not stop the session");
 
@@ -836,42 +1367,489 @@ mod tests {
         let rt = runtime();
         // No socket: the session is not running.
         let mut app = watching(dir.path(), &rt);
-        app.on_key(press(KeyCode::Char('y')), SCREEN);
+        age_questions(&mut app);
+        app.on_key(press(KeyCode::Enter), SCREEN);
         let shown = render(&app);
         assert!(shown.contains("is not running"), "{shown}");
         assert!(
-            shown.contains("deny (default)"),
+            shown.contains("wants to run"),
             "the question must stay open"
         );
     }
 
     #[test]
-    fn q_esc_and_ctrl_c_quit_from_the_fleet_and_c_alone_does_not() {
+    fn esc_and_ctrl_c_quit_from_the_start_screen_and_q_is_just_a_letter() {
         let rt = runtime();
-        let mut app = App::new(Path::new("/nonexistent"), rt.handle().clone());
+        let mut app = App::new(Path::new("/nonexistent"), rt.handle().clone(), Vec::new());
         for key in [
-            press(KeyCode::Char('q')),
             press(KeyCode::Esc),
             KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
         ] {
             assert_eq!(app.on_key(key, SCREEN), Flow::Quit, "{key:?}");
         }
         assert_eq!(
-            app.on_key(press(KeyCode::Char('c')), SCREEN),
+            app.on_key(press(KeyCode::Char('q')), SCREEN),
             Flow::Continue
         );
     }
 
     #[test]
-    fn opening_a_session_whose_log_vanished_says_so_and_stays_on_the_list() {
+    fn opening_a_session_whose_log_does_not_exist_says_so() {
         let dir = tempfile::tempdir().unwrap();
         let rt = runtime();
-        waiting_log(dir.path(), "s1");
-        let mut app = App::new(dir.path(), rt.handle().clone());
-        app.tick();
-        std::fs::remove_file(dir.path().join("s1.jsonl")).unwrap();
+        let mut app = App::new(dir.path(), rt.handle().clone(), Vec::new());
+        assert!(app.open("nope").is_err());
+        assert!(matches!(app.screen, Screen::Start { .. }));
+    }
+
+    fn type_str(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.on_key(press(KeyCode::Char(c)), SCREEN);
+        }
+    }
+
+    #[test]
+    fn a_slash_opens_the_command_list_and_enter_runs_the_highlighted_one() {
+        let rt = runtime();
+        let mut app = App::new(Path::new("/nonexistent"), rt.handle().clone(), Vec::new());
+        type_str(&mut app, "/");
+        let shown = render(&app);
+        // Without a session only the commands that make sense are listed.
+        assert!(
+            shown.contains("/exit") && shown.contains("/help"),
+            "{shown}"
+        );
+        assert!(!shown.contains("/cancel"), "{shown}");
+        type_str(&mut app, "he");
+        assert_eq!(app.on_key(press(KeyCode::Enter), SCREEN), Flow::Continue);
+        assert!(matches!(app.overlay, Some(Overlay::Help)));
+        assert!(app.draft().is_empty(), "the command text is consumed");
+        assert!(render(&app).contains("any key closes"));
+        app.on_key(press(KeyCode::Char('x')), SCREEN);
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn exit_leaves_and_tab_completes_and_esc_closes_the_list() {
+        let rt = runtime();
+        let mut app = App::new(Path::new("/nonexistent"), rt.handle().clone(), Vec::new());
+        type_str(&mut app, "/qu");
+        app.on_key(press(KeyCode::Tab), SCREEN);
+        assert_eq!(app.draft(), "/exit", "the alias completes to the command");
+        assert_eq!(app.on_key(press(KeyCode::Enter), SCREEN), Flow::Quit);
+
+        let mut app = App::new(Path::new("/nonexistent"), rt.handle().clone(), Vec::new());
+        type_str(&mut app, "/he");
+        app.on_key(press(KeyCode::Esc), SCREEN);
+        assert!(app.draft().is_empty() && app.popup().is_none());
+    }
+
+    #[test]
+    fn a_slash_line_is_never_a_task_or_a_message() {
+        // Boundary 3: an unknown command is a notice, not text for the model.
+        let rt = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::new(
+            &dir.path().join("s"),
+            rt.handle().clone(),
+            vec!["--bad".into()],
+        );
+        type_str(&mut app, "/nonsense");
         app.on_key(press(KeyCode::Enter), SCREEN);
-        assert!(matches!(app.screen, Screen::Fleet));
-        assert!(render(&app).contains("no session"));
+        let Screen::Start { draft, notice } = &app.screen else {
+            panic!("left the start screen")
+        };
+        assert_eq!(draft, "/nonsense");
+        assert!(
+            notice
+                .as_deref()
+                .is_some_and(|n| n.contains("unknown command"))
+        );
+    }
+
+    #[test]
+    fn two_slashes_send_a_message_that_starts_with_a_slash() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let (server, _approver) = rt
+            .block_on(async { serve(dir.path(), "s1", CancellationToken::new()) })
+            .unwrap();
+        // No question open, so the message goes through Say.
+        let log = dir.path().join("s2.jsonl");
+        let _ = log;
+        let mut app = watching(dir.path(), &rt);
+        let Screen::Watch(w) = &mut app.screen else {
+            panic!()
+        };
+        w.age_questions_for_test();
+        // Answer the question out of the way: deny it.
+        app.on_key(press(KeyCode::Esc), SCREEN);
+        type_str(&mut app, "//etc is odd");
+        assert!(app.popup().is_none());
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        let mut got = Vec::new();
+        for _ in 0..200 {
+            got = server.inbox().drain();
+            if !got.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(got, ["//etc is odd"]);
+    }
+
+    #[test]
+    fn the_list_stays_out_of_the_way_of_an_open_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let mut app = watching(dir.path(), &rt);
+        type_str(&mut app, "/why not");
+        assert!(app.popup().is_none(), "a reason may start with a slash");
+        let mut app = watching(dir.path(), &rt);
+        type_str(&mut app, "/x");
+        assert!(!render(&app).contains("commands"), "{}", render(&app));
+    }
+
+    #[test]
+    fn sessions_lists_them_and_enter_switches() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        waiting_log(dir.path(), "other");
+        let mut app = watching(dir.path(), &rt);
+        // Clear the question so the popup can show.
+        let Screen::Watch(w) = &mut app.screen else {
+            panic!()
+        };
+        w.close_questions_for_test();
+        type_str(&mut app, "/sessions");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        let shown = render(&app);
+        assert!(shown.contains("other") && shown.contains("s1"), "{shown}");
+        app.on_key(press(KeyCode::Down), SCREEN);
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        assert!(app.overlay.is_none());
+        let Screen::Watch(w) = &app.screen else {
+            panic!()
+        };
+        assert!(w.id == "s1" || w.id == "other");
+        assert_eq!(app.last.as_deref(), Some(w.id.as_str()));
+    }
+
+    #[test]
+    fn new_goes_back_to_the_start_screen_and_leaves_the_session_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let cancel = CancellationToken::new();
+        let (_server, _approver) = rt
+            .block_on(async { serve(dir.path(), "s1", cancel.clone()) })
+            .unwrap();
+        let mut app = watching(dir.path(), &rt);
+        let Screen::Watch(w) = &mut app.screen else {
+            panic!()
+        };
+        w.close_questions_for_test();
+        type_str(&mut app, "/new");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        assert!(matches!(app.screen, Screen::Start { .. }));
+        assert!(!cancel.is_cancelled());
+    }
+
+    /// Answers without a network: the models it lists, and whether they fit.
+    struct FakeNet {
+        models: Vec<String>,
+        reject: bool,
+        fits: bool,
+    }
+
+    impl accounts::Net for FakeNet {
+        fn models(
+            &self,
+            _: &'static forge::providers::catalog::ProviderInfo,
+            _: String,
+            _: Option<String>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Vec<String>, forge::providers::provider::ProviderError>,
+                    > + Send,
+            >,
+        > {
+            let (models, reject) = (self.models.clone(), self.reject);
+            Box::pin(async move {
+                if reject {
+                    Err(forge::providers::provider::ProviderError::Auth("no".into()))
+                } else {
+                    Ok(models)
+                }
+            })
+        }
+
+        fn verdict(
+            &self,
+            _: &'static forge::providers::catalog::ProviderInfo,
+            _: String,
+            _: Option<String>,
+            model: String,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = forge::providers::qualify::Verdict> + Send>,
+        > {
+            use forge::providers::qualify::{Check, Status, Verdict};
+            let fits = self.fits;
+            Box::pin(async move {
+                Verdict {
+                    model,
+                    checks: vec![Check {
+                        name: "tool call",
+                        required: true,
+                        status: if fits {
+                            Status::Pass
+                        } else {
+                            Status::Fail("ignored the tool".into())
+                        },
+                    }],
+                }
+            })
+        }
+    }
+
+    fn account_app(rt: &tokio::runtime::Runtime, home: &Path, net: FakeNet) -> App {
+        std::fs::create_dir_all(home).unwrap();
+        let mut app = App::new(&home.join("sessions"), rt.handle().clone(), Vec::new());
+        app.accounts.net = std::sync::Arc::new(net);
+        app.accounts.env = std::sync::Arc::new(|_| None);
+        app
+    }
+
+    /// Tick until the overlay stops saying it is working.
+    fn settle(app: &mut App) {
+        for _ in 0..200 {
+            app.tick();
+            let busy = matches!(&app.overlay, Some(Overlay::Account(f)) if matches!(**f, accounts::Flow::Working { .. }));
+            if !busy {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("still working");
+    }
+
+    const SECRET: &str = "sk-test-0123456789abcdef";
+
+    #[test]
+    fn connect_picks_a_provider_asks_the_key_hidden_and_saves_only_a_working_model() {
+        let rt = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let net = FakeNet {
+            models: vec!["gpt-a".into(), "gpt-b".into()],
+            reject: false,
+            fits: true,
+        };
+        let mut app = account_app(&rt, dir.path(), net);
+        type_str(&mut app, "/connect");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        let shown = render(&app);
+        assert!(
+            shown.contains("OpenRouter") && shown.contains("Ollama"),
+            "{shown}"
+        );
+
+        // openai is second in the catalog.
+        app.on_key(press(KeyCode::Down), SCREEN);
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        type_str(&mut app, SECRET);
+        let shown = render(&app);
+        assert!(
+            !shown.contains(SECRET),
+            "the key must not be drawn: {shown}"
+        );
+        assert!(shown.contains("••••"), "{shown}");
+        // Boundary: it went into the overlay, not the draft that would be a task.
+        assert!(app.draft().is_empty());
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        assert!(
+            !dir.path().join("credentials.json").exists(),
+            "nothing is saved before the model passes"
+        );
+        settle(&mut app);
+        assert!(render(&app).contains("gpt-b"));
+
+        app.on_key(press(KeyCode::Down), SCREEN);
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        settle(&mut app);
+
+        assert!(app.overlay.is_none());
+        let sel = forge::providers::selection::Selection::in_dir(dir.path())
+            .selected()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (sel.provider.as_str(), sel.model.as_str()),
+            ("openai", "gpt-b")
+        );
+        let stored = forge::providers::credentials::Credentials::in_dir(dir.path())
+            .get("openai")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.expose(), SECRET);
+        let Screen::Start { notice, .. } = &app.screen else {
+            panic!()
+        };
+        assert!(notice.as_deref().is_some_and(|n| n.contains("gpt-b")));
+        assert_eq!(
+            app.level,
+            Level::Good,
+            "a working connect is not drawn as an error"
+        );
+    }
+
+    #[test]
+    fn a_rejected_key_goes_back_to_the_key_step_and_saves_nothing() {
+        let rt = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let net = FakeNet {
+            models: vec![],
+            reject: true,
+            fits: true,
+        };
+        let mut app = account_app(&rt, dir.path(), net);
+        type_str(&mut app, "/connect");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        type_str(&mut app, SECRET);
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        settle(&mut app);
+        let shown = render(&app);
+        assert!(shown.contains("rejected that key"), "{shown}");
+        assert!(!shown.contains(SECRET));
+        assert!(!dir.path().join("credentials.json").exists());
+    }
+
+    #[test]
+    fn a_model_that_fails_its_test_is_kept_only_by_a_deliberate_u() {
+        let rt = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let net = FakeNet {
+            models: vec!["weak".into()],
+            reject: false,
+            fits: false,
+        };
+        let mut app = account_app(&rt, dir.path(), net);
+        type_str(&mut app, "/connect");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        app.on_key(press(KeyCode::Down), SCREEN);
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        type_str(&mut app, SECRET);
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        settle(&mut app);
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        settle(&mut app);
+        let shown = render(&app);
+        assert!(
+            shown.contains("FAIL") && shown.contains("ignored the tool"),
+            "{shown}"
+        );
+        // A stray Enter keeps nothing.
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        assert!(
+            forge::providers::selection::Selection::in_dir(dir.path())
+                .selected()
+                .unwrap()
+                .is_none()
+        );
+        app.on_key(press(KeyCode::Char('u')), SCREEN);
+        assert_eq!(
+            forge::providers::selection::Selection::in_dir(dir.path())
+                .selected()
+                .unwrap()
+                .unwrap()
+                .model,
+            "weak"
+        );
+    }
+
+    #[test]
+    fn model_needs_a_connected_provider_then_lists_its_models_and_never_copies_an_env_key() {
+        let rt = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let net = FakeNet {
+            models: vec!["m1".into(), "m2".into()],
+            reject: false,
+            fits: true,
+        };
+        let mut app = account_app(&rt, dir.path(), net);
+        type_str(&mut app, "/model");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        let Screen::Start { notice, .. } = &app.screen else {
+            panic!()
+        };
+        assert!(notice.as_deref().is_some_and(|n| n.contains("/connect")));
+
+        // Connected through an environment key: used, never stored.
+        forge::providers::selection::Selection::in_dir(dir.path())
+            .select("openai", "m1")
+            .unwrap();
+        app.accounts.env = std::sync::Arc::new(|name| {
+            (name == "OPENAI_API_KEY").then(|| "sk-from-env-0123456789".to_owned())
+        });
+        type_str(&mut app, "/model");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        settle(&mut app);
+        assert!(render(&app).contains("m2"));
+        type_str(&mut app, "m2");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        settle(&mut app);
+        assert!(app.overlay.is_none());
+        assert_eq!(
+            forge::providers::selection::Selection::in_dir(dir.path())
+                .selected()
+                .unwrap()
+                .unwrap()
+                .model,
+            "m2"
+        );
+        assert!(
+            !dir.path().join("credentials.json").exists(),
+            "an environment key is not copied to disk"
+        );
+    }
+
+    #[test]
+    fn the_model_list_shows_each_models_price_when_the_list_has_one() {
+        let rt = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let net = FakeNet {
+            models: vec!["priced".into(), "mystery".into()],
+            reject: false,
+            fits: true,
+        };
+        let mut app = account_app(&rt, dir.path(), net);
+        let mut book = forge::providers::pricing::PriceBook::default();
+        book.insert(
+            "openai",
+            "priced",
+            forge::providers::pricing::Price {
+                input: 2.0,
+                output: 10.0,
+                cache_read: None,
+            },
+        );
+        book.save(dir.path()).unwrap();
+        forge::providers::selection::Selection::in_dir(dir.path())
+            .select("openai", "priced")
+            .unwrap();
+        app.accounts.env = std::sync::Arc::new(|n| {
+            (n == "OPENAI_API_KEY").then(|| "sk-env-0123456789ab".to_owned())
+        });
+        type_str(&mut app, "/model");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        settle(&mut app);
+        let shown = render(&app);
+        assert!(shown.contains("$2 in / $10 out per 1M"), "{shown}");
+        // No price is shown as nothing, never as free.
+        let mystery = shown.lines().find(|l| l.contains("mystery")).unwrap();
+        assert!(
+            !mystery.contains('$') && !mystery.contains("free"),
+            "{mystery}"
+        );
     }
 }

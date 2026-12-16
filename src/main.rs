@@ -92,8 +92,24 @@ struct Cli {
 enum Command {
     /// List sessions and what each is doing.
     Ps,
-    /// A live fleet view of every session, with CPU and RAM. Read only.
-    Tui,
+    /// Type a task and watch the agent do it, answering its questions.
+    /// Closing it never stops it.
+    Tui {
+        /// What the agent should do. Without one, the screen asks.
+        prompt: Option<String>,
+        /// Watch an existing session (the id `forge ps` shows) instead.
+        #[arg(long, value_name = "ID", conflicts_with = "prompt")]
+        session: Option<String>,
+        /// Model to use [env: FORGE_MODEL]
+        #[arg(long)]
+        model: Option<String>,
+        /// What forge may do without asking.
+        #[arg(long, value_enum, default_value_t = Mode::Work)]
+        mode: Mode,
+        /// The model's context window in tokens (see `forge --help`).
+        #[arg(long)]
+        context_window: Option<u64>,
+    },
     /// Watch a session and answer its approvals. Closing this never stops it.
     Attach {
         /// The id `forge ps` shows.
@@ -138,7 +154,17 @@ async fn main() -> ExitCode {
     // None of these involve the model, so none needs a key.
     match &cli.command {
         Some(Command::Ps) => return ps(),
-        Some(Command::Tui) => return tui().await,
+        Some(Command::Tui {
+            prompt,
+            session,
+            model,
+            mode,
+            context_window,
+        }) => {
+            // The same options a detached run takes, minus the prompt.
+            let worker = worker_args(model, *mode, *context_window, None, None);
+            return tui(worker, prompt.clone(), session.clone()).await;
+        }
         Some(Command::Attach { id }) => return attach(id).await,
         Some(Command::Cancel { id }) => return cancel(id).await,
         Some(Command::Update) => return update::update().await,
@@ -374,21 +400,27 @@ fn home_sessions() -> Result<PathBuf, String> {
 }
 
 /// What the worker is run with: this command's own options, minus `--detach`.
-fn worker_args(cli: &Cli) -> Vec<String> {
+fn worker_args(
+    model: &Option<String>,
+    mode: Mode,
+    context_window: Option<u64>,
+    resume: Option<&String>,
+    prompt: Option<&String>,
+) -> Vec<String> {
     let mut args = Vec::new();
-    if let Some(model) = &cli.model {
+    if let Some(model) = model {
         args.extend(["--model".into(), model.clone()]);
     }
-    if let Some(name) = cli.mode.to_possible_value() {
+    if let Some(name) = mode.to_possible_value() {
         args.extend(["--mode".into(), name.get_name().to_owned()]);
     }
-    if let Some(window) = cli.context_window {
+    if let Some(window) = context_window {
         args.extend(["--context-window".into(), window.to_string()]);
     }
-    if let Some(id) = &cli.resume {
+    if let Some(id) = resume {
         args.extend(["--resume".into(), id.clone()]);
     }
-    args.extend(cli.prompt.clone());
+    args.extend(prompt.cloned());
     args
 }
 
@@ -396,7 +428,14 @@ async fn detach(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let sessions = home_sessions()?;
     // A resumed session keeps its id; a new one gets a fresh one.
     let id = cli.resume.clone().unwrap_or_else(new_session_id);
-    detach::start(&sessions, &id, &worker_args(cli)).await?;
+    let args = worker_args(
+        &cli.model,
+        cli.mode,
+        cli.context_window,
+        cli.resume.as_ref(),
+        cli.prompt.as_ref(),
+    );
+    detach::start(&sessions, &id, &args).await?;
     println!("{id}");
     eprintln!("forge: running in the background. Watch it with: forge attach {id}");
     Ok(())
@@ -440,7 +479,7 @@ async fn cancel(id: &str) -> ExitCode {
 
 /// NAIVE: unique enough for one user, but a long number to copy. `forge ps`
 /// lists them, so nobody has to.
-fn new_session_id() -> String {
+pub(crate) fn new_session_id() -> String {
     format!(
         "{}-{}",
         jiff::Timestamp::now().as_millisecond(),
@@ -452,7 +491,7 @@ fn sessions_dir(home: &Path) -> PathBuf {
     home.join(".forge-agent/sessions")
 }
 
-async fn tui() -> ExitCode {
+async fn tui(worker: Vec<String>, prompt: Option<String>, session: Option<String>) -> ExitCode {
     // A full-screen view needs a screen; into a pipe it would write escape codes.
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         eprintln!("forge: tui needs a terminal. For a script, use: forge ps");
@@ -461,15 +500,35 @@ async fn tui() -> ExitCode {
     // The view blocks on the keyboard, so it gets its own thread; it sends
     // requests back through this runtime's handle.
     let runtime = tokio::runtime::Handle::current();
+    // A day-old or missing price list is refreshed in the background, for the
+    // next session to read: a plain GET of a public file, carrying nothing
+    // about the user. `FORGE_PRICES_URL` points it elsewhere, or "off".
+    if let Some(home) = env::var_os("HOME") {
+        let dir = Path::new(&home).join(".forge-agent");
+        let url = env::var("FORGE_PRICES_URL")
+            .unwrap_or_else(|_| forge::providers::pricing::SOURCE.to_owned());
+        tokio::spawn(async move {
+            let _ = forge::providers::pricing::refresh(&dir, &url, false).await;
+        });
+    }
     let result = match home_sessions() {
-        Ok(dir) => tokio::task::spawn_blocking(move || tui::run(&dir, runtime))
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|ran| ran.map_err(|e| e.to_string())),
+        Ok(dir) => {
+            tokio::task::spawn_blocking(move || tui::run(&dir, runtime, worker, session, prompt))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|ran| ran.map_err(|e| e.to_string()))
+        }
         Err(error) => Err(error),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(last) => {
+            if let Some(id) = last {
+                eprintln!(
+                    "forge: session {id} keeps running. Back to it: forge tui --session {id}"
+                );
+            }
+            ExitCode::SUCCESS
+        }
         Err(error) => {
             eprintln!("forge: {error}");
             ExitCode::FAILURE
@@ -595,6 +654,14 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     };
     let mut runtime =
         Runtime::new(board.clone(), Arc::new(registry), config).with_approver(approver);
+    // Costs come from a cached price list, which `forge tui` keeps fresh.
+    // Not refreshed here: this runtime has one thread, and building an HTTP
+    // client blocks it long enough that a Ctrl-C at the prompt arrived before
+    // its handler was ready and killed the chat.
+    let forge_dir = home.join(".forge-agent");
+    if let Some(book) = forge::providers::pricing::PriceBook::load(&forge_dir) {
+        runtime = runtime.with_pricing(Arc::new(book));
+    }
     // Only a worker has a socket, so only a worker can be told things mid-run.
     if let Some(server) = &control {
         runtime = runtime.with_inbox(server.inbox());

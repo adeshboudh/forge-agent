@@ -104,6 +104,7 @@ fn wire_format_is_stable() {
             EventPayload::Usage {
                 input_tokens: 10,
                 output_tokens: 2,
+                cache_read_tokens: None,
                 cost_usd: None,
             },
             json!({"type": "usage", "inputTokens": 10, "outputTokens": 2}),
@@ -130,4 +131,21 @@ fn wire_format_is_stable() {
 fn unknown_event_type_is_rejected() {
     let bogus = json!({"type": "not.a.real.event", "seq": 0, "ts": "x", "turn": 0});
     assert!(serde_json::from_value::<Event>(bogus).is_err());
+}
+
+#[test]
+fn a_usage_event_without_cache_or_cost_still_reads_and_leaves_them_out() {
+    // Logs written before these fields existed must keep loading.
+    let old = r#"{"type":"usage","inputTokens":10,"outputTokens":2}"#;
+    let payload: EventPayload = serde_json::from_str(old).unwrap();
+    let EventPayload::Usage {
+        cache_read_tokens,
+        cost_usd,
+        ..
+    } = &payload
+    else {
+        panic!()
+    };
+    assert_eq!((*cache_read_tokens, *cost_usd), (None, None));
+    assert_eq!(serde_json::to_string(&payload).unwrap(), old);
 }

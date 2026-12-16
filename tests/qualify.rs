@@ -63,18 +63,43 @@ async fn the_second_request_carries_the_call_and_its_result_with_the_same_id() {
 }
 
 #[tokio::test]
-async fn a_model_that_answers_in_text_does_not_fit_and_is_not_asked_again() {
-    let provider = FakeProvider::new(vec![says("Sure, forge!")]);
+async fn a_model_that_answers_in_text_twice_does_not_fit_and_is_asked_no_more() {
+    let provider = FakeProvider::new(vec![says("Sure, forge!"), says("Sure, forge!")]);
     let v = run(&provider).await;
     assert!(!v.fits());
     assert!(v.why_not().unwrap().contains("text instead of calling"));
     assert_eq!(status(&v, "answers after a tool result"), Status::Skipped);
-    assert_eq!(provider.requests().len(), 1, "one request is all it earned");
+    assert!(v.why_not().unwrap().contains("tried 2 times"));
+    assert_eq!(provider.requests().len(), 2, "one retry, then it stops");
+}
+
+#[tokio::test]
+async fn a_bad_first_draw_is_forgiven_once() {
+    let provider = FakeProvider::new(vec![says("Sure!"), good_call(), says("You said forge.")]);
+    let v = run(&provider).await;
+    assert!(v.fits(), "{:?}", v.why_not());
+    assert_eq!(provider.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn an_empty_reply_after_the_result_is_forgiven_once_too() {
+    let provider = FakeProvider::new(vec![good_call(), says(""), says("You said forge.")]);
+    assert!(run(&provider).await.fits());
+}
+
+#[tokio::test]
+async fn the_probe_leaves_room_for_a_model_that_thinks_first() {
+    let provider = FakeProvider::new(vec![good_call(), says("ok")]);
+    run(&provider).await;
+    assert!(provider.requests()[0].max_tokens.unwrap() >= 2048);
 }
 
 #[tokio::test]
 async fn a_call_to_a_tool_that_was_not_offered_does_not_fit() {
-    let provider = FakeProvider::new(vec![calls_tool("read_file", json!({"word": "x"}))]);
+    let provider = FakeProvider::new(vec![
+        calls_tool("read_file", json!({"word": "x"})),
+        calls_tool("read_file", json!({"word": "x"})),
+    ]);
     let v = run(&provider).await;
     assert!(v.why_not().unwrap().contains("not offered"));
 }
@@ -82,7 +107,8 @@ async fn a_call_to_a_tool_that_was_not_offered_does_not_fit() {
 #[tokio::test]
 async fn arguments_that_were_not_json_do_not_fit() {
     // The adapter passes unparseable argument text through as a JSON string.
-    let provider = FakeProvider::new(vec![calls_tool("probe_echo", json!("{word: forge"))]);
+    let bad = || calls_tool("probe_echo", json!("{word: forge"));
+    let provider = FakeProvider::new(vec![bad(), bad()]);
     let v = run(&provider).await;
     assert!(!v.fits());
     assert!(v.why_not().unwrap().contains("arguments"));
@@ -97,7 +123,7 @@ async fn a_model_that_cannot_use_the_result_does_not_fit() {
             "called the tool again",
         ),
     ] {
-        let provider = FakeProvider::new(vec![good_call(), second]);
+        let provider = FakeProvider::new(vec![good_call(), second.clone(), second]);
         let v = run(&provider).await;
         assert!(!v.fits(), "{why}");
         assert!(v.why_not().unwrap().contains(why), "{:?}", v.why_not());

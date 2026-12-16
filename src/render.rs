@@ -300,6 +300,7 @@ mod tests {
             EventPayload::Usage {
                 input_tokens: 1,
                 output_tokens: 1,
+                cache_read_tokens: None,
                 cost_usd: None,
             },
             EventPayload::AssistantMessage {

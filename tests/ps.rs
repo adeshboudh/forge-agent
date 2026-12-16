@@ -180,6 +180,7 @@ fn the_summary_carries_the_model_the_window_and_the_last_measured_prompt() {
     let usage = |n| EventPayload::Usage {
         input_tokens: n,
         output_tokens: 10,
+        cache_read_tokens: None,
         cost_usd: None,
     };
     let mut windowed = start("/w", "go");

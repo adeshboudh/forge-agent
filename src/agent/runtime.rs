@@ -18,6 +18,7 @@ use super::inbox::Inbox;
 use super::instructions::Instructions;
 use super::reminders::{Budget, reminder};
 use super::summary::write_checkpoint;
+use crate::providers::pricing::PriceBook;
 use crate::providers::provider::{
     LlmProvider, ModelRequest, ModelResponse, ModelStopReason, ModelToolCall, ProviderError,
 };
@@ -72,6 +73,9 @@ pub struct Runtime {
     registry: Arc<ToolRegistry>,
     approver: Arc<dyn Approver>,
     inbox: Inbox,
+    /// Prices for working out what each response cost. Without it `costUsd`
+    /// is left out. It only reads: fetching is somebody else's job.
+    pricing: Option<Arc<PriceBook>>,
     pub config: RunConfig,
 }
 
@@ -110,6 +114,7 @@ impl Runtime {
             registry,
             approver: Arc::new(DenyAll),
             inbox: Inbox::default(),
+            pricing: None,
             config,
         }
     }
@@ -118,6 +123,11 @@ impl Runtime {
     /// one, nothing ever arrives.
     pub fn with_inbox(mut self, inbox: Inbox) -> Self {
         self.inbox = inbox;
+        self
+    }
+
+    pub fn with_pricing(mut self, book: Arc<PriceBook>) -> Self {
+        self.pricing = Some(book);
         self
     }
 
@@ -278,10 +288,24 @@ impl Runtime {
                 }
             };
             if let Some(usage) = response.usage {
+                // Priced by whoever answered, read now: `/connect` can switch
+                // provider between turns.
+                let cost_usd = self
+                    .pricing
+                    .as_ref()
+                    .and_then(|book| book.get(self.provider.id(), &self.model()))
+                    .map(|price| {
+                        price.cost(
+                            usage.input_tokens,
+                            usage.cached_input_tokens,
+                            usage.output_tokens,
+                        )
+                    });
                 let usage = EventPayload::Usage {
                     input_tokens: usage.input_tokens,
                     output_tokens: usage.output_tokens,
-                    cost_usd: None,
+                    cache_read_tokens: usage.cached_input_tokens,
+                    cost_usd,
                 };
                 out.emit(turn, usage).await?;
             }

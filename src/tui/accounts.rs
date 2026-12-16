@@ -1,0 +1,745 @@
+//! `/connect` and `/model` inside the TUI.
+//!
+//! The chat has the same two commands (`connect.rs`) as one straight-line
+//! `async fn` that reads lines as it goes. A full-screen UI cannot block like
+//! that: it must keep drawing and reading keys while a request is out. So the
+//! same steps become a small state machine, [`Flow`], and each network call
+//! runs on the runtime while the screen shows "working".
+//!
+//! Same rules as the chat, because they are the point:
+//! - **a key never becomes an event.** It is typed into the `Key` step of an
+//!   overlay that is handled before any screen sees the key, so it cannot land
+//!   in a draft, and a draft is the only thing that is ever sent to the agent.
+//!   It is shown as dots.
+//! - **nothing is saved until the model passed `qualify`** (or you chose to
+//!   use it anyway), so a wrong key or an unfit model leaves no trace.
+//! - a key from the environment is used but never copied into the key file.
+//!
+//! What is saved is what the *next* worker reads at start (`startup()` in
+//! main.rs). A session already running keeps the provider it began with.
+//!
+//! NAIVE: the provider list is the built-in catalog, the model filter is a
+//! plain substring match, and a model is tested before it is chosen, never
+//! after. A background refresh of models, and remembering the last filter, are
+//! not here.
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use forge::providers::catalog::{CATALOG, ProviderInfo, find};
+use forge::providers::credentials::{Credentials, Resolved, clean_key, resolve_key};
+use forge::providers::pricing::PriceBook;
+use forge::providers::provider::ProviderError;
+use forge::providers::qualify::{Status, Verdict};
+use forge::providers::selection::Selection;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use tokio::runtime::Handle;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+use super::status::{Level, Note};
+use crate::connect::{Backend, Live};
+
+/// Reads an environment variable; a parameter so tests need not touch the real one.
+pub type Env = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+type Fut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// The two things that need a network. A trait object, so tests can answer
+/// without one. (`connect::Backend` is the same pair as an `async fn` trait,
+/// which cannot be a trait object; this boxes the futures.)
+pub trait Net: Send + Sync {
+    fn models(
+        &self,
+        provider: &'static ProviderInfo,
+        endpoint: String,
+        key: Option<String>,
+    ) -> Fut<Result<Vec<String>, ProviderError>>;
+
+    fn verdict(
+        &self,
+        provider: &'static ProviderInfo,
+        endpoint: String,
+        key: Option<String>,
+        model: String,
+    ) -> Fut<Verdict>;
+}
+
+pub struct LiveNet;
+
+impl Net for LiveNet {
+    fn models(
+        &self,
+        provider: &'static ProviderInfo,
+        endpoint: String,
+        key: Option<String>,
+    ) -> Fut<Result<Vec<String>, ProviderError>> {
+        Box::pin(async move { Live.models(provider, &endpoint, key.as_deref()).await })
+    }
+
+    fn verdict(
+        &self,
+        provider: &'static ProviderInfo,
+        endpoint: String,
+        key: Option<String>,
+        model: String,
+    ) -> Fut<Verdict> {
+        Box::pin(async move {
+            Live.verdict(provider, &endpoint, key.as_deref(), &model)
+                .await
+        })
+    }
+}
+
+/// What the flows need from the outside world.
+pub struct Accounts {
+    /// `~/.forge-agent`.
+    pub dir: PathBuf,
+    pub env: Env,
+    pub net: Arc<dyn Net>,
+    pub runtime: Handle,
+}
+
+/// The key to use and whether it is ours to store. An environment key is
+/// used but never written to the key file.
+pub struct Auth {
+    key: Option<String>,
+    store: bool,
+}
+
+pub enum Job {
+    Listing,
+    Testing(String),
+}
+
+pub enum Done {
+    Models(Result<Vec<String>, ProviderError>),
+    Verdict(Verdict),
+}
+
+/// No `Debug`: a `Flow` can hold a key.
+pub enum Flow {
+    Providers {
+        sel: usize,
+    },
+    Key {
+        provider: &'static ProviderInfo,
+        typed: String,
+        notice: Option<String>,
+    },
+    Working {
+        provider: &'static ProviderInfo,
+        auth: Auth,
+        job: Job,
+        rx: oneshot::Receiver<Done>,
+        task: JoinHandle<()>,
+    },
+    Models {
+        provider: &'static ProviderInfo,
+        auth: Auth,
+        /// Models proven on this machine come first.
+        pool: Vec<String>,
+        verified: Vec<String>,
+        listed: bool,
+        filter: String,
+        sel: usize,
+        notice: Option<String>,
+        /// For the price beside each model; read once, not per frame.
+        prices: Option<PriceBook>,
+    },
+    Unfit {
+        provider: &'static ProviderInfo,
+        auth: Auth,
+        model: String,
+        lines: Vec<String>,
+    },
+}
+
+/// What a key or a poll did to the flow.
+pub enum Next {
+    Open(Flow),
+    /// Closed, with something to tell the person (also when cancelled).
+    Close(Option<Note>),
+}
+
+impl Accounts {
+    pub fn connect(&self) -> Flow {
+        Flow::Providers { sel: 0 }
+    }
+
+    /// `/model`: the models of the provider already in use, with its key.
+    pub fn model(&self) -> Result<Flow, String> {
+        let selected = Selection::in_dir(&self.dir)
+            .selected()
+            .map_err(|e| e.to_string())?
+            .ok_or("no provider connected yet: /connect first")?;
+        let provider = find(&selected.provider)
+            .ok_or("the selected provider is not one this forge knows: /connect again")?;
+        let auth = match resolve_key(provider, &*self.env, &Credentials::in_dir(&self.dir))
+            .map_err(|e| e.to_string())?
+        {
+            Resolved::Key(key, _) => Auth {
+                key: Some(key.expose().to_owned()),
+                store: false,
+            },
+            Resolved::NoKeyNeeded => Auth {
+                key: None,
+                store: false,
+            },
+            Resolved::Missing => return Err("that provider has no key: /connect it again".into()),
+        };
+        Ok(self.list(provider, auth))
+    }
+
+    fn list(&self, provider: &'static ProviderInfo, auth: Auth) -> Flow {
+        let endpoint = provider.endpoint(&*self.env);
+        let (tx, rx) = oneshot::channel();
+        let net = self.net.clone();
+        let key = auth.key.clone();
+        let task = self.runtime.spawn(async move {
+            let _ = tx.send(Done::Models(net.models(provider, endpoint, key).await));
+        });
+        Flow::Working {
+            provider,
+            auth,
+            job: Job::Listing,
+            rx,
+            task,
+        }
+    }
+
+    fn test(&self, provider: &'static ProviderInfo, auth: Auth, model: String) -> Flow {
+        let endpoint = provider.endpoint(&*self.env);
+        let (tx, rx) = oneshot::channel();
+        let net = self.net.clone();
+        let (key, tested) = (auth.key.clone(), model.clone());
+        let task = self.runtime.spawn(async move {
+            let _ = tx.send(Done::Verdict(
+                net.verdict(provider, endpoint, key, tested).await,
+            ));
+        });
+        Flow::Working {
+            provider,
+            auth,
+            job: Job::Testing(model),
+            rx,
+            task,
+        }
+    }
+
+    /// Where a provider's flow goes after it is picked: ask for a key, or, for
+    /// a server that needs none, straight to its models.
+    fn picked(&self, provider: &'static ProviderInfo) -> Flow {
+        if provider.key_env.is_some() {
+            Flow::Key {
+                provider,
+                typed: String::new(),
+                notice: None,
+            }
+        } else {
+            self.list(
+                provider,
+                Auth {
+                    key: None,
+                    store: false,
+                },
+            )
+        }
+    }
+
+    pub fn on_key(&self, flow: Flow, key: KeyEvent) -> Next {
+        // Ctrl-C closes whatever is open (the App quits on it elsewhere only
+        // when no overlay is up).
+        let ctrl_c =
+            key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
+        if let Flow::Working { task, .. } = &flow {
+            if ctrl_c || key.code == KeyCode::Esc {
+                // Dropping the request cancels it.
+                task.abort();
+                return Next::Close(Some(Note::new("cancelled; nothing was saved", Level::Info)));
+            }
+            // Any other key waits for the answer.
+            return Next::Open(flow);
+        }
+        match flow {
+            _ if ctrl_c => {
+                Next::Close(Some(Note::new("cancelled; nothing was saved", Level::Info)))
+            }
+            Flow::Working { .. } => unreachable!("handled above"),
+            Flow::Providers { sel } => match key.code {
+                KeyCode::Up => Next::Open(Flow::Providers {
+                    sel: (sel + CATALOG.len() - 1) % CATALOG.len(),
+                }),
+                KeyCode::Down => Next::Open(Flow::Providers {
+                    sel: (sel + 1) % CATALOG.len(),
+                }),
+                KeyCode::Enter => Next::Open(self.picked(&CATALOG[sel])),
+                KeyCode::Esc => Next::Close(None),
+                _ => Next::Open(Flow::Providers { sel }),
+            },
+            Flow::Key {
+                provider,
+                mut typed,
+                notice,
+            } => match key.code {
+                KeyCode::Esc => {
+                    Next::Close(Some(Note::new("cancelled; nothing was saved", Level::Info)))
+                }
+                KeyCode::Backspace => {
+                    typed.pop();
+                    Next::Open(Flow::Key {
+                        provider,
+                        typed,
+                        notice: None,
+                    })
+                }
+                KeyCode::Char(c) if !c.is_control() => {
+                    typed.push(c);
+                    Next::Open(Flow::Key {
+                        provider,
+                        typed,
+                        notice: None,
+                    })
+                }
+                KeyCode::Enter if typed.trim().is_empty() => Next::Open(Flow::Key {
+                    provider,
+                    typed,
+                    notice,
+                }),
+                KeyCode::Enter => match clean_key(&typed) {
+                    Ok(cleaned) => Next::Open(self.list(
+                        provider,
+                        Auth {
+                            key: Some(cleaned),
+                            store: true,
+                        },
+                    )),
+                    Err(why) => Next::Open(Flow::Key {
+                        provider,
+                        typed: String::new(),
+                        notice: Some(format!("{why}. Nothing was saved.")),
+                    }),
+                },
+                _ => Next::Open(Flow::Key {
+                    provider,
+                    typed,
+                    notice,
+                }),
+            },
+            Flow::Models {
+                provider,
+                auth,
+                pool,
+                verified,
+                listed,
+                mut filter,
+                mut sel,
+                notice,
+                prices,
+            } => {
+                let hits = narrow(&pool, &filter).len();
+                match key.code {
+                    KeyCode::Esc => {
+                        return Next::Close(Some(Note::new(
+                            "cancelled; nothing was saved",
+                            Level::Info,
+                        )));
+                    }
+                    KeyCode::Up if hits > 0 => sel = (sel + hits - 1) % hits,
+                    KeyCode::Down if hits > 0 => sel = (sel + 1) % hits,
+                    KeyCode::Backspace => {
+                        filter.pop();
+                        sel = 0;
+                    }
+                    KeyCode::Char(c) if !c.is_control() => {
+                        filter.push(c);
+                        sel = 0;
+                    }
+                    KeyCode::Enter => {
+                        let shown = narrow(&pool, &filter);
+                        let word = filter.trim();
+                        // A listed model, else (no list, or no match) what
+                        // was typed, if it is one word: the id.
+                        let model = shown.get(sel).map(|m| (*m).clone()).or_else(|| {
+                            (!word.is_empty() && !word.contains(' ')).then(|| word.to_owned())
+                        });
+                        if let Some(model) = model {
+                            return Next::Open(self.test(provider, auth, model));
+                        }
+                    }
+                    _ => {}
+                }
+                Next::Open(Flow::Models {
+                    provider,
+                    auth,
+                    pool,
+                    verified,
+                    listed,
+                    filter,
+                    sel,
+                    notice,
+                    prices,
+                })
+            }
+            Flow::Unfit {
+                provider,
+                auth,
+                model,
+                lines,
+            } => match key.code {
+                // Deliberate: a letter, not Enter, so a stray Enter cannot
+                // keep a model that failed its test.
+                KeyCode::Char('u') => Next::Close(Some(self.save(provider, &auth, &model, false))),
+                KeyCode::Esc => Next::Close(Some(Note::new("nothing was saved", Level::Info))),
+                _ => Next::Open(Flow::Unfit {
+                    provider,
+                    auth,
+                    model,
+                    lines,
+                }),
+            },
+        }
+    }
+
+    /// Called every tick: did the network answer?
+    pub fn poll(&self, flow: Flow) -> Next {
+        let Flow::Working {
+            provider,
+            auth,
+            job,
+            mut rx,
+            task,
+        } = flow
+        else {
+            return Next::Open(flow);
+        };
+        let done = match rx.try_recv() {
+            Ok(done) => done,
+            Err(oneshot::error::TryRecvError::Empty) => {
+                return Next::Open(Flow::Working {
+                    provider,
+                    auth,
+                    job,
+                    rx,
+                    task,
+                });
+            }
+            Err(oneshot::error::TryRecvError::Closed) => {
+                return Next::Close(Some(Note::new(
+                    "the request ended without an answer",
+                    Level::Bad,
+                )));
+            }
+        };
+        match (job, done) {
+            (Job::Listing, Done::Models(Err(ProviderError::Auth(_)))) => {
+                if auth.store {
+                    Next::Open(Flow::Key {
+                        provider,
+                        typed: String::new(),
+                        notice: Some("the provider rejected that key. Nothing was saved.".into()),
+                    })
+                } else {
+                    Next::Close(Some(Note::new(
+                        "the provider rejected the key in use",
+                        Level::Bad,
+                    )))
+                }
+            }
+            (Job::Listing, Done::Models(result)) => {
+                let (all, listed, notice) = match result {
+                    Ok(models) => (models, true, None),
+                    // A server with no model list still works: type the id.
+                    Err(why) => (
+                        Vec::new(),
+                        false,
+                        Some(format!(
+                            "could not list models ({why:?}); type the model id"
+                        )),
+                    ),
+                };
+                let verified = Selection::in_dir(&self.dir)
+                    .verified(provider.id)
+                    .unwrap_or_default();
+                let pool: Vec<String> = verified
+                    .iter()
+                    .cloned()
+                    .chain(all.into_iter().filter(|m| !verified.contains(m)))
+                    .collect();
+                let sel = provider
+                    .default_model
+                    .and_then(|d| pool.iter().position(|m| m == d))
+                    .unwrap_or(0);
+                Next::Open(Flow::Models {
+                    provider,
+                    auth,
+                    pool,
+                    verified,
+                    listed,
+                    filter: String::new(),
+                    sel,
+                    notice,
+                    prices: PriceBook::load(&self.dir),
+                })
+            }
+            (Job::Testing(model), Done::Verdict(verdict)) => {
+                if verdict.fits() {
+                    Next::Close(Some(self.save(provider, &auth, &model, true)))
+                } else {
+                    let lines = verdict
+                        .checks
+                        .iter()
+                        .map(|c| match (&c.status, c.required) {
+                            (Status::Pass, _) => format!("ok    {}", c.name),
+                            (Status::Fail(why), true) => format!("FAIL  {}: {why}", c.name),
+                            (Status::Fail(why), false) => format!("warn  {}: {why}", c.name),
+                            (Status::Skipped, _) => format!("--    {} (not tried)", c.name),
+                        })
+                        .collect();
+                    Next::Open(Flow::Unfit {
+                        provider,
+                        auth,
+                        model,
+                        lines,
+                    })
+                }
+            }
+            _ => Next::Close(Some(Note::new(
+                "the answer did not match the question",
+                Level::Bad,
+            ))),
+        }
+    }
+
+    /// Only now, with the key accepted and the model usable (or chosen anyway),
+    /// is anything kept.
+    fn save(&self, provider: &ProviderInfo, auth: &Auth, model: &str, fits: bool) -> Note {
+        let saved = (|| -> Result<(), String> {
+            if auth.store
+                && let Some(key) = &auth.key
+            {
+                Credentials::in_dir(&self.dir)
+                    .set(provider.id, key)
+                    .map_err(|e| e.to_string())?;
+            }
+            let selection = Selection::in_dir(&self.dir);
+            if fits {
+                selection
+                    .record_verified(provider.id, model)
+                    .map_err(|e| e.to_string())?;
+            }
+            selection
+                .select(provider.id, model)
+                .map_err(|e| e.to_string())
+        })();
+        match saved {
+            Ok(()) => Note::new(
+                format!(
+                    "connected {} with {model}: the next task uses it; a session already running keeps its own",
+                    provider.name
+                ),
+                Level::Good,
+            ),
+            Err(why) => Note::new(format!("could not save: {why}"), Level::Bad),
+        }
+    }
+}
+
+/// `  $0.1 in / $0.2 out per 1M`, or nothing when the list has no price (which
+/// is not the same as free).
+fn price_text(book: Option<&PriceBook>, provider: &str, model: &str) -> String {
+    let Some(price) = book.and_then(|b| b.get(provider, model)) else {
+        return String::new();
+    };
+    if price == forge::providers::pricing::Price::FREE {
+        return "  free (local)".into();
+    }
+    format!(
+        "  ${} in / ${} out per 1M",
+        trim(price.input),
+        trim(price.output)
+    )
+}
+
+fn trim(n: f64) -> String {
+    let s = format!("{n:.3}");
+    s.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// The pool narrowed by a typed fragment, in order.
+fn narrow<'a>(pool: &'a [String], filter: &str) -> Vec<&'a String> {
+    let needle = filter.trim().to_lowercase();
+    pool.iter()
+        .filter(|m| needle.is_empty() || m.to_lowercase().contains(&needle))
+        .collect()
+}
+
+const AMBER: Color = Color::Rgb(0xf0, 0xa0, 0x4b);
+const DIM: Color = Color::Rgb(0x9a, 0x8e, 0x80);
+const GREEN: Color = Color::Rgb(0x8f, 0xbf, 0x7f);
+const RED: Color = Color::Rgb(0xe0, 0x6c, 0x5a);
+const ROWS: usize = 14;
+
+/// Title, lines, and the line to keep on screen.
+pub fn view(flow: &Flow, accounts: &Accounts) -> (String, Vec<Line<'static>>, Option<usize>) {
+    let dim = Style::new().fg(DIM);
+    let highlight = |on: bool| {
+        if on {
+            Style::new().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::new()
+        }
+    };
+    match flow {
+        Flow::Providers { sel } => {
+            let stored = Credentials::in_dir(&accounts.dir)
+                .providers()
+                .unwrap_or_default();
+            let lines = CATALOG
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let mark = if stored.iter().any(|s| s == p.id) {
+                        "  key stored"
+                    } else if p.key_env.is_none() {
+                        "  no key needed"
+                    } else {
+                        ""
+                    };
+                    Line::from(vec![
+                        Span::styled(format!(" {:<18}", p.name), highlight(i == *sel)),
+                        Span::styled(format!(" {:<12}", p.id), dim),
+                        Span::styled(mark, Style::new().fg(GREEN)),
+                    ])
+                })
+                .collect();
+            (
+                " connect · pick a provider · ↑↓ · Enter · Esc ".into(),
+                lines,
+                Some(*sel),
+            )
+        }
+        Flow::Key {
+            provider,
+            typed,
+            notice,
+        } => {
+            let mut lines = vec![Line::from(vec![
+                Span::raw(format!(" {} ", provider.name)),
+                Span::styled(provider.base_url, dim),
+            ])];
+            if let Some(note) = provider.note {
+                lines.push(Line::styled(format!(" {note}"), Style::new().fg(AMBER)));
+            }
+            if let Some(var) = provider.key_env
+                && (accounts.env)(var).is_some_and(|v| !v.trim().is_empty())
+            {
+                lines.push(Line::styled(
+                    format!(" {var} is set and wins over a stored key; what you paste is kept for when it is not"),
+                    dim,
+                ));
+            }
+            lines.push(Line::raw(""));
+            // Dots, never the key. Capped so a long key does not scroll away.
+            let dots = "•".repeat(typed.chars().count().min(60));
+            lines.push(Line::from(vec![
+                Span::styled(" API key  ", dim),
+                Span::styled(dots, Style::new().fg(AMBER)),
+                Span::styled("▏", Style::new().fg(AMBER)),
+            ]));
+            if let Some(notice) = notice {
+                lines.push(Line::styled(format!(" {notice}"), Style::new().fg(RED)));
+            }
+            (
+                " connect · paste the key (hidden) · Enter · Esc ".into(),
+                lines,
+                None,
+            )
+        }
+        Flow::Working { provider, job, .. } => {
+            let what = match job {
+                Job::Listing => format!("checking the key and listing {}'s models…", provider.name),
+                Job::Testing(model) => format!("testing {model} (a tool call and a reply)…"),
+            };
+            (
+                " working · Esc cancels ".into(),
+                vec![Line::styled(format!(" {what}"), dim)],
+                None,
+            )
+        }
+        Flow::Models {
+            provider,
+            pool,
+            verified,
+            filter,
+            sel,
+            notice,
+            listed,
+            prices,
+            ..
+        } => {
+            let shown = narrow(pool, filter);
+            let mut lines = vec![Line::from(vec![
+                Span::styled(" filter  ", dim),
+                Span::raw(filter.clone()),
+                Span::styled("▏", Style::new().fg(AMBER)),
+                Span::styled(
+                    if *listed {
+                        format!("   {} of {}", shown.len(), pool.len())
+                    } else {
+                        "   no list: type the model id, Enter".into()
+                    },
+                    dim,
+                ),
+            ])];
+            if let Some(notice) = notice {
+                lines.push(Line::styled(format!(" {notice}"), Style::new().fg(AMBER)));
+            }
+            // A window around the selection: some providers list hundreds.
+            let start = sel.saturating_sub(ROWS - 1);
+            for (i, m) in shown.iter().enumerate().skip(start).take(ROWS) {
+                lines.push(Line::from(vec![
+                    Span::styled(format!(" {m}"), highlight(i == *sel)),
+                    Span::styled(
+                        if verified.contains(m) {
+                            "  works here"
+                        } else {
+                            ""
+                        },
+                        Style::new().fg(GREEN),
+                    ),
+                    Span::styled(price_text(prices.as_ref(), provider.id, m), dim),
+                ]));
+            }
+            (
+                format!(
+                    " {} · pick a model · type to filter · Enter · Esc ",
+                    provider.name
+                ),
+                lines,
+                None,
+            )
+        }
+        Flow::Unfit { model, lines, .. } => {
+            let mut out = vec![Line::styled(
+                format!(" {model} did not pass the quick test"),
+                Style::new().fg(RED),
+            )];
+            out.extend(lines.iter().map(|l| Line::styled(format!(" {l}"), dim)));
+            out.push(Line::raw(""));
+            out.push(Line::styled(
+                " The test is a floor, not proof: a model can miss it and still work.",
+                dim,
+            ));
+            out.push(Line::styled(
+                " u use it anyway    Esc keep nothing",
+                Style::new().fg(AMBER),
+            ));
+            (" unfit model ".into(), out, None)
+        }
+    }
+}

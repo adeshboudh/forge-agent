@@ -169,10 +169,17 @@ pub enum EventPayload {
 
     #[serde(rename = "usage", rename_all = "camelCase")]
     Usage {
+        /// The whole prompt, cached part included.
         input_tokens: u64,
         output_tokens: u64,
-        /// Absent when the provider reports too little to compute it.
-        #[serde(skip_serializing_if = "Option::is_none")]
+        /// How much of the prompt came from the provider's cache. Absent when
+        /// not reported (not the same as zero). Old logs have none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_read_tokens: Option<u64>,
+        /// What this response cost, worked out when it arrived so a later
+        /// price change cannot rewrite history. Absent when the model has no
+        /// published price (not the same as free).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         cost_usd: Option<f64>,
     },
     /// `recoverable` matters: a failing test command is data for the model,

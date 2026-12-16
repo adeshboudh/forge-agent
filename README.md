@@ -33,7 +33,7 @@ A key set in the provider's environment variable is used in preference to a stor
 
 Tools: `list_directory`, `find_files`, `grep`, `read_file`, `edit_file`, `write_file`, `bash`, long-running terminals, and a TODO list. It loads `AGENTS.md` from the current directory and offers skills from `.forge-agent/skills/` (in the project or your home directory). Replies stream when the output is a terminal.
 
-Permissions: changes and commands ask first. `--mode plan` forbids changes; `--mode full` skips the question. `--detach` runs a session in the background; `forge tui` watches and steers sessions.
+Permissions: changes and commands ask first. `--mode plan` forbids changes; `--mode full` skips the question. `--detach` runs a session in the background; `forge tui` asks what to do, runs the agent and lets you watch and steer it (`forge tui --session <id>` reopens one; `forge ps` lists sessions).
 
 ## Know before you run it
 

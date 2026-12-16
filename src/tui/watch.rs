@@ -9,9 +9,11 @@
 //! messages, not the token stream, because deltas are not durable events
 //! (ARCHITECTURE.md section 12).
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
-use forge::agent::events::{EventPayload, StopReason};
+use forge::agent::events::{ApprovalChoice, EventPayload, StopReason};
 use forge::session::SessionError;
 use forge::session::follow::Follower;
 use forge::session::state::SessionState;
@@ -22,8 +24,13 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use serde_json::Value;
 
+use super::changes::{Changes, FileChange, Hunk, Kind};
+use super::commands::{self, Command};
+use super::metrics::{Reading, format_ram};
+use super::status::Level;
 use crate::attach::keep_latest_run;
 use crate::render::{describe, one_line, preview};
 
@@ -33,8 +40,26 @@ const DIALOG_WIDTH: u16 = 72;
 const DIALOG_ROWS: usize = 14;
 /// Columns left for the text after the dialog's border and padding.
 const DIALOG_TEXT: usize = DIALOG_WIDTH as usize - 4;
-/// Columns taken by the left label of a transcript row.
-const LABEL: usize = 6;
+/// The sidebar's width, and its width while a diff is open (a diff needs the
+/// room). Below `SIDEBAR_MIN_SCREEN` columns there is no sidebar at all.
+const SIDEBAR: u16 = 38;
+const SIDEBAR_WIDE: u16 = 68;
+const SIDEBAR_MIN_SCREEN: u16 = 100;
+/// Enter allows a question, so a question that appears while Enter is being
+/// pressed for something else must not be allowed by that press. Ignored for
+/// this long after it opens. NAIVE: a fixed delay; a real fix is to ask for a
+/// distinct key press, which the design traded away for one-key answers.
+const ALLOW_GUARD: Duration = Duration::from_millis(500);
+
+const AMBER: Color = Color::Rgb(0xf0, 0xa0, 0x4b);
+const BLUE: Color = Color::Rgb(0x7f, 0xb0, 0xd6);
+const GREEN: Color = Color::Rgb(0x8f, 0xbf, 0x7f);
+const RED: Color = Color::Rgb(0xe0, 0x6c, 0x5a);
+const DIM: Color = Color::Rgb(0x9a, 0x8e, 0x80);
+const FAINT: Color = Color::Rgb(0x6f, 0x65, 0x5a);
+const ME_BG: Color = Color::Rgb(0x2a, 0x24, 0x1f);
+const ADD_BG: Color = Color::Rgb(0x1f, 0x33, 0x20);
+const DEL_BG: Color = Color::Rgb(0x3a, 0x20, 0x1d);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tone {
@@ -49,6 +74,21 @@ enum Tone {
 struct Row {
     tone: Tone,
     text: String,
+    /// For a tool call: how it is going. Drawn after the text, so a result
+    /// that arrives later only changes this, never the row's place.
+    mark: Mark,
+    /// What came back, shown dim after the mark (`+3 −1`, `denied`).
+    tail: String,
+    /// When `mark` last changed, so a fresh result can fade into its colour.
+    since: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    None,
+    /// Sent, not answered: shows a spinner.
+    Running,
+    Done(bool),
 }
 
 #[derive(Debug)]
@@ -58,6 +98,11 @@ struct Question {
     reason: String,
     /// Everything the call would do, wrapped to the dialog.
     body: Vec<String>,
+    /// When it opened, for the allow guard.
+    shown: Instant,
+    /// For a file edit: the path and (added, removed). The diff itself is in
+    /// `Changes`, drawn in the side panel, so the dialog only summarises it.
+    change: Option<(String, usize, usize)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -118,10 +163,10 @@ pub struct Watch {
     /// inside, only its last lines show. Line-level scrolling needs the wrap
     /// width at key time.
     back: usize,
-    /// What is being typed, and whether keys go into it. While composing, no
-    /// letter is a command, so typing "yes" cannot approve anything.
+    /// What is being typed. The input is always live, so no plain letter is a
+    /// command: typing "yes" cannot approve anything (answers are Enter and
+    /// Esc, and the diff keys carry Alt).
     draft: String,
-    composing: bool,
     /// The terminal keys are going to, fixed when typing started: by id, so
     /// a terminal that closes mid-line cannot send the rest to another
     /// program. NAIVE: a line at a time (see `on_terminal_key`).
@@ -143,6 +188,34 @@ pub struct Watch {
     /// asks the instant it sees a question; this view only shows what is open.)
     asking: Vec<Question>,
     ended: Option<StopReason>,
+    /// What the agent changed, from the log, for the side panel.
+    changes: Changes,
+    /// The diff panel: which file, which of its hunks, how far scrolled.
+    diff_open: bool,
+    sel_file: usize,
+    sel_hunk: usize,
+    diff_scroll: usize,
+    /// The row a call's one-line summary is on, so its result can finish it.
+    call_rows: HashMap<String, usize>,
+    /// Numbers for the sidebar, all counted from the log.
+    turn: u64,
+    calls: usize,
+    asked: usize,
+    denied: usize,
+    model: Option<String>,
+    window: Option<u64>,
+    /// The latest request's input tokens: about how full the context is.
+    tokens: Option<u64>,
+    /// Whole-session totals, summed from the log.
+    total_in: u64,
+    total_cached: u64,
+    total_out: u64,
+    /// Dollars, summed over the responses that had a price.
+    cost: f64,
+    /// Some response had no price, so `cost` is a floor, not the total.
+    unpriced: bool,
+    first_ts: Option<String>,
+    last_ts: Option<String>,
     pub state: Option<SessionState>,
     /// The last thing that went wrong, or was done, for the header.
     pub notice: Option<String>,
@@ -162,7 +235,6 @@ impl Watch {
             rows: Vec::new(),
             back: 0,
             draft: String::new(),
-            composing: false,
             typing_to: None,
             term_line: String::new(),
             queued: Vec::new(),
@@ -171,6 +243,26 @@ impl Watch {
             zoom: false,
             asking: Vec::new(),
             ended: None,
+            changes: Changes::default(),
+            diff_open: false,
+            sel_file: 0,
+            sel_hunk: 0,
+            diff_scroll: 0,
+            call_rows: HashMap::new(),
+            turn: 0,
+            calls: 0,
+            asked: 0,
+            denied: 0,
+            model: None,
+            window: None,
+            tokens: None,
+            total_in: 0,
+            total_cached: 0,
+            total_out: 0,
+            cost: 0.0,
+            unpriced: false,
+            first_ts: None,
+            last_ts: None,
             state: None,
             notice: None,
         })
@@ -182,6 +274,9 @@ impl Watch {
             keep_latest_run(&mut batch);
         }
         for event in &batch {
+            self.turn = u64::from(event.turn);
+            self.first_ts.get_or_insert_with(|| event.ts.clone());
+            self.last_ts = Some(event.ts.clone());
             self.apply(&event.payload);
         }
         Ok(())
@@ -197,35 +292,102 @@ impl Watch {
                 self.push(Tone::You, text);
             }
             EventPayload::AssistantMessage { text, .. } => self.push(Tone::Agent, text),
+            EventPayload::RunStart {
+                model,
+                context_window,
+                ..
+            } => {
+                self.model = Some(one_line(model, 60));
+                self.window = *context_window;
+            }
+            EventPayload::Usage {
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cost_usd,
+            } => {
+                self.tokens = Some(*input_tokens);
+                self.total_in += input_tokens;
+                self.total_out += output_tokens;
+                self.total_cached += cache_read_tokens.unwrap_or(0);
+                match cost_usd {
+                    Some(c) => self.cost += c,
+                    None => self.unpriced = true,
+                }
+            }
+            EventPayload::ToolCall { id, tool, args } if tool != "todo_write" => {
+                self.calls += 1;
+                self.changes.called(id, tool, args);
+                self.push(
+                    Tone::Tool,
+                    &format!("▸ {} {}", one_line(tool, 40), target(args)),
+                );
+                let last = self.rows.len() - 1;
+                self.rows[last].mark = Mark::Running;
+                self.call_rows.insert(id.clone(), last);
+            }
+            EventPayload::ToolResult { id, ok, .. } => {
+                let counts = self.changes.finished(id, *ok);
+                if let Some(&i) = self.call_rows.get(id) {
+                    let row = &mut self.rows[i];
+                    row.mark = Mark::Done(*ok);
+                    row.since = Instant::now();
+                    if let (true, Some((a, d))) = (ok, counts) {
+                        row.tail = format!("+{a} −{d}");
+                    }
+                }
+                // A failure still says why, below its line.
+                if !ok {
+                    for text in describe(payload) {
+                        self.push(Tone::Error, &text);
+                    }
+                }
+            }
             EventPayload::ApprovalRequired {
                 id,
                 tool,
                 args,
                 reason,
             } => {
-                self.push(Tone::Note, &format!("? {tool} wants to run: {reason}"));
+                self.asked += 1;
+                let change = self.changes.pending(id).map(|(path, hunk)| {
+                    let (a, d) = hunk.counts();
+                    (one_line(path, 120), a, d)
+                });
                 self.asking.push(Question {
                     id: id.clone(),
                     tool: one_line(tool, 60),
                     reason: one_line(reason, 200),
                     body: wrap_all(&preview(args), DIALOG_TEXT),
+                    shown: Instant::now(),
+                    change,
                 });
             }
             EventPayload::ApprovalDecision { id, decision, .. } => {
                 self.asking.retain(|q| &q.id != id);
-                self.push(Tone::Note, &format!("  {decision:?}"));
+                if *decision == ApprovalChoice::Deny {
+                    self.denied += 1;
+                    if let Some(&i) = self.call_rows.get(id) {
+                        let row = &mut self.rows[i];
+                        row.mark = Mark::Done(false);
+                        row.since = Instant::now();
+                        row.tail = "denied".into();
+                    }
+                }
             }
             EventPayload::RunEnd { reason } => {
                 self.ended = Some(*reason);
                 self.asking.clear();
                 // Nothing will read them: the run is over.
                 self.queued.clear();
-                self.push(Tone::Note, &format!("run ended: {reason:?}"));
+                if *reason != StopReason::FinalResponse {
+                    self.push(Tone::Note, &format!("run ended: {reason:?}"));
+                }
             }
             other => {
                 let tone = match other {
                     EventPayload::ToolCall { .. } => Tone::Tool,
-                    EventPayload::ToolResult { .. } | EventPayload::Error { .. } => Tone::Error,
+                    EventPayload::Error { .. } => Tone::Error,
                     _ => Tone::Note,
                 };
                 for text in describe(other) {
@@ -242,6 +404,9 @@ impl Watch {
             self.rows.push(Row {
                 tone,
                 text: one_line(line, 4000),
+                mark: Mark::None,
+                tail: String::new(),
+                since: Instant::now(),
             });
             // Someone reading old rows must not have them move as new ones arrive.
             if self.back > 0 {
@@ -410,13 +575,54 @@ impl Watch {
         !self.asking.is_empty()
     }
 
-    pub fn composing(&self) -> bool {
-        self.composing
+    /// Whether a diff is on screen (opened by hand, or the preview of a
+    /// question), for the key bar.
+    pub fn diff_open(&self) -> bool {
+        self.view_open()
+    }
+
+    pub fn has_changes(&self) -> bool {
+        !self.changes.files().is_empty()
     }
 
     #[cfg(test)]
+    pub fn close_questions_for_test(&mut self) {
+        self.asking.clear();
+    }
+
+    #[cfg(test)]
+    pub fn age_questions_for_test(&mut self) {
+        for q in &mut self.asking {
+            q.shown = Instant::now()
+                .checked_sub(Duration::from_secs(5))
+                .unwrap_or_else(Instant::now);
+        }
+    }
+
+    /// Whether Enter would allow the open question right now.
+    pub fn can_allow_now(&self) -> bool {
+        self.asking
+            .first()
+            .is_some_and(|q| q.shown.elapsed() >= ALLOW_GUARD)
+    }
+
     pub fn draft_text(&self) -> &str {
         &self.draft
+    }
+
+    /// The command popup completes into the input, and clears it after a run.
+    pub fn set_draft(&mut self, text: String) {
+        self.draft = text;
+    }
+
+    /// `/diff`: open the side panel on the first changed file. False when
+    /// the agent has changed nothing yet.
+    pub fn show_diff(&mut self) -> bool {
+        if self.changes.files().is_empty() {
+            return false;
+        }
+        self.pick_file(0);
+        true
     }
 
     /// The loop calls this once the answer is on its way, so the dialog closes
@@ -428,12 +634,72 @@ impl Watch {
     /// Whether the first question can be read in full on this screen. A person
     /// must not approve what they cannot see (the CLI prints args in full for
     /// the same reason), so a request that does not fit can only be denied.
+    /// A file edit is read in the side panel, so it needs that panel; anything
+    /// else is read in the dialog, so it needs the dialog's room.
     fn fits(&self, screen: Size) -> bool {
         self.asking.first().is_some_and(|q| {
+            if q.change.is_some() {
+                return screen.width >= SIDEBAR_MIN_SCREEN && screen.height >= 14;
+            }
             q.body.len() <= DIALOG_ROWS
                 && screen.width >= DIALOG_WIDTH + 2
                 && screen.height as usize >= DIALOG_ROWS + 8
         })
+    }
+
+    /// What the side panel is showing, if anything: the proposed change of the
+    /// open question, else the file picked by hand.
+    fn view(&self) -> Option<View<'_>> {
+        if let Some(q) = self.asking.first()
+            && let Some((path, hunk)) = self.changes.pending(&q.id)
+        {
+            return Some(View::Preview(path, hunk));
+        }
+        if self.diff_open {
+            return self.changes.files().get(self.sel_file).map(View::File);
+        }
+        None
+    }
+
+    fn view_open(&self) -> bool {
+        self.view().is_some()
+    }
+
+    fn diff_total(&self) -> usize {
+        self.view()
+            .map_or(0, |v| diff_rows(&v, 80, self.sel_hunk).0.len())
+    }
+
+    /// Alt+Up / Alt+Down: pick a file's diff. Opens the panel.
+    fn pick_file(&mut self, delta: isize) {
+        let n = self.changes.files().len();
+        if n == 0 {
+            return;
+        }
+        // The first press opens the panel on the file already selected.
+        if self.diff_open {
+            self.sel_file = (self.sel_file as isize + delta).clamp(0, n as isize - 1) as usize;
+        }
+        self.sel_file = self.sel_file.min(n - 1);
+        self.sel_hunk = 0;
+        self.diff_scroll = 0;
+        self.diff_open = true;
+    }
+
+    /// Alt+[ / Alt+]: step through the open file's hunks and scroll to the
+    /// one chosen. A preview has one hunk, so there is nothing to step.
+    fn step_hunk(&mut self, delta: isize) {
+        let Some(View::File(file)) = self.view() else {
+            if !self.diff_open {
+                self.pick_file(0);
+            }
+            return;
+        };
+        let n = file.hunks.len();
+        let next = (self.sel_hunk as isize + delta).clamp(0, n as isize - 1) as usize;
+        let starts = diff_rows(&View::File(file), 80, next).1;
+        self.sel_hunk = next;
+        self.diff_scroll = starts.get(next).copied().unwrap_or(0);
     }
 
     pub fn on_key(&mut self, key: KeyEvent, screen: Size) -> Action {
@@ -442,57 +708,92 @@ impl Watch {
         {
             return action;
         }
-        let ctrl_c =
-            key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
-            KeyCode::Esc if self.composing => {
-                self.composing = false;
+            KeyCode::Char('c') if ctrl => Action::Back,
+            // The side panel's keys all carry Alt, so no plain key is a command
+            // and the input never has to guess whether a letter is text.
+            KeyCode::Up if alt => {
+                self.pick_file(-1);
                 Action::None
             }
-            _ if ctrl_c => Action::Back,
-            // With a question open, what is typed is the reason for refusing it.
-            KeyCode::Enter if self.composing && !self.draft.trim().is_empty() => {
-                match self.asking.first() {
-                    Some(question) => Action::Deny {
+            KeyCode::Down if alt => {
+                self.pick_file(1);
+                Action::None
+            }
+            KeyCode::Char('[') if alt => {
+                self.step_hunk(-1);
+                Action::None
+            }
+            KeyCode::Char(']') if alt => {
+                self.step_hunk(1);
+                Action::None
+            }
+            // Esc is the one "back out" key, and it backs out of the
+            // innermost thing first: typed text, then an open question (deny),
+            // then the diff panel, then the screen. Leaving never stops the
+            // session, even with a question open: it waits, and anyone can
+            // answer it later.
+            KeyCode::Esc => {
+                if !self.draft.is_empty() {
+                    self.draft.clear();
+                    Action::None
+                } else if let Some(question) = self.asking.first() {
+                    Action::Answer {
                         id: question.id.clone(),
-                        reason: self.draft.clone(),
-                    },
-                    None => Action::Say {
-                        text: self.draft.clone(),
-                    },
+                        allow: false,
+                    }
+                } else if self.diff_open {
+                    self.diff_open = false;
+                    Action::None
+                } else {
+                    Action::Back
                 }
             }
-            KeyCode::Backspace if self.composing => {
+            KeyCode::Enter => {
+                if !self.draft.trim().is_empty() {
+                    // With a question open, what is typed is the reason for
+                    // refusing it.
+                    return match self.asking.first() {
+                        Some(question) => Action::Deny {
+                            id: question.id.clone(),
+                            reason: self.draft.clone(),
+                        },
+                        None => Action::Say {
+                            text: self.draft.clone(),
+                        },
+                    };
+                }
+                // An empty Enter allows, but only what could be read in full,
+                // and not in the instant after it opened.
+                if self.fits(screen) && self.can_allow_now() {
+                    Action::Answer {
+                        id: self.asking[0].id.clone(),
+                        allow: true,
+                    }
+                } else {
+                    Action::None
+                }
+            }
+            KeyCode::Backspace => {
                 self.draft.pop();
                 Action::None
             }
             KeyCode::Char(c)
-                if self.composing
-                    && !key.modifiers.contains(KeyModifiers::CONTROL)
-                    && !c.is_control()
-                    && self.draft.chars().count() < MAX_DRAFT =>
+                if !ctrl && !alt && !c.is_control() && self.draft.chars().count() < MAX_DRAFT =>
             {
                 self.draft.push(c);
                 Action::None
             }
-            // Every other plain key is text while composing, not a command.
-            KeyCode::Char(_) | KeyCode::Enter | KeyCode::Backspace if self.composing => {
-                Action::None
-            }
-            KeyCode::Char('i') => {
-                self.composing = true;
-                Action::None
-            }
-            // Leaving never stops the session, even with a question open: it
-            // waits, and anyone can answer it later.
-            KeyCode::Char('q') | KeyCode::Esc => Action::Back,
-            _ if ctrl_c => Action::Back,
             KeyCode::F(4) => Action::Cancel,
             KeyCode::Tab if !self.terms.is_empty() => {
                 self.term_sel = (self.term_sel + 1) % self.terms.len();
                 Action::None
             }
-            KeyCode::F(3) if !self.terms.is_empty() && !self.composing => {
+            // Not while a message is half-typed: the key would silently swap where
+            // the next line goes.
+            KeyCode::F(3) if !self.terms.is_empty() && self.draft.is_empty() => {
                 self.typing_to = self.terms.get(self.term_sel).map(|t| t.id);
                 Action::None
             }
@@ -500,26 +801,103 @@ impl Watch {
                 self.zoom = !self.zoom;
                 Action::None
             }
-            // Navigation keys only: the planned PTY pane will pass letters to
-            // the program, so scrolling cannot take any of them.
+            // With the side panel open, the page keys scroll it and the arrow
+            // keys keep scrolling the transcript.
+            KeyCode::PageUp | KeyCode::PageDown if self.view_open() => {
+                let step = (screen.height as usize).saturating_sub(14).max(1);
+                let last = self.diff_total().saturating_sub(1);
+                self.diff_scroll = if key.code == KeyCode::PageUp {
+                    self.diff_scroll.saturating_sub(step)
+                } else {
+                    (self.diff_scroll + step).min(last)
+                };
+                Action::None
+            }
             KeyCode::Up => self.scroll(true, 1),
             KeyCode::Down => self.scroll(false, 1),
             KeyCode::PageUp => self.scroll(true, page(screen)),
             KeyCode::PageDown => self.scroll(false, page(screen)),
             KeyCode::Home => self.scroll(true, usize::MAX / 2),
             KeyCode::End => self.scroll(false, usize::MAX / 2),
-            KeyCode::Char('y') if self.fits(screen) => Action::Answer {
-                id: self.asking[0].id.clone(),
-                allow: true,
-            },
-            // Deny is always available, and is the default the dialog shows.
-            KeyCode::Char('n') if !self.asking.is_empty() => Action::Answer {
-                id: self.asking[0].id.clone(),
-                allow: false,
-            },
             _ => Action::None,
         }
     }
+}
+
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// How long a fresh result takes to settle from bright into its colour.
+const SETTLE: Duration = Duration::from_millis(1500);
+
+pub fn spinner(tick: u64) -> &'static str {
+    SPINNER[(tick % SPINNER.len() as u64) as usize]
+}
+
+fn lerp(a: Color, b: Color, t: f32) -> Color {
+    let (Color::Rgb(ar, ag, ab), Color::Rgb(br, bg, bb)) = (a, b) else {
+        return b;
+    };
+    let mix =
+        |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t.clamp(0.0, 1.0)) as u8;
+    Color::Rgb(mix(ar, br), mix(ag, bg), mix(ab, bb))
+}
+
+/// A word whose colour sweeps from dim to amber and back as `tick` moves:
+/// the "something is happening" cue for when nothing else on screen changes
+/// (the model is thinking, a request is out).
+fn shimmer(text: &str, tick: u64) -> Vec<Span<'static>> {
+    let n = text.chars().count().max(1) as f32;
+    text.chars()
+        .enumerate()
+        .map(|(i, c)| {
+            // A moving bright spot with a soft falloff either side.
+            let spot = (tick as f32 * 0.35) % (n + 6.0) - 3.0;
+            let t = (1.0 - ((i as f32 - spot).abs() / 3.0)).max(0.0);
+            Span::styled(c.to_string(), Style::new().fg(lerp(FAINT, AMBER, t)))
+        })
+        .collect()
+}
+
+/// A tool call as one dim line: `▸ tool target`, then a spinner while it
+/// runs, then a mark that starts bright and settles into green or red.
+fn tool_line(row: &Row, width: usize, tick: u64) -> Line<'static> {
+    let (mark, color) = match row.mark {
+        Mark::Running => (spinner(tick).to_owned(), AMBER),
+        Mark::Done(true) => ("✓".to_owned(), GREEN),
+        Mark::Done(false) => ("✗".to_owned(), RED),
+        Mark::None => (String::new(), DIM),
+    };
+    let flash = Color::Rgb(0xff, 0xf2, 0xd0);
+    let settled = (row.since.elapsed().as_secs_f32() / SETTLE.as_secs_f32()).min(1.0);
+    let color = match row.mark {
+        Mark::Done(_) => lerp(flash, color, settled),
+        _ => color,
+    };
+    // Leave room for the mark and what came back.
+    let tail = if row.tail.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", row.tail)
+    };
+    let room = width.saturating_sub(mark.chars().count() + 1 + tail.chars().count());
+    let text: String = row.text.chars().take(room).collect();
+    // A failed step's whole line warms toward red; a good one stays dim.
+    let text_color = match row.mark {
+        Mark::Done(false) => lerp(DIM, RED, 0.45),
+        _ => DIM,
+    };
+    Line::from(vec![
+        Span::styled(text, Style::new().fg(text_color)),
+        Span::raw(" "),
+        Span::styled(mark, Style::new().fg(color)),
+        Span::styled(
+            tail,
+            Style::new().fg(if row.mark == Mark::Done(false) {
+                RED
+            } else {
+                FAINT
+            }),
+        ),
+    ])
 }
 
 /// A page is half the screen's rows: a row is often more than one line, so
@@ -553,38 +931,52 @@ fn wrap_all(text: &str, width: usize) -> Vec<String> {
 fn tone_style(tone: Tone) -> Style {
     let color = match tone {
         Tone::Agent => Color::Reset,
-        Tone::You => Color::Cyan,
-        Tone::Tool => Color::LightBlue,
-        Tone::Note => Color::Magenta,
-        Tone::Error => Color::Red,
+        Tone::You => BLUE,
+        Tone::Tool => DIM,
+        Tone::Note => FAINT,
+        Tone::Error => RED,
     };
     Style::new().fg(color)
 }
 
-fn label(tone: Tone) -> &'static str {
-    match tone {
-        Tone::You => "you",
-        Tone::Agent => "forge",
-        _ => "",
+/// One line of what a tool call is aimed at, from its arguments.
+fn target(args: &Value) -> String {
+    for key in ["path", "command", "pattern", "query", "name"] {
+        if let Some(text) = args.get(key).and_then(Value::as_str) {
+            return one_line(text, 80);
+        }
     }
+    String::new()
 }
 
 /// The last `height` screen rows of the transcript, built from the end so a
-/// long log costs the same as a short one.
-fn tail(rows: &[Row], width: usize, height: usize) -> Vec<Line<'static>> {
-    let text_width = width.saturating_sub(LABEL).max(1);
+/// long log costs the same as a short one. Nobody's name is printed: what you
+/// said is a filled block, what the agent did is plain text, tool calls are
+/// dim one-liners.
+fn tail(rows: &[Row], width: usize, height: usize, tick: u64) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     for row in rows.iter().rev() {
-        let pieces = wrap(&row.text, text_width);
-        for (i, piece) in pieces.into_iter().enumerate().rev() {
-            let tag = if i == 0 { label(row.tone) } else { "" };
-            out.push(Line::from(vec![
-                Span::styled(
-                    format!("{tag:<LABEL$}"),
-                    tone_style(row.tone).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(piece, tone_style(row.tone)),
-            ]));
+        if row.mark != Mark::None {
+            out.push(tool_line(row, width, tick));
+            if out.len() >= height {
+                break;
+            }
+            continue;
+        }
+        let you = row.tone == Tone::You;
+        let room = if you { width.saturating_sub(2) } else { width }.max(1);
+        for (i, piece) in wrap(&row.text, room).into_iter().enumerate().rev() {
+            out.push(if you {
+                // Padded to the full width so the block reads as a block.
+                let pad = room.saturating_sub(piece.chars().count());
+                let fill = Style::new().bg(ME_BG);
+                Line::from(vec![
+                    Span::styled(if i == 0 { "› " } else { "  " }, fill.fg(BLUE)),
+                    Span::styled(format!("{piece}{}", " ".repeat(pad)), fill),
+                ])
+            } else {
+                Line::from(Span::styled(piece, tone_style(row.tone)))
+            });
         }
         if out.len() >= height {
             break;
@@ -595,15 +987,168 @@ fn tail(rows: &[Row], width: usize, height: usize) -> Vec<Line<'static>> {
     out.split_off(skip)
 }
 
-pub fn draw(frame: &mut Frame, area: Rect, watch: &Watch) {
-    let [header, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
-    draw_header(frame, header, watch);
+enum View<'a> {
+    /// What the open question would change, not yet written.
+    Preview(&'a str, &'a Hunk),
+    /// A file the agent changed, picked by hand.
+    File(&'a FileChange),
+}
 
-    let title = match watch.back {
-        0 => "Events".to_owned(),
-        n => format!("Events · {n} newer rows below · End follows"),
+/// The diff as screen rows, and the row each hunk starts on (for stepping).
+/// NAIVE: a long line is cut, not wrapped, so a row count does not depend on
+/// the width and scrolling is plain arithmetic.
+fn diff_rows(view: &View, width: usize, active: usize) -> (Vec<Line<'static>>, Vec<usize>) {
+    let (hunks, shown): (Vec<&Hunk>, usize) = match view {
+        View::Preview(_, hunk) => (vec![*hunk], 0),
+        View::File(file) => (file.hunks.iter().collect(), active),
     };
-    let [body, input] = Layout::vertical([Constraint::Min(0), Constraint::Length(3)]).areas(body);
+    let mut rows = Vec::new();
+    let mut starts = Vec::new();
+    for (i, hunk) in hunks.iter().enumerate() {
+        let on = i == shown;
+        if i > 0 {
+            rows.push(Line::raw(""));
+        }
+        starts.push(rows.len());
+        let dim = if on { Modifier::empty() } else { Modifier::DIM };
+        let head_style = if on {
+            Style::new().fg(AMBER).bg(ME_BG)
+        } else {
+            Style::new().fg(BLUE).add_modifier(dim)
+        };
+        let title = format!(
+            "{}@@ {} {} of {} @@",
+            if on { "▸ " } else { "  " },
+            one_line(&hunk.title, 60),
+            i + 1,
+            hunks.len()
+        );
+        rows.push(Line::from(Span::styled(title, head_style)));
+        for line in &hunk.lines {
+            let (sign, style) = match line.kind {
+                Kind::Add => ('+', Style::new().fg(GREEN).bg(ADD_BG)),
+                Kind::Del => ('-', Style::new().fg(RED).bg(DEL_BG)),
+                Kind::Same => (' ', Style::new().fg(DIM)),
+            };
+            // Text from a model is untrusted on a screen that interprets
+            // escapes: the same filter as everywhere else.
+            let text: String = one_line(&line.text.replace('\t', "    "), 4000)
+                .chars()
+                .take(width.saturating_sub(3))
+                .collect();
+            let pad = width.saturating_sub(3).saturating_sub(text.chars().count());
+            rows.push(Line::from(Span::styled(
+                format!(" {sign} {text}{}", " ".repeat(pad)),
+                style.add_modifier(dim),
+            )));
+        }
+    }
+    (rows, starts)
+}
+
+/// `$0.0123`, with a `+` when some responses had no price (so it is a floor)
+/// and `no price` when none did.
+pub fn money(cost: f64, unpriced: bool) -> String {
+    if cost == 0.0 && unpriced {
+        return "no price listed".into();
+    }
+    let figure = if cost < 0.1 {
+        format!("${cost:.4}")
+    } else if cost < 1.0 {
+        format!("${cost:.3}")
+    } else {
+        format!("${cost:.2}")
+    };
+    if unpriced {
+        format!("{figure}+")
+    } else {
+        figure
+    }
+}
+
+fn kmg(n: u64) -> String {
+    if n >= 1000 {
+        format!("{:.1}k", n as f64 / 1000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+/// `mm:ss`, from the log's own timestamps: a finished session's elapsed time
+/// stops at its last event instead of growing while you look at it.
+fn elapsed(watch: &Watch) -> Option<String> {
+    let first: jiff::Timestamp = watch.first_ts.as_deref()?.parse().ok()?;
+    let end = match watch.ended {
+        Some(_) => watch.last_ts.as_deref()?.parse().ok()?,
+        None => jiff::Timestamp::now(),
+    };
+    let secs = (end.as_second() - first.as_second()).max(0);
+    Some(if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+    } else {
+        format!("{:02}:{:02}", secs / 60, secs % 60)
+    })
+}
+
+/// The state words and their colour, for the header and the sidebar.
+fn status(watch: &Watch) -> (String, Color) {
+    match (watch.ended, watch.state) {
+        (Some(reason), _) => (format!("ended: {reason:?}"), DIM),
+        (None, Some(SessionState::Interrupted)) => {
+            ("interrupted: nothing is running it".to_owned(), AMBER)
+        }
+        (None, Some(SessionState::WaitingApproval)) => ("waiting for you".to_owned(), RED),
+        (None, Some(state)) => (state.label().to_owned(), AMBER),
+        (None, None) => (String::new(), Color::Reset),
+    }
+}
+
+impl Watch {
+    fn sidebar_width(&self, total: u16) -> u16 {
+        if total < SIDEBAR_MIN_SCREEN {
+            0
+        } else if self.view_open() {
+            SIDEBAR_WIDE.min(total / 2)
+        } else {
+            SIDEBAR
+        }
+    }
+}
+
+/// What a frame needs besides the session: the load, how the notice should
+/// look, and the animation clock.
+pub struct Look<'a> {
+    pub reading: &'a Reading,
+    pub level: Level,
+    pub tick: u64,
+}
+
+impl Watch {
+    /// The agent is working and nothing is waiting on a person: the cue to
+    /// animate. Not while a question is open (it is waiting, not working) or
+    /// once the run has ended.
+    fn working(&self) -> bool {
+        self.ended.is_none()
+            && self.asking.is_empty()
+            && matches!(self.state, Some(SessionState::Running))
+    }
+}
+
+pub fn draw(
+    frame: &mut Frame,
+    area: Rect,
+    watch: &Watch,
+    look: &Look,
+    popup: Option<(&[&Command], usize)>,
+) {
+    let reading = look.reading;
+    let [header, main] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    draw_header(frame, header, watch, look.level);
+    let side_w = watch.sidebar_width(main.width);
+    let [left, side] =
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(side_w)]).areas(main);
+
+    let [body, input] = Layout::vertical([Constraint::Min(0), Constraint::Length(3)]).areas(left);
     draw_input(frame, input, watch);
     let body = if watch.terms.is_empty() {
         body
@@ -618,16 +1163,256 @@ pub fn draw(frame: &mut Frame, area: Rect, watch: &Watch) {
         draw_terminal(frame, strip, watch);
         events
     };
-    let block = Block::bordered().title(title);
-    let inner = block.inner(body);
-    frame.render_widget(block, body);
+    // A column of space each side, as the design has it.
+    let inner = Rect {
+        x: body.x + 1,
+        y: body.y,
+        width: body.width.saturating_sub(2),
+        height: body.height,
+    };
     let shown = &watch.rows[..watch.rows.len() - watch.back];
-    let lines = tail(shown, inner.width as usize, inner.height as usize);
-    frame.render_widget(Paragraph::new(lines), inner);
-
-    if let Some(question) = watch.asking.first() {
-        draw_dialog(frame, area, watch, question);
+    // The last line is kept for the "working" cue, so it never covers a row.
+    let working = watch.working() && watch.back == 0 && inner.height > 1;
+    let room = inner.height as usize - usize::from(working);
+    let mut lines = tail(shown, inner.width as usize, room, look.tick);
+    if working {
+        let mut cue = vec![Span::styled(
+            format!("{} ", spinner(look.tick)),
+            Style::new().fg(AMBER),
+        )];
+        cue.extend(shimmer("working", look.tick));
+        lines.push(Line::from(cue));
     }
+    frame.render_widget(Paragraph::new(lines), inner);
+    if watch.back > 0 && inner.height > 0 {
+        let note = format!(" {} newer rows below · End follows ", watch.back);
+        frame.render_widget(
+            Paragraph::new(Span::styled(note, Style::new().fg(AMBER))).alignment(Alignment::Right),
+            Rect {
+                y: inner.y + inner.height - 1,
+                height: 1,
+                ..inner
+            },
+        );
+    }
+    if side_w > 0 {
+        draw_sidebar(frame, side, watch, reading, look.tick);
+    }
+    if let Some(question) = watch.asking.first() {
+        draw_dialog(frame, left, input, watch, question);
+    }
+    if let Some((found, selected)) = popup {
+        commands::draw_popup(frame, left, input, found, selected);
+    }
+}
+
+fn draw_sidebar(frame: &mut Frame, area: Rect, watch: &Watch, reading: &Reading, tick: u64) {
+    let block = Block::new()
+        .borders(Borders::LEFT)
+        .border_style(Style::new().fg(FAINT));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let inner = Rect {
+        x: inner.x + 1,
+        width: inner.width.saturating_sub(2),
+        ..inner
+    };
+    let dim = Style::new().fg(DIM);
+    let hi = Style::new();
+    let (state, color) = status(watch);
+
+    // Four lines of numbers: few figures in a small space.
+    let mut stats = vec![Line::from(vec![
+        // The dot spins while the agent works, so the sidebar shows life too.
+        Span::styled(
+            if watch.working() {
+                format!("{} ", spinner(tick))
+            } else {
+                "● ".to_owned()
+            },
+            Style::new().fg(color),
+        ),
+        Span::styled(state, hi),
+        Span::styled(" · ", dim),
+        Span::styled(elapsed(watch).unwrap_or_else(|| "--:--".into()), hi),
+        Span::styled(" · turn ", dim),
+        Span::styled(watch.turn.to_string(), hi),
+    ])];
+    let used = watch.tokens.map_or("--".to_owned(), kmg);
+    let mut ctx = vec![Span::styled("ctx ", dim), Span::styled(used, hi)];
+    if let (Some(window), Some(tokens)) = (watch.window, watch.tokens) {
+        ctx.push(Span::styled(format!("/{}  ", kmg(window)), dim));
+        let cells = 10usize;
+        let fill = ((tokens as f64 / window as f64) * cells as f64).round() as usize;
+        let fill = fill.min(cells);
+        ctx.push(Span::styled("━".repeat(fill), Style::new().fg(AMBER)));
+        ctx.push(Span::styled(
+            "━".repeat(cells - fill),
+            Style::new().fg(FAINT),
+        ));
+    }
+    stats.push(Line::from(ctx));
+    stats.push(Line::from(vec![
+        Span::styled(watch.calls.to_string(), hi),
+        Span::styled(" calls · ", dim),
+        Span::styled(watch.asked.to_string(), hi),
+        Span::styled(" asked · ", dim),
+        Span::styled(watch.denied.to_string(), hi),
+        Span::styled(" denied", dim),
+    ]));
+    // What the session has used and what it cost. Cost counts only the
+    // responses that had a published price, and says so when some did not.
+    stats.push(Line::from(vec![
+        Span::styled("in ", dim),
+        Span::styled(kmg(watch.total_in), hi),
+        Span::styled(" · cache ", dim),
+        Span::styled(kmg(watch.total_cached), hi),
+        Span::styled(" · out ", dim),
+        Span::styled(kmg(watch.total_out), hi),
+    ]));
+    stats.push(Line::from(vec![
+        Span::styled("cost ", dim),
+        Span::styled(money(watch.cost, watch.unpriced), hi),
+    ]));
+    // Machine-wide, not forge's own: see metrics.rs.
+    let cpu = reading
+        .cpu_percent
+        .map_or("--".to_owned(), |p| format!("{p}%"));
+    let ram = reading.ram.map_or("--".to_owned(), format_ram);
+    stats.push(Line::from(vec![
+        Span::styled("cpu ", dim),
+        Span::styled(cpu, hi),
+        Span::styled(" · ram ", dim),
+        Span::styled(ram, hi),
+    ]));
+
+    let files = watch.changes.files();
+    let pending = watch.view().and_then(|v| match v {
+        View::Preview(path, hunk) => Some((path.to_owned(), hunk.counts())),
+        View::File(_) => None,
+    });
+    let listed = files.len().min(6) + usize::from(pending.is_some());
+    let files_h = 2 + listed.max(1) as u16;
+    let [stats_area, files_area, diff_area] = Layout::vertical([
+        Constraint::Length(7),
+        Constraint::Length(files_h),
+        Constraint::Min(0),
+    ])
+    .areas(inner);
+    frame.render_widget(Paragraph::new(stats), stats_area);
+
+    let mut rows = vec![Line::from(Span::styled(
+        "FILES CHANGED",
+        Style::new().fg(FAINT),
+    ))];
+    if files.is_empty() && pending.is_none() {
+        rows.push(Line::from(Span::styled("none yet", Style::new().fg(FAINT))));
+    }
+    let first = (watch.sel_file + 1)
+        .saturating_sub(6)
+        .min(files.len().saturating_sub(6));
+    for (i, file) in files.iter().enumerate().skip(first).take(6) {
+        let (a, d) = file.counts();
+        let on = watch.diff_open && i == watch.sel_file && pending.is_none();
+        let name_style = if on {
+            Style::new().fg(AMBER).bg(ME_BG)
+        } else {
+            hi
+        };
+        let room = files_area.width as usize;
+        let tail_text = format!(" +{a} −{d}");
+        let name: String = one_line(&file.path, 200)
+            .chars()
+            .take(room.saturating_sub(tail_text.chars().count() + 2))
+            .collect();
+        rows.push(Line::from(vec![
+            Span::styled(
+                format!("{}{name}", if on { "▸ " } else { "  " }),
+                name_style,
+            ),
+            Span::styled(tail_text, Style::new().fg(GREEN)),
+        ]));
+    }
+    if let Some((path, (a, d))) = &pending {
+        rows.push(Line::from(vec![
+            Span::styled(format!("▸ {}", one_line(path, 100)), Style::new().fg(AMBER)),
+            Span::styled(format!(" +{a} −{d} pending"), Style::new().fg(AMBER)),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(rows), files_area);
+
+    if let Some(view) = watch.view()
+        && diff_area.height >= 4
+    {
+        draw_diff(frame, diff_area, watch, &view);
+    }
+}
+
+fn draw_diff(frame: &mut Frame, area: Rect, watch: &Watch, view: &View) {
+    let block = Block::new()
+        .borders(Borders::TOP)
+        .border_style(Style::new().fg(FAINT));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let [title, body, foot] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let (path, tag, tag_color, hunks) = match view {
+        View::Preview(path, _) => (
+            one_line(path, 100),
+            "preview · not applied yet".to_owned(),
+            AMBER,
+            1,
+        ),
+        View::File(file) => (
+            one_line(&file.path, 100),
+            format!(
+                "applied · hunk {} of {}",
+                watch.sel_hunk.min(file.hunks.len().saturating_sub(1)) + 1,
+                file.hunks.len()
+            ),
+            GREEN,
+            file.hunks.len(),
+        ),
+    };
+    let _ = hunks;
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            path,
+            Style::new().add_modifier(Modifier::BOLD),
+        )),
+        title,
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled(tag, Style::new().fg(tag_color))).alignment(Alignment::Right),
+        title,
+    );
+    let (rows, _) = diff_rows(view, body.width as usize, watch.sel_hunk);
+    let total = rows.len();
+    let top = watch.diff_scroll.min(total.saturating_sub(1));
+    let page: Vec<Line> = rows
+        .into_iter()
+        .skip(top)
+        .take(body.height as usize)
+        .collect();
+    let shown_to = (top + body.height as usize).min(total);
+    frame.render_widget(Paragraph::new(page), body);
+    let faint = Style::new().fg(FAINT);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            format!("lines {}–{shown_to} of {total}", (top + 1).min(total)),
+            faint,
+        )),
+        foot,
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled("Alt+[ Alt+] hunks · PgUp/PgDn", faint))
+            .alignment(Alignment::Right),
+        foot,
+    );
 }
 
 fn draw_terminal(frame: &mut Frame, area: Rect, watch: &Watch) {
@@ -664,80 +1449,66 @@ fn draw_terminal(frame: &mut Frame, area: Rect, watch: &Watch) {
     frame.render_widget(Paragraph::new(shown).block(block), area);
 }
 
+/// The input is always live: there is nowhere else to type. Typing into a
+/// terminal (F3) is the one exception, and says so first, and which one: a
+/// line typed for the wrong place is the mistake worth preventing.
 fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch) {
-    // Typing into a terminal says so first, and which one: a line typed for
-    // the wrong place is the mistake worth preventing. The model's own writes
-    // are not blocked while this is open, so it says that too.
-    let (title, text, typing) = if let Some(id) = watch.typing_to {
+    let (title, text, hint) = if let Some(id) = watch.typing_to {
         (
-            format!(
-                "Type to pty {id} · Enter sends the line · Ctrl-C interrupts · Esc stops · the model may type too"
-            ),
+            format!("Type to pty {id} · Enter sends · Esc stops · the model may type too"),
             &watch.term_line,
-            true,
+            "",
         )
-    } else if watch.composing && watch.has_question() {
-        (
-            "Why? · Enter denies the request and sends this · Esc stops typing".to_owned(),
-            &watch.draft,
-            true,
-        )
-    } else if watch.composing {
-        (
-            "Message · Enter sends · Esc stops typing".to_owned(),
-            &watch.draft,
-            true,
-        )
+    } else if watch.has_question() {
+        (String::new(), &watch.draft, "type a reason to deny with it")
     } else {
-        ("Message · i to type".to_owned(), &watch.draft, false)
+        (
+            String::new(),
+            &watch.draft,
+            "message the agent while it works",
+        )
     };
-    let block = Block::bordered().title(title);
-    let room = block.inner(area).width.saturating_sub(1) as usize;
+    let block = Block::bordered()
+        .title(title)
+        .border_style(Style::new().fg(AMBER));
+    let room = block.inner(area).width.saturating_sub(3) as usize;
     // The end of the draft, which is where the cursor is.
     let clean = one_line(text, MAX_DRAFT);
     let skip = clean.chars().count().saturating_sub(room);
-    let mut shown: String = clean.chars().skip(skip).collect();
-    if typing {
-        shown.push('▏');
+    let shown: String = clean.chars().skip(skip).collect();
+    let mut spans = vec![Span::styled("› ", Style::new().fg(AMBER)), Span::raw(shown)];
+    spans.push(Span::styled("▏", Style::new().fg(AMBER)));
+    if text.is_empty() && !hint.is_empty() {
+        spans.push(Span::styled(format!(" {hint}"), Style::new().fg(FAINT)));
     }
-    frame.render_widget(Paragraph::new(shown).block(block), area);
+    frame.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
 }
 
-fn draw_header(frame: &mut Frame, area: Rect, watch: &Watch) {
-    let dim = Style::new().fg(Color::DarkGray);
+fn draw_header(frame: &mut Frame, area: Rect, watch: &Watch, level: Level) {
+    let dim = Style::new().fg(DIM);
     let left = Line::from(vec![
-        Span::styled(
-            "forge",
-            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" · watching ", dim),
+        Span::styled("forge", Style::new().fg(AMBER).add_modifier(Modifier::BOLD)),
+        Span::styled("  session ", dim),
         Span::raw(one_line(&watch.id, 40)),
     ]);
-    let (text, color) = match (watch.ended, watch.state) {
-        (Some(reason), _) => (format!("ended: {reason:?}"), Color::DarkGray),
-        (None, Some(SessionState::Interrupted)) => (
-            "interrupted: nothing is running it".to_owned(),
-            Color::Yellow,
-        ),
-        (None, Some(SessionState::WaitingApproval)) => {
-            ("waiting approval".to_owned(), Color::Yellow)
-        }
-        (None, Some(state)) => (state.label().to_owned(), Color::Green),
-        (None, None) => (String::new(), Color::Reset),
-    };
+    let (text, color) = status(watch);
     let mut right = vec![Span::styled(text, Style::new().fg(color))];
+    if let Some(model) = &watch.model {
+        right.push(Span::styled(" · ", dim));
+        right.push(Span::styled(model.clone(), dim));
+    }
     if !watch.queued.is_empty() {
         right.push(Span::styled(" · ", dim));
         right.push(Span::styled(
             format!("{} queued", watch.queued.len()),
-            Style::new().fg(Color::Cyan),
+            Style::new().fg(BLUE),
         ));
     }
     if let Some(notice) = &watch.notice {
         right.push(Span::styled(" · ", dim));
         right.push(Span::styled(
             one_line(notice, 60),
-            Style::new().fg(Color::Yellow),
+            Style::new().fg(level.color()),
         ));
     }
     frame.render_widget(Paragraph::new(left), area);
@@ -747,58 +1518,68 @@ fn draw_header(frame: &mut Frame, area: Rect, watch: &Watch) {
     );
 }
 
-fn draw_dialog(frame: &mut Frame, area: Rect, watch: &Watch, question: &Question) {
+/// The approval, as a pop-up sitting just above the input it is answered in.
+fn draw_dialog(frame: &mut Frame, left: Rect, input: Rect, watch: &Watch, question: &Question) {
     let fits = watch.fits(frame.area().as_size());
-    let body_rows = if fits { question.body.len() } else { 2 };
-    let height = (body_rows + 6) as u16;
-    let width = DIALOG_WIDTH.min(area.width);
-    let dialog = Rect {
-        x: area.x + area.width.saturating_sub(width) / 2,
-        y: area.y + area.height.saturating_sub(height) / 2,
-        width,
-        height: height.min(area.height),
+    let body: Vec<Line> = if !fits {
+        vec![
+            Line::raw("It does not fit on this screen, so it can only be denied."),
+            Line::raw(format!(
+                "Read it with: forge attach {}",
+                one_line(&watch.id, 40)
+            )),
+        ]
+    } else if let Some((path, a, d)) = &question.change {
+        vec![Line::from(vec![
+            Span::raw(format!("{path}  ")),
+            Span::styled(format!("+{a}"), Style::new().fg(GREEN)),
+            Span::raw(" "),
+            Span::styled(format!("−{d}"), Style::new().fg(RED)),
+            Span::styled(
+                "  the change is in the panel on the right",
+                Style::new().fg(DIM),
+            ),
+        ])]
+    } else {
+        question.body.iter().cloned().map(Line::raw).collect()
     };
     let key = Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled(
-                question.tool.clone(),
-                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" wants to run: "),
-            Span::styled(question.reason.clone(), Style::new().fg(Color::Yellow)),
-        ]),
-        Line::raw(""),
-    ];
-    if fits {
-        lines.extend(question.body.iter().cloned().map(Line::raw));
-    } else {
-        lines.push(Line::raw(
-            "It does not fit on this screen, so it can only be denied.",
-        ));
-        lines.push(Line::raw(format!(
-            "Read it with: forge attach {}",
-            one_line(&watch.id, 40)
-        )));
-    }
-    lines.push(Line::raw(""));
+    let mut lines = vec![Line::from(vec![
+        Span::styled(
+            question.tool.clone(),
+            Style::new().fg(AMBER).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" wants to run: "),
+        Span::raw(question.reason.clone()),
+    ])];
+    lines.extend(body);
     let mut choices = Vec::new();
     if fits {
-        choices.push(Span::styled(" y ", key));
+        choices.push(Span::styled(" Enter ", key.fg(GREEN)));
         choices.push(Span::raw(" allow   "));
     }
-    choices.push(Span::styled(" n ", key));
-    choices.push(Span::raw(" deny (default)   "));
-    choices.push(Span::styled(" i ", key));
-    choices.push(Span::raw(" deny and say why"));
+    choices.push(Span::styled(" Esc ", key.fg(RED)));
+    choices.push(Span::raw(" deny   "));
+    choices.push(Span::styled(
+        "or type why below, then Enter",
+        Style::new().fg(DIM),
+    ));
     lines.push(Line::from(choices));
 
+    let width = (DIALOG_WIDTH + 4).min(left.width.saturating_sub(2));
+    let height = ((lines.len() + 2) as u16).min(input.y.saturating_sub(left.y));
+    let dialog = Rect {
+        x: left.x + 1,
+        y: input.y.saturating_sub(height),
+        width,
+        height,
+    };
     frame.render_widget(Clear, dialog);
     frame.render_widget(
         Paragraph::new(lines).block(
             Block::bordered()
-                .title("Approval")
-                .border_style(Style::new().fg(Color::Yellow)),
+                .border_style(Style::new().fg(AMBER))
+                .padding(ratatui::widgets::Padding::horizontal(1)),
         ),
         dialog,
     );
@@ -821,7 +1602,6 @@ mod tests {
             rows: Vec::new(),
             back: 0,
             draft: String::new(),
-            composing: false,
             typing_to: None,
             term_line: String::new(),
             queued: Vec::new(),
@@ -830,6 +1610,26 @@ mod tests {
             zoom: false,
             asking: Vec::new(),
             ended: None,
+            changes: Changes::default(),
+            diff_open: false,
+            sel_file: 0,
+            sel_hunk: 0,
+            diff_scroll: 0,
+            call_rows: HashMap::new(),
+            turn: 0,
+            calls: 0,
+            asked: 0,
+            denied: 0,
+            model: None,
+            window: None,
+            tokens: None,
+            total_in: 0,
+            total_cached: 0,
+            total_out: 0,
+            cost: 0.0,
+            unpriced: false,
+            first_ts: None,
+            last_ts: None,
             state: None,
             notice: None,
         }
@@ -855,23 +1655,48 @@ mod tests {
 
     fn screen(w: &Watch, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|f| draw(f, f.area(), w)).unwrap();
+        terminal
+            .draw(|f| {
+                draw(
+                    f,
+                    f.area(),
+                    w,
+                    &Look {
+                        reading: &Reading::default(),
+                        level: Level::Info,
+                        tick: 0,
+                    },
+                    None,
+                )
+            })
+            .unwrap();
         text(terminal.backend().buffer())
     }
 
+    /// A question is read before it can be allowed: Enter ignores the first
+    /// instant, so a press meant for something else cannot approve it.
+    fn aged(w: &mut Watch) {
+        for q in &mut w.asking {
+            q.shown = Instant::now()
+                .checked_sub(Duration::from_secs(5))
+                .unwrap_or_else(Instant::now);
+        }
+    }
+
     #[test]
-    fn y_allows_and_n_denies_the_open_question() {
+    fn enter_allows_and_esc_denies_the_open_question() {
         let mut w = watch();
         require(&mut w, "c1", json!({"command": "make"}));
+        aged(&mut w);
         assert_eq!(
-            w.on_key(press(KeyCode::Char('y')), BIG),
+            w.on_key(press(KeyCode::Enter), BIG),
             Action::Answer {
                 id: "c1".into(),
                 allow: true
             }
         );
         assert_eq!(
-            w.on_key(press(KeyCode::Char('n')), BIG),
+            w.on_key(press(KeyCode::Esc), BIG),
             Action::Answer {
                 id: "c1".into(),
                 allow: false
@@ -880,19 +1705,38 @@ mod tests {
     }
 
     #[test]
-    fn with_no_question_open_y_and_n_do_nothing() {
+    fn an_enter_in_the_first_instant_of_a_question_does_not_allow_it() {
         let mut w = watch();
-        assert_eq!(w.on_key(press(KeyCode::Char('y')), BIG), Action::None);
-        assert_eq!(w.on_key(press(KeyCode::Char('n')), BIG), Action::None);
+        require(&mut w, "c1", json!({"command": "make"}));
+        assert_eq!(w.on_key(press(KeyCode::Enter), BIG), Action::None);
+        // Denying is never delayed: the safe answer is always available.
+        assert_eq!(
+            w.on_key(press(KeyCode::Esc), BIG),
+            Action::Answer {
+                id: "c1".into(),
+                allow: false
+            }
+        );
+    }
+
+    #[test]
+    fn with_no_question_open_enter_does_nothing_and_letters_are_just_text() {
+        let mut w = watch();
+        assert_eq!(w.on_key(press(KeyCode::Enter), BIG), Action::None);
+        for c in "yn".chars() {
+            assert_eq!(w.on_key(press(KeyCode::Char(c)), BIG), Action::None);
+        }
+        assert_eq!(w.draft, "yn");
     }
 
     #[test]
     fn a_request_too_long_to_read_can_only_be_denied() {
         let mut w = watch();
         require(&mut w, "c1", json!({"content": "line\n".repeat(40)}));
-        assert_eq!(w.on_key(press(KeyCode::Char('y')), BIG), Action::None);
+        aged(&mut w);
+        assert_eq!(w.on_key(press(KeyCode::Enter), BIG), Action::None);
         assert_eq!(
-            w.on_key(press(KeyCode::Char('n')), BIG),
+            w.on_key(press(KeyCode::Esc), BIG),
             Action::Answer {
                 id: "c1".into(),
                 allow: false
@@ -901,7 +1745,7 @@ mod tests {
         let shown = screen(&w, 100, 30);
         assert!(shown.contains("can only be denied"));
         assert!(
-            !shown.contains(" y "),
+            !shown.contains(" allow "),
             "no allow button when it cannot be allowed"
         );
     }
@@ -910,19 +1754,27 @@ mod tests {
     fn a_screen_too_small_for_the_dialog_cannot_allow() {
         let mut w = watch();
         require(&mut w, "c1", json!({"command": "make"}));
+        aged(&mut w);
         let small = Size {
             width: 60,
             height: 12,
         };
-        assert_eq!(w.on_key(press(KeyCode::Char('y')), small), Action::None);
+        assert_eq!(w.on_key(press(KeyCode::Enter), small), Action::None);
     }
 
     #[test]
     fn leaving_and_cancelling_are_different_keys() {
         let mut w = watch();
-        require(&mut w, "c1", json!({"command": "make"}));
-        assert_eq!(w.on_key(press(KeyCode::Char('q')), BIG), Action::Back);
+        // `q` is a letter now; Esc leaves, and with a question open it denies
+        // instead (the question is the innermost thing to back out of).
+        assert_eq!(w.on_key(press(KeyCode::Char('q')), BIG), Action::None);
+        w.draft.clear();
         assert_eq!(w.on_key(press(KeyCode::Esc), BIG), Action::Back);
+        require(&mut w, "c1", json!({"command": "make"}));
+        assert!(matches!(
+            w.on_key(press(KeyCode::Esc), BIG),
+            Action::Answer { allow: false, .. }
+        ));
         assert_eq!(
             w.on_key(
                 KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
@@ -1021,9 +1873,7 @@ mod tests {
     fn typing_never_answers_a_question_even_if_it_spells_one() {
         let mut w = watch();
         require(&mut w, "c1", json!({"command": "ls"}));
-        assert_eq!(w.on_key(press(KeyCode::Char('i')), SCREEN), Action::None);
-        assert!(w.composing());
-        // y, n and q are all letters here, not commands.
+        // y, n and q are letters here, not commands.
         type_text(&mut w, "yes no quit");
         assert_eq!(w.draft, "yes no quit");
         assert_eq!(w.asking.len(), 1, "the question is still open");
@@ -1033,8 +1883,9 @@ mod tests {
     fn with_a_question_open_enter_denies_it_with_the_typed_reason() {
         let mut w = watch();
         require(&mut w, "c1", json!({"command": "rm -r build"}));
-        assert!(screen(&w, 100, 30).contains("deny and say why"));
-        w.on_key(press(KeyCode::Char('i')), SCREEN);
+        let shown = screen(&w, 100, 30);
+        assert!(shown.contains("or type why below"), "{shown}");
+        assert!(shown.contains("type a reason to deny with it"), "{shown}");
         type_text(&mut w, "use make clean");
         assert_eq!(
             w.on_key(press(KeyCode::Enter), SCREEN),
@@ -1043,13 +1894,11 @@ mod tests {
                 reason: "use make clean".into()
             }
         );
-        assert!(screen(&w, 100, 30).contains("Why?"));
     }
 
     #[test]
     fn enter_sends_the_draft_and_it_stays_until_the_session_accepts_it() {
         let mut w = watch();
-        w.on_key(press(KeyCode::Char('i')), SCREEN);
         assert_eq!(
             w.on_key(press(KeyCode::Enter), SCREEN),
             Action::None,
@@ -1083,24 +1932,26 @@ mod tests {
     }
 
     #[test]
-    fn esc_stops_typing_and_keeps_the_draft_and_the_commands_come_back() {
+    fn esc_backs_out_one_thing_at_a_time_text_then_question_then_screen() {
         let mut w = watch();
         require(&mut w, "c1", json!({"command": "ls"}));
-        w.on_key(press(KeyCode::Char('i')), SCREEN);
         type_text(&mut w, "half");
-        w.on_key(press(KeyCode::Esc), SCREEN);
-        assert!(!w.composing());
-        assert_eq!(w.draft, "half");
+        // First Esc clears what was typed and nothing else.
+        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::None);
+        assert!(w.draft.is_empty());
+        assert_eq!(w.asking.len(), 1);
+        // The next one denies the question.
         assert!(matches!(
-            w.on_key(press(KeyCode::Char('n')), SCREEN),
+            w.on_key(press(KeyCode::Esc), SCREEN),
             Action::Answer { allow: false, .. }
         ));
+        w.answered("c1");
+        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::Back);
     }
 
     #[test]
     fn control_keys_are_not_typed_and_ctrl_c_still_leaves() {
         let mut w = watch();
-        w.on_key(press(KeyCode::Char('i')), SCREEN);
         let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
         assert_eq!(w.on_key(ctrl('a'), SCREEN), Action::None);
         assert!(w.draft.is_empty());
@@ -1164,14 +2015,15 @@ mod tests {
         w.on_key(press(KeyCode::Tab), SCREEN);
         assert!(screen(&w, 100, 30).contains("pty 1"), "wraps around");
 
-        assert!(screen(&w, 100, 30).contains("Events"));
+        w.push(Tone::Agent, "TRANSCRIPT-ROW");
+        assert!(screen(&w, 100, 30).contains("TRANSCRIPT-ROW"));
         w.on_key(press(KeyCode::F(2)), SCREEN);
         assert!(
-            !screen(&w, 100, 30).contains("Events"),
+            !screen(&w, 100, 30).contains("TRANSCRIPT-ROW"),
             "the strip took the pane"
         );
         w.on_key(press(KeyCode::F(2)), SCREEN);
-        assert!(screen(&w, 100, 30).contains("Events"));
+        assert!(screen(&w, 100, 30).contains("TRANSCRIPT-ROW"));
     }
 
     #[test]
@@ -1183,8 +2035,9 @@ mod tests {
         assert_eq!(w.terminal_cursors().len(), 1);
         w.terminals_listed(vec![]);
         assert!(!w.has_terminals());
+        w.push(Tone::Agent, "TRANSCRIPT-ROW");
         assert!(
-            screen(&w, 100, 30).contains("Events"),
+            screen(&w, 100, 30).contains("TRANSCRIPT-ROW"),
             "zoom does not outlive the terminals"
         );
     }
@@ -1350,7 +2203,6 @@ mod tests {
         assert!(!w.typing_to_terminal(), "no terminals to type to");
 
         let mut w = with_terminals();
-        w.on_key(press(KeyCode::Char('i')), SCREEN);
         type_text(&mut w, "a message");
         w.on_key(press(KeyCode::F(3)), SCREEN);
         assert!(!w.typing_to_terminal());
@@ -1456,6 +2308,163 @@ mod tests {
         println!("{shown}");
         assert!(shown.contains("bash wants to run: can run anything"));
         assert!(shown.contains("rm -rf build && make"));
-        assert!(shown.contains("deny (default)"));
+        assert!(shown.contains("deny"));
+    }
+
+    fn styled_at(w: &Watch, tick: u64, width: u16, height: u16, needle: &str) -> Option<Color> {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                draw(
+                    f,
+                    f.area(),
+                    w,
+                    &Look {
+                        reading: &Reading::default(),
+                        level: Level::Info,
+                        tick,
+                    },
+                    None,
+                )
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        for y in 0..height {
+            for x in 0..width {
+                if buffer[(x, y)].symbol() == needle {
+                    return Some(buffer[(x, y)].fg);
+                }
+            }
+        }
+        None
+    }
+
+    fn call(w: &mut Watch, id: &str) {
+        w.apply(&EventPayload::ToolCall {
+            id: id.into(),
+            tool: "bash".into(),
+            args: json!({"command": "make"}),
+        });
+    }
+
+    fn result(w: &mut Watch, id: &str, ok: bool) {
+        w.apply(&EventPayload::ToolResult {
+            id: id.into(),
+            ok,
+            output: None,
+            error: (!ok).then(|| "boom".to_owned()),
+            duration_ms: 1,
+            truncated: false,
+        });
+    }
+
+    #[test]
+    fn a_running_tool_shows_a_spinner_that_moves_and_then_a_settled_mark() {
+        let mut w = watch();
+        call(&mut w, "c1");
+        let a = screen_tick(&w, 0);
+        let b = screen_tick(&w, 3);
+        assert!(a.contains(SPINNER[0]) && b.contains(SPINNER[3]), "{a}\n{b}");
+        result(&mut w, "c1", true);
+        let done = screen_tick(&w, 0);
+        assert!(done.contains("✓") && !done.contains(SPINNER[0]), "{done}");
+    }
+
+    fn screen_tick(w: &Watch, tick: u64) -> String {
+        let backend = ratatui::backend::TestBackend::new(100, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                draw(
+                    f,
+                    f.area(),
+                    w,
+                    &Look {
+                        reading: &Reading::default(),
+                        level: Level::Info,
+                        tick,
+                    },
+                    None,
+                )
+            })
+            .unwrap();
+        crate::tui::text(terminal.backend().buffer())
+    }
+
+    #[test]
+    fn success_settles_to_green_and_failure_to_red() {
+        let mut w = watch();
+        call(&mut w, "ok");
+        call(&mut w, "bad");
+        result(&mut w, "ok", true);
+        result(&mut w, "bad", false);
+        // Long enough ago that the bright flash has faded.
+        for row in &mut w.rows {
+            row.since = Instant::now() - Duration::from_secs(5);
+        }
+        assert_eq!(styled_at(&w, 0, 100, 20, "✓"), Some(GREEN));
+        assert_eq!(styled_at(&w, 0, 100, 20, "✗"), Some(RED));
+    }
+
+    #[test]
+    fn a_fresh_result_starts_bright_and_fades_into_its_colour() {
+        let mut w = watch();
+        call(&mut w, "c1");
+        result(&mut w, "c1", true);
+        let fresh = styled_at(&w, 0, 100, 20, "✓").unwrap();
+        assert_ne!(fresh, GREEN, "just arrived: still flashing");
+        assert_eq!(lerp(GREEN, RED, 0.0), GREEN);
+    }
+
+    #[test]
+    fn the_working_cue_shows_only_while_the_agent_is_working() {
+        let mut w = watch();
+        assert!(!screen_tick(&w, 0).contains("working"));
+        w.state = Some(SessionState::Running);
+        assert!(screen_tick(&w, 0).contains("working"));
+        // Waiting on a person is not working.
+        require(&mut w, "q1", json!({"command": "ls"}));
+        assert!(!screen_tick(&w, 0).contains("working"));
+        w.asking.clear();
+        w.apply(&EventPayload::RunEnd {
+            reason: StopReason::FinalResponse,
+        });
+        assert!(!screen_tick(&w, 0).contains("working"), "ended");
+    }
+
+    #[test]
+    fn the_sidebar_totals_tokens_and_cost_and_says_when_a_price_was_missing() {
+        let mut w = watch();
+        let usage = |input, cached, out, cost| EventPayload::Usage {
+            input_tokens: input,
+            output_tokens: out,
+            cache_read_tokens: cached,
+            cost_usd: cost,
+        };
+        w.apply(&usage(10_000, Some(8_000), 500, Some(0.01)));
+        w.apply(&usage(12_000, Some(11_000), 700, Some(0.02)));
+        let shown = screen_tick(&w, 0);
+        assert!(
+            shown.contains("in 22.0k") && shown.contains("cache 19.0k"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("out 1.2k") && shown.contains("$0.0300"),
+            "{shown}"
+        );
+        assert!(!shown.contains("$0.0300+"));
+        w.apply(&usage(1_000, None, 10, None));
+        assert!(
+            screen_tick(&w, 0).contains("$0.0300+"),
+            "a floor, not the total"
+        );
+    }
+
+    #[test]
+    fn money_is_never_zero_when_the_model_has_no_price() {
+        assert_eq!(money(0.0, true), "no price listed");
+        assert_eq!(money(0.0, false), "$0.0000");
+        assert_eq!(money(1.234, false), "$1.23");
     }
 }
