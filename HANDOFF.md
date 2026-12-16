@@ -31,7 +31,7 @@ git fetch origin && git checkout feat/rust-core && git pull
   - **Not done on Windows (NAIVE, labelled in code):** the PTY tools build (ConPTY) but are untested there
     (`tests/pty.rs` is Unix only); the pty-driven CLI tests (`tui_cli`, `chat_cli`, `connect_cli`) and `update_cli` are
     Unix only; files are private only through the profile folder's inherited ACL (no explicit ACL); the control pipe's
-    default ACL lets other local users read it; the CPU/RAM bar reads `/proc` and shows nothing; a command is in its job
+    default ACL lets other local users read it; the CPU/RAM bar has real readings on Linux and Windows, none on macOS; a command is in its job
     object a moment after it starts. `install.ps1` and `forge update` were checked by hand against a local release, not in
     CI. Windows binaries are not code-signed.
   - **Test environment on Windows:** tests that clear the environment must pass `support::os_basics()` (SystemRoot, PATH),
