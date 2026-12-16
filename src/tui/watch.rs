@@ -1187,6 +1187,19 @@ pub fn draw(
         width: body.width.saturating_sub(2),
         height: body.height,
     };
+    // With a question open the transcript ends above its dialog, not under it:
+    // the newest rows are at the bottom now, exactly where the dialog goes.
+    let dialog = watch.asking.first().map(|question| {
+        let lines = dialog_lines(frame.area().as_size(), watch, question);
+        (dialog_rect(left, input, &lines), lines)
+    });
+    let inner = match &dialog {
+        Some((rect, _)) => Rect {
+            height: inner.height.min(rect.y.saturating_sub(inner.y)),
+            ..inner
+        },
+        None => inner,
+    };
     let shown = &watch.rows[..watch.rows.len() - watch.back];
     // The last line is kept for the "working" cue, so it never covers a row.
     let working = watch.working() && watch.back == 0 && inner.height > 1;
@@ -1200,6 +1213,10 @@ pub fn draw(
         cue.extend(shimmer("working", look.tick));
         lines.push(Line::from(cue));
     }
+    // Anchored to the bottom, next to the input box, like a chat: a short
+    // transcript fills from the bottom up instead of hugging the header.
+    let blank = (inner.height as usize).saturating_sub(lines.len());
+    lines.splice(0..0, std::iter::repeat_n(Line::raw(""), blank));
     frame.render_widget(Paragraph::new(lines), inner);
     if watch.back > 0 && inner.height > 0 {
         let note = format!(" {} newer rows below · End follows ", watch.back);
@@ -1215,8 +1232,8 @@ pub fn draw(
     if side_w > 0 {
         draw_sidebar(frame, side, watch, reading, look.tick);
     }
-    if let Some(question) = watch.asking.first() {
-        draw_dialog(frame, left, input, watch, question);
+    if let Some((rect, lines)) = dialog {
+        draw_dialog(frame, rect, lines);
     }
     if let Some((found, selected)) = popup {
         commands::draw_popup(frame, left, input, found, selected);
@@ -1626,8 +1643,10 @@ fn draw_header(frame: &mut Frame, area: Rect, watch: &Watch, level: Level, tick:
 }
 
 /// The approval, as a pop-up sitting just above the input it is answered in.
-fn draw_dialog(frame: &mut Frame, left: Rect, input: Rect, watch: &Watch, question: &Question) {
-    let fits = watch.fits(frame.area().as_size());
+/// The question's text, as the dialog shows it. Its own function because `draw`
+/// needs the dialog's height before drawing it, to end the transcript above it.
+fn dialog_lines(screen: Size, watch: &Watch, question: &Question) -> Vec<Line<'static>> {
+    let fits = watch.fits(screen);
     let body: Vec<Line> = if !fits {
         vec![
             Line::raw("It does not fit on this screen, so it can only be denied."),
@@ -1672,15 +1691,22 @@ fn draw_dialog(frame: &mut Frame, left: Rect, input: Rect, watch: &Watch, questi
         Style::new().fg(DIM),
     ));
     lines.push(Line::from(choices));
+    lines
+}
 
+/// The dialog's box: right above the input, as tall as its text.
+fn dialog_rect(left: Rect, input: Rect, lines: &[Line]) -> Rect {
     let width = (DIALOG_WIDTH + 4).min(left.width.saturating_sub(2));
     let height = ((lines.len() + 2) as u16).min(input.y.saturating_sub(left.y));
-    let dialog = Rect {
+    Rect {
         x: left.x + 1,
         y: input.y.saturating_sub(height),
         width,
         height,
-    };
+    }
+}
+
+fn draw_dialog(frame: &mut Frame, dialog: Rect, lines: Vec<Line<'static>>) {
     frame.render_widget(Clear, dialog);
     frame.render_widget(
         Paragraph::new(lines).block(
@@ -2556,6 +2582,35 @@ mod tests {
             "{}",
             screen(&w, 90, 30)
         );
+    }
+
+    #[test]
+    fn a_short_chat_sits_on_the_bottom_and_grows_upward() {
+        let say = |w: &mut Watch, text: &str| {
+            w.apply(&EventPayload::AssistantMessage {
+                text: text.into(),
+                is_final: false,
+            })
+        };
+        let row_of = |shown: &str, needle: &str| {
+            shown
+                .lines()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("{needle}:\n{shown}"))
+        };
+        let mut w = watch();
+        say(&mut w, "first");
+        let one = screen(&w, 120, 30);
+        let input = row_of(&one, "message the agent");
+        // Directly above the input box (its border is the row before the text),
+        // not up under the header.
+        assert!(row_of(&one, "first") >= input - 3, "{one}");
+        say(&mut w, "second");
+        let two = screen(&w, 120, 30);
+        assert!(row_of(&two, "first") < row_of(&two, "second"), "{two}");
+        assert!(row_of(&two, "second") >= input - 3, "{two}");
+        // The newer message took the bottom spot; the older one moved up.
+        assert!(row_of(&two, "first") < row_of(&one, "first"), "{two}");
     }
 
     #[test]
