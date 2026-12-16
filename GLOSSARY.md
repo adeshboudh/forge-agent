@@ -29,8 +29,15 @@ _Avoid_: using it for a space or a terminal
 **Main agent**
 The forge agent attached to a space.
 
+**External agent**
+Another agent program (such as Claude Code or Codex) running in a pane that the main agent started and gave a task. Forge does not govern what it does inside its pane, and it uses whatever model and provider that program chooses.
+_Avoid_: sub-agent (that word is for the next entry)
+
 **Sub-agent**
-Another agent program (such as Claude Code or Codex) running in a pane that the main agent started and gave a task. Forge does not govern what it does inside its pane.
+A second run of forge's own agent loop that the main agent starts for one bounded job. It begins with a fresh context holding only the brief, may use a different model or provider from the main agent, uses only the tools its profile allows, and hands back a summary. It is governed like the main agent: its tool calls go through the same permission path.
+
+**Profile**
+A person-written description of a kind of sub-agent: which provider and model it uses, which tools it may use, and its instructions. The main agent chooses a profile by name and can neither create one nor change it.
 
 **Terminal**
 A program the agent started that behaves as if someone ran it at a keyboard and screen: it can ask questions, redraw, or run until stopped. The agent reads its screen and types into it. A person watching the session sees the same terminal. Not a pane: that term is parked with the workspace design.

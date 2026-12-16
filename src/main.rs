@@ -124,6 +124,9 @@ enum Command {
         /// The id `forge ps` shows.
         id: String,
     },
+    /// List the other agent programs installed here (Claude Code, Codex,
+    /// OpenCode). Nothing is run to find them.
+    Agents,
     /// Replace this forge with the latest release.
     Update,
 }
@@ -172,6 +175,7 @@ async fn main() -> ExitCode {
         Some(Command::Attach { id }) => return attach(id).await,
         Some(Command::Cancel { id }) => return cancel(id).await,
         Some(Command::Update) => return update::update().await,
+        Some(Command::Agents) => return agents(),
         None => {}
     }
 
@@ -538,6 +542,23 @@ async fn tui(worker: Vec<String>, prompt: Option<String>, session: Option<String
             ExitCode::FAILURE
         }
     }
+}
+
+fn agents() -> ExitCode {
+    let dirs = forge::agents::search_path(
+        std::env::var_os("PATH"),
+        forge::platform::home_dir().as_deref(),
+    );
+    print!("{}", forge::agents::table(&forge::agents::discover(&dirs)));
+    if let Some(home) = forge::platform::home_dir() {
+        let folder = forge::agents::profile::user_dir(&home);
+        println!();
+        print!(
+            "{}",
+            forge::agents::profile::table(&forge::agents::profile::load(&folder), &folder)
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 fn ps() -> ExitCode {
