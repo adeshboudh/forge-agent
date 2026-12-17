@@ -20,6 +20,7 @@ use forge::session::follow::Follower;
 use forge::session::state::SessionState;
 use forge::session::store::{check_id, log_path};
 use forge::session::terminals::{TerminalInfo, TerminalRead};
+use forge::tools::todo_write::{TodoItem, TodoStatus};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect, Size};
@@ -197,6 +198,10 @@ pub struct Watch {
     sel_file: usize,
     sel_hunk: usize,
     diff_scroll: usize,
+    /// The model's task list: the latest `todo_write` that succeeded, as the
+    /// reminders read it. The call is held until its result says it worked.
+    todos: Vec<TodoItem>,
+    todo_call: Option<(String, Vec<TodoItem>)>,
     /// The row a call's one-line summary is on, so its result can finish it.
     call_rows: HashMap<String, usize>,
     /// Numbers for the sidebar, all counted from the log.
@@ -250,6 +255,8 @@ impl Watch {
             sel_file: 0,
             sel_hunk: 0,
             diff_scroll: 0,
+            todos: Vec::new(),
+            todo_call: None,
             call_rows: HashMap::new(),
             turn: 0,
             calls: 0,
@@ -317,7 +324,13 @@ impl Watch {
                     None => self.unpriced = true,
                 }
             }
-            EventPayload::ToolCall { id, tool, args } if tool != "todo_write" => {
+            EventPayload::ToolCall { id, tool, args } if tool == "todo_write" => {
+                // Not a row in the transcript: the list has its own panel.
+                self.todo_call = serde_json::from_value(args["items"].clone())
+                    .ok()
+                    .map(|items| (id.clone(), items));
+            }
+            EventPayload::ToolCall { id, tool, args } => {
                 self.calls += 1;
                 self.changes.called(id, tool, args);
                 self.push(
@@ -329,6 +342,15 @@ impl Watch {
                 self.call_rows.insert(id.clone(), last);
             }
             EventPayload::ToolResult { id, ok, .. } => {
+                if let Some((call, items)) = self.todo_call.take() {
+                    if &call == id {
+                        if *ok {
+                            self.todos = items;
+                        }
+                    } else {
+                        self.todo_call = Some((call, items));
+                    }
+                }
                 let counts = self.changes.finished(id, *ok);
                 if let Some(&i) = self.call_rows.get(id) {
                     let row = &mut self.rows[i];
@@ -1442,11 +1464,89 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, watch: &Watch, reading: &Reading,
     }
     frame.render_widget(Paragraph::new(rows), files_area);
 
+    // One pane, two views. A diff being read, or an edit waiting for a yes,
+    // takes it; otherwise it shows the task list, if the model has made one.
     if let Some(view) = watch.view()
         && diff_area.height >= 4
     {
         draw_diff(frame, diff_area, watch, &view);
+    } else if !watch.todos.is_empty() && !watch.view_open() && diff_area.height >= 3 {
+        draw_todos(frame, diff_area, watch);
     }
+}
+
+/// The model's task list: how far along it is, and what it is on now.
+///
+/// NAIVE: no scrolling. When the list is taller than the pane, finished items
+/// from the top are dropped first (the header still counts them), and an item
+/// that is too long is cut after two lines. A step's check result (see
+/// docs/notes/swe-bench-failures.md) will go in the mark column when steps have
+/// checks.
+fn draw_todos(frame: &mut Frame, area: Rect, watch: &Watch) {
+    let done = watch
+        .todos
+        .iter()
+        .filter(|t| t.status == TodoStatus::Completed)
+        .count();
+    let mut head = vec![Span::styled(
+        format!("TODO {done}/{}", watch.todos.len()),
+        Style::new().fg(FAINT),
+    )];
+    if !watch.changes.files().is_empty() {
+        head.push(Span::styled("  Alt+↑↓ diff", Style::new().fg(FAINT)));
+    }
+    let width = (area.width as usize).saturating_sub(2).max(1);
+    let item_rows: Vec<Vec<Line>> = watch
+        .todos
+        .iter()
+        .map(|item| todo_rows(item, width))
+        .collect();
+    // Drop finished items from the top until the rest fit under the header.
+    let room = area.height as usize - 1;
+    let mut first = 0;
+    let mut used: usize = item_rows.iter().map(Vec::len).sum();
+    while used > room
+        && first < item_rows.len()
+        && watch.todos[first].status == TodoStatus::Completed
+    {
+        used -= item_rows[first].len();
+        first += 1;
+    }
+    let mut lines = vec![Line::from(head)];
+    for rows in item_rows.into_iter().skip(first) {
+        lines.extend(rows);
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// One item as one or two rows: a mark, then the text, cut after two lines.
+fn todo_rows(item: &TodoItem, width: usize) -> Vec<Line<'static>> {
+    let (mark, mark_style, text_style) = match item.status {
+        TodoStatus::Completed => ("✓", Style::new().fg(GREEN), Style::new().fg(FAINT)),
+        TodoStatus::InProgress => (
+            "▸",
+            Style::new().fg(AMBER),
+            Style::new().fg(AMBER).add_modifier(Modifier::BOLD),
+        ),
+        TodoStatus::Pending => ("·", Style::new().fg(DIM), Style::new()),
+    };
+    let text: Vec<char> = one_line(&item.content, 200).chars().collect();
+    let room = width.saturating_sub(2).max(1);
+    let mut rows = Vec::new();
+    for (i, chunk) in text.chunks(room).take(2).enumerate() {
+        let mut line: String = chunk.iter().collect();
+        if i == 1 && text.len() > room * 2 {
+            line.pop();
+            line.push('…');
+        }
+        let lead = if i == 0 {
+            Span::styled(format!("{mark} "), mark_style)
+        } else {
+            Span::raw("  ")
+        };
+        rows.push(Line::from(vec![lead, Span::styled(line, text_style)]));
+    }
+    rows
 }
 
 fn draw_diff(frame: &mut Frame, area: Rect, watch: &Watch, view: &View) {
@@ -1743,6 +1843,8 @@ mod tests {
             sel_file: 0,
             sel_hunk: 0,
             diff_scroll: 0,
+            todos: Vec::new(),
+            todo_call: None,
             call_rows: HashMap::new(),
             turn: 0,
             calls: 0,
@@ -2494,6 +2596,135 @@ mod tests {
             duration_ms: 1,
             truncated: false,
         });
+    }
+
+    /// The model records a task list; `ok` is whether the tool accepted it.
+    fn todos(w: &mut Watch, id: &str, items: &[(&str, &str)], ok: bool) {
+        let items: Vec<Value> = items
+            .iter()
+            .enumerate()
+            .map(|(i, (status, content))| {
+                json!({"id": (i + 1).to_string(), "content": content, "status": status})
+            })
+            .collect();
+        w.apply(&EventPayload::ToolCall {
+            id: id.into(),
+            tool: "todo_write".into(),
+            args: json!({ "items": items }),
+        });
+        result(w, id, ok);
+    }
+
+    /// The right-hand column only, so a transcript line cannot satisfy a check.
+    fn side(w: &Watch) -> String {
+        screen(w, 120, 30)
+            .lines()
+            .filter_map(|l| l.split('│').next_back())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn the_task_list_is_in_the_right_panel_with_a_mark_for_each_state() {
+        let mut w = watch();
+        assert!(!side(&w).contains("TODO"), "no list, no pane");
+        todos(
+            &mut w,
+            "t1",
+            &[
+                ("completed", "read the issue"),
+                ("in_progress", "write the fix"),
+                ("pending", "run the tests"),
+            ],
+            true,
+        );
+        let shown = side(&w);
+        for want in [
+            "TODO 1/3",
+            "✓ read the issue",
+            "▸ write the fix",
+            "· run the tests",
+        ] {
+            assert!(shown.contains(want), "{want:?} missing:\n{shown}");
+        }
+        // It is not also a line in the transcript.
+        assert!(!screen(&w, 120, 30).contains("todo_write"));
+    }
+
+    #[test]
+    fn a_new_list_replaces_the_old_one_and_a_refused_one_changes_nothing() {
+        let mut w = watch();
+        todos(&mut w, "t1", &[("in_progress", "first plan")], true);
+        todos(&mut w, "t2", &[("pending", "bad plan")], false);
+        let shown = side(&w);
+        assert!(
+            shown.contains("first plan") && !shown.contains("bad plan"),
+            "{shown}"
+        );
+        todos(&mut w, "t3", &[("completed", "second plan")], true);
+        let shown = side(&w);
+        assert!(
+            shown.contains("second plan") && !shown.contains("first plan"),
+            "{shown}"
+        );
+        todos(&mut w, "t4", &[], true);
+        assert!(!side(&w).contains("TODO"), "an empty list clears the pane");
+    }
+
+    #[test]
+    fn an_open_diff_takes_the_pane_and_esc_gives_it_back() {
+        let mut w = watch();
+        todos(&mut w, "t1", &[("in_progress", "write the fix")], true);
+        w.apply(&EventPayload::ToolCall {
+            id: "e1".into(),
+            tool: "edit_file".into(),
+            args: json!({"path": "a.txt", "old_text": "one", "new_text": "two"}),
+        });
+        result(&mut w, "e1", true);
+        assert!(side(&w).contains("TODO 0/1"), "{}", side(&w));
+        assert!(w.show_diff());
+        let shown = side(&w);
+        assert!(
+            !shown.contains("TODO 0/1"),
+            "the diff has the pane:\n{shown}"
+        );
+        w.on_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            Size {
+                width: 120,
+                height: 30,
+            },
+        );
+        assert!(side(&w).contains("TODO 0/1"), "{}", side(&w));
+    }
+
+    #[test]
+    fn a_list_taller_than_the_pane_drops_finished_items_first() {
+        let mut w = watch();
+        let mut items: Vec<(&str, String)> = (1..=12)
+            .map(|i| ("completed", format!("old step {i}")))
+            .collect();
+        items.push(("in_progress", "the current step".to_owned()));
+        items.push(("pending", "the last step".to_owned()));
+        let borrowed: Vec<(&str, &str)> = items.iter().map(|(s, c)| (*s, c.as_str())).collect();
+        todos(&mut w, "t1", &borrowed, true);
+        let shown = screen(&w, 120, 16)
+            .lines()
+            .filter_map(|l| l.split('│').next_back())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            shown.contains("TODO 12/14"),
+            "the header still counts all:\n{shown}"
+        );
+        assert!(
+            shown.contains("the current step") && shown.contains("the last step"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("old step 11"),
+            "older finished items go first:\n{shown}"
+        );
     }
 
     #[test]
