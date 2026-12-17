@@ -52,12 +52,12 @@ pub trait Accounts {
 }
 
 pub const HELP: &str = "\
-commands:
-  /help      show this
+commands (A to Z):
   /connect   add a provider: pick one, paste its key (hidden), choose a model
              (/login is the same). Takes effect at once.
-  /logout    forget a provider's stored key
   /exit      leave (so does Ctrl-D, or Ctrl-C at the prompt)
+  /help      show this
+  /logout    forget a provider's stored key
 anything else is sent to the agent. Ctrl-C while it works stops that run, not the session.";
 
 /// Run lines until input ends, `/exit`, or Ctrl-C at the prompt. `Err` only
@@ -441,6 +441,19 @@ mod tests {
         for name in ["/connect", "/login", "/logout"] {
             assert!(out.contains(name), "{name}: {out}");
         }
+    }
+
+    #[test]
+    fn help_lists_its_commands_alphabetically() {
+        let names: Vec<&str> = HELP
+            .lines()
+            .filter_map(|l| l.strip_prefix("  /"))
+            .filter_map(|l| l.split_whitespace().next())
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        assert_eq!(names, ["connect", "exit", "help", "logout"]);
+        assert_eq!(names, sorted);
     }
 
     #[tokio::test]
