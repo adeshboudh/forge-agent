@@ -202,6 +202,11 @@ pub struct Watch {
     /// reminders read it. The call is held until its result says it worked.
     todos: Vec<TodoItem>,
     todo_call: Option<(String, Vec<TodoItem>)>,
+    /// What a step's check shows: the latest result of each shell command,
+    /// forgotten when a file is edited, because the result is then stale. A
+    /// command's text is the key, as in the freshness rule (reminders.rs).
+    runs: HashMap<String, bool>,
+    run_calls: HashMap<String, (bool, String)>,
     /// The row a call's one-line summary is on, so its result can finish it.
     call_rows: HashMap<String, usize>,
     /// Numbers for the sidebar, all counted from the log.
@@ -257,6 +262,8 @@ impl Watch {
             diff_scroll: 0,
             todos: Vec::new(),
             todo_call: None,
+            runs: HashMap::new(),
+            run_calls: HashMap::new(),
             call_rows: HashMap::new(),
             turn: 0,
             calls: 0,
@@ -331,6 +338,16 @@ impl Watch {
                     .map(|items| (id.clone(), items));
             }
             EventPayload::ToolCall { id, tool, args } => {
+                match tool.as_str() {
+                    "bash" => {
+                        let command = args["command"].as_str().unwrap_or("").trim().to_owned();
+                        self.run_calls.insert(id.clone(), (false, command));
+                    }
+                    "edit_file" | "write_file" => {
+                        self.run_calls.insert(id.clone(), (true, String::new()));
+                    }
+                    _ => {}
+                }
                 self.calls += 1;
                 self.changes.called(id, tool, args);
                 self.push(
@@ -349,6 +366,15 @@ impl Watch {
                         }
                     } else {
                         self.todo_call = Some((call, items));
+                    }
+                }
+                if let Some((is_edit, command)) = self.run_calls.remove(id) {
+                    if is_edit {
+                        if *ok {
+                            self.runs.clear();
+                        }
+                    } else {
+                        self.runs.insert(command, *ok);
                     }
                 }
                 let counts = self.changes.finished(id, *ok);
@@ -1499,7 +1525,13 @@ fn draw_todos(frame: &mut Frame, area: Rect, watch: &Watch) {
     let item_rows: Vec<Vec<Line>> = watch
         .todos
         .iter()
-        .map(|item| todo_rows(item, width))
+        .map(|item| {
+            let check = item
+                .check
+                .as_ref()
+                .map(|command| watch.runs.get(command.trim()).copied());
+            todo_rows(item, width, check)
+        })
         .collect();
     // Drop finished items from the top until the rest fit under the header.
     let room = area.height as usize - 1;
@@ -1520,7 +1552,11 @@ fn draw_todos(frame: &mut Frame, area: Rect, watch: &Watch) {
 }
 
 /// One item as one or two rows: a mark, then the text, cut after two lines.
-fn todo_rows(item: &TodoItem, width: usize) -> Vec<Line<'static>> {
+///
+/// `check` is `None` for a step without one, and for a step with one, what its
+/// command last showed: passed, failed, or `None` when it has not run since the
+/// last edit.
+fn todo_rows(item: &TodoItem, width: usize, check: Option<Option<bool>>) -> Vec<Line<'static>> {
     let (mark, mark_style, text_style) = match item.status {
         TodoStatus::Completed => ("✓", Style::new().fg(GREEN), Style::new().fg(FAINT)),
         TodoStatus::InProgress => (
@@ -1531,7 +1567,9 @@ fn todo_rows(item: &TodoItem, width: usize) -> Vec<Line<'static>> {
         TodoStatus::Pending => ("·", Style::new().fg(DIM), Style::new()),
     };
     let text: Vec<char> = one_line(&item.content, 200).chars().collect();
-    let room = width.saturating_sub(2).max(1);
+    let room = width
+        .saturating_sub(if check.is_some() { 4 } else { 2 })
+        .max(1);
     let mut rows = Vec::new();
     for (i, chunk) in text.chunks(room).take(2).enumerate() {
         let mut line: String = chunk.iter().collect();
@@ -1544,7 +1582,21 @@ fn todo_rows(item: &TodoItem, width: usize) -> Vec<Line<'static>> {
         } else {
             Span::raw("  ")
         };
-        rows.push(Line::from(vec![lead, Span::styled(line, text_style)]));
+        let mut spans = vec![lead];
+        match (i, check) {
+            (0, Some(shown)) => {
+                let (glyph, color) = match shown {
+                    Some(true) => ("✓ ", GREEN),
+                    Some(false) => ("✗ ", RED),
+                    None => ("○ ", DIM),
+                };
+                spans.push(Span::styled(glyph, Style::new().fg(color)));
+            }
+            (_, Some(_)) => spans.push(Span::raw("  ")),
+            _ => {}
+        }
+        spans.push(Span::styled(line, text_style));
+        rows.push(Line::from(spans));
     }
     rows
 }
@@ -1845,6 +1897,8 @@ mod tests {
             diff_scroll: 0,
             todos: Vec::new(),
             todo_call: None,
+            runs: HashMap::new(),
+            run_calls: HashMap::new(),
             call_rows: HashMap::new(),
             turn: 0,
             calls: 0,
@@ -2596,6 +2650,49 @@ mod tests {
             duration_ms: 1,
             truncated: false,
         });
+    }
+
+    fn run_bash(w: &mut Watch, id: &str, command: &str, ok: bool) {
+        w.apply(&EventPayload::ToolCall {
+            id: id.into(),
+            tool: "bash".into(),
+            args: json!({ "command": command }),
+        });
+        result(w, id, ok);
+    }
+
+    #[test]
+    fn a_checked_step_shows_whether_its_check_has_passed_since_the_last_edit() {
+        let mut w = watch();
+        w.apply(&EventPayload::ToolCall {
+            id: "t1".into(),
+            tool: "todo_write".into(),
+            args: json!({"items": [
+                {"id": "1", "content": "fix the bug", "status": "in_progress", "check": "make test"},
+                {"id": "2", "content": "no check here", "status": "pending"},
+            ]}),
+        });
+        result(&mut w, "t1", true);
+        let shown = side(&w);
+        assert!(shown.contains("▸ ○ fix the bug"), "not run yet:\n{shown}");
+        assert!(
+            shown.contains("· no check here"),
+            "no glyph without a check:\n{shown}"
+        );
+
+        run_bash(&mut w, "b1", "make test", false);
+        assert!(side(&w).contains("▸ ✗ fix the bug"), "{}", side(&w));
+        run_bash(&mut w, "b2", " make test ", true);
+        assert!(side(&w).contains("▸ ✓ fix the bug"), "{}", side(&w));
+
+        // An edit makes the pass stale again.
+        w.apply(&EventPayload::ToolCall {
+            id: "e1".into(),
+            tool: "write_file".into(),
+            args: json!({"path": "a.txt", "content": "x"}),
+        });
+        result(&mut w, "e1", true);
+        assert!(side(&w).contains("▸ ○ fix the bug"), "{}", side(&w));
     }
 
     /// The model records a task list; `ok` is whether the tool accepted it.
