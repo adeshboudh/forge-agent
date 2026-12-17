@@ -22,8 +22,9 @@ mid-edit.
 **Do not read a pass rate into this.** Five tasks from one repo say the
 pipeline works. They do not say how good the agent is, and they cannot be
 compared with leaderboard numbers (which use a fixed dataset, usually Verified's
-500 tasks, and a stated scaffold). The three failures have not been looked at;
-each session log can be replayed.
+500 tasks, and a stated scaffold). The three failures are read closely in
+[swe-bench-failures.md](swe-bench-failures.md): three different causes, none of
+them the harness.
 
 ## How it runs
 
