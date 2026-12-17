@@ -164,6 +164,8 @@ def main() -> None:
     p.add_argument("--key-file", type=Path, required=True, help="a private KEY=value env file; never printed")
     p.add_argument("--pricing", help="forge's pricing.json, so cost is recorded")
     p.add_argument("--max-cost", type=float, default=5.0, help="stop starting tasks past this many dollars")
+    p.add_argument("--disk-check", default="/mnt/c", help="a path on the disk the images fill")
+    p.add_argument("--min-free-gb", type=float, default=15, help="stop starting tasks below this")
     p.add_argument("--max-turns", type=int, default=100)
     p.add_argument("--max-tool-calls", type=int, default=300)
     p.add_argument("--timeout", type=int, default=1200, help="seconds per task")
@@ -185,6 +187,10 @@ def main() -> None:
     for task in tasks:
         if spent >= args.max_cost:
             print(f"cap reached (${spent:.2f} of ${args.max_cost:.2f}); not starting {task['instance_id']}")
+            break
+        free = shutil.disk_usage(args.disk_check).free / 2**30
+        if free < args.min_free_gb:
+            print(f"only {free:.0f} GB free on {args.disk_check}; not starting {task['instance_id']}")
             break
         print(f"{task['instance_id']} ...", flush=True)
         done = run_task(task, args, run_dir)
