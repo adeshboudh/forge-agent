@@ -88,6 +88,10 @@ struct Row {
     call: Option<Call>,
     /// The person allowed this call when asked. Shown beside the result.
     allowed: bool,
+    /// The last lines a command printed, drawn as a block under its row.
+    out: Vec<String>,
+    /// How many earlier lines were left out of `out`.
+    out_more: usize,
 }
 
 /// A tool call split into what the line draws separately.
@@ -363,6 +367,11 @@ impl Watch {
                             .and_then(|c| summary(&c.tool, output.as_deref())),
                         (false, _) => None,
                     };
+                    if let (true, Some(call), Some(text)) = (*ok, &row.call, output.as_deref())
+                        && call.tool == "bash"
+                    {
+                        (row.out, row.out_more) = command_tail(text);
+                    }
                     let said = ok
                         .then_some(row.allowed)
                         .filter(|a| *a)
@@ -451,6 +460,8 @@ impl Watch {
                 since: Instant::now(),
                 call: None,
                 allowed: false,
+                out: Vec::new(),
+                out_more: 0,
             });
             // Someone reading old rows must not have them move as new ones arrive.
             if self.back > 0 {
@@ -892,6 +903,85 @@ fn shimmer(text: &str, tick: u64) -> Vec<Span<'static>> {
         .collect()
 }
 
+/// How many of a command's last lines are kept for its block.
+const OUT_LINES: usize = 6;
+
+/// The raised ground of a command's output block (the design's surface-container).
+const OUT_BG: Color = Color::Rgb(0x1c, 0x18, 0x15);
+
+/// A command's output without the `exit code N` line the tool puts first, cut
+/// to its last `OUT_LINES` lines, and how many came before them. Blank edges
+/// are dropped: a command that prints nothing has no block.
+/// NAIVE: only a finished command, whole. A running one shows no output until
+/// it ends; streaming it needs the deltas the log does not carry yet.
+fn command_tail(output: &str) -> (Vec<String>, usize) {
+    let body = output.split_once('\n').map_or("", |(_, rest)| rest);
+    let lines: Vec<&str> = body.lines().map(str::trim_end).collect();
+    let first = lines.iter().position(|l| !l.is_empty());
+    let last = lines.iter().rposition(|l| !l.is_empty());
+    let (Some(first), Some(last)) = (first, last) else {
+        return (Vec::new(), 0);
+    };
+    let lines = &lines[first..=last];
+    let skip = lines.len().saturating_sub(OUT_LINES);
+    (
+        lines[skip..].iter().map(|l| one_line(l, 400)).collect(),
+        skip,
+    )
+}
+
+/// One line of the block. A trailing `ok` is green and a `FAILED` red, as in
+/// `cargo test`'s output in the design; everything else is plain.
+fn output_line(prefix: &str, text: &str, width: usize) -> Line<'static> {
+    let room = width.saturating_sub(prefix.chars().count()).max(1);
+    let shown: String = text.chars().take(room).collect();
+    let pad = " ".repeat(room.saturating_sub(shown.chars().count()));
+    let base = Style::new().bg(OUT_BG).fg(DIM);
+    let mut spans = vec![Span::styled(prefix.to_owned(), Style::new().fg(FAINT))];
+    let tint = |word: &str| match word {
+        "ok" => Some(GREEN),
+        "FAILED" | "failed" => Some(RED),
+        _ => None,
+    };
+    match shown.rsplit_once(' ').or(Some(("", shown.as_str()))) {
+        Some((head, word)) if tint(word).is_some() => {
+            let head = if head.is_empty() {
+                String::new()
+            } else {
+                format!("{head} ")
+            };
+            spans.push(Span::styled(head, base));
+            spans.push(Span::styled(
+                word.to_owned(),
+                base.fg(tint(word).unwrap_or(DIM))
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        _ => spans.push(Span::styled(shown, base)),
+    }
+    spans.push(Span::styled(pad, base));
+    Line::from(spans)
+}
+
+/// The block under a command's row, top to bottom. Under a call that is not
+/// last in its tree the tree's line carries on beside it.
+fn output_block(row: &Row, last: bool, width: usize) -> Vec<Line<'static>> {
+    if row.out.is_empty() {
+        return Vec::new();
+    }
+    let prefix = if last { "   " } else { "│  " };
+    let mut lines = Vec::new();
+    if row.out_more > 0 {
+        lines.push(output_line(
+            prefix,
+            &format!("… {} earlier lines", row.out_more),
+            width,
+        ));
+    }
+    lines.extend(row.out.iter().map(|l| output_line(prefix, l, width)));
+    lines
+}
+
 /// The tool-name column. `list_directory` is 14, so it runs past; the rest line up.
 const NAME_WIDTH: usize = 12;
 
@@ -1092,6 +1182,8 @@ fn tail(rows: &[Row], width: usize, height: usize, tick: u64) -> Vec<Line<'stati
         if row.mark != Mark::None {
             // The last call of a run of calls closes the tree.
             let last = rows.get(i + 1).is_none_or(|next| next.mark == Mark::None);
+            // Built bottom-up like everything here, so the block goes first.
+            out.extend(output_block(row, last, width).into_iter().rev());
             out.push(tool_line(row, last, width, tick));
             if out.len() >= height {
                 break;
@@ -2734,6 +2826,103 @@ mod tests {
         });
         result(&mut w, "c1", true);
         assert!(screen_tick(&w, 0).contains("✓ allowed by you"));
+    }
+
+    #[test]
+    fn a_commands_output_is_its_last_lines_without_the_exit_line_or_blank_edges() {
+        let (lines, more) = command_tail("exit code 0\n\nrunning 2 tests\ntest a ... ok\n\n");
+        assert_eq!(lines, ["running 2 tests", "test a ... ok"]);
+        assert_eq!(more, 0);
+        let long = format!(
+            "exit code 0\n{}",
+            (1..=10)
+                .map(|n| format!("l{n}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let (lines, more) = command_tail(&long);
+        assert_eq!(
+            (lines.first().map(String::as_str), lines.len(), more),
+            (Some("l5"), 6, 4)
+        );
+        assert_eq!(
+            command_tail("exit code 0\n"),
+            (Vec::new(), 0),
+            "silence is no block"
+        );
+        assert_eq!(command_tail("exit code 0"), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn a_finished_command_shows_its_output_in_a_block_under_its_row() {
+        let mut w = watch();
+        run_tool(
+            &mut w,
+            "a",
+            "bash",
+            json!({"command": "cargo test"}),
+            "exit code 0\nrunning 14 tests\ntest result: ok. 14 passed; 0 failed",
+        );
+        let shown = screen_tick(&w, 0);
+        let lines: Vec<&str> = shown.lines().collect();
+        let at = lines.iter().position(|l| l.contains("cargo test")).unwrap();
+        assert!(lines[at + 1].contains("running 14 tests"), "{shown}");
+        assert!(
+            lines[at + 2].contains("test result: ok. 14 passed"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("exit code 0"),
+            "the exit line is not output: {shown}"
+        );
+    }
+
+    #[test]
+    fn under_a_call_that_is_not_last_the_tree_carries_on_beside_the_block() {
+        let mut w = watch();
+        run_tool(
+            &mut w,
+            "a",
+            "bash",
+            json!({"command": "make"}),
+            "exit code 0\nbuilt",
+        );
+        run_tool(&mut w, "b", "grep", json!({"pattern": "x"}), "a:1: y");
+        let shown = screen_tick(&w, 0);
+        assert!(shown.lines().any(|l| l.contains("│  built")), "{shown}");
+        // The last call has none: nothing runs beside it.
+        run_tool(
+            &mut w,
+            "c",
+            "bash",
+            json!({"command": "ls"}),
+            "exit code 0\nfiles",
+        );
+        let shown = screen_tick(&w, 0);
+        assert!(
+            shown.lines().any(|l| l.trim_start().starts_with("files")),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_failed_command_keeps_its_error_lines_and_gets_no_second_copy_in_a_block() {
+        let mut w = watch();
+        w.apply(&EventPayload::ToolCall {
+            id: "a".into(),
+            tool: "bash".into(),
+            args: json!({"command": "false"}),
+        });
+        w.apply(&EventPayload::ToolResult {
+            id: "a".into(),
+            ok: false,
+            output: None,
+            error: Some("exit code 1\nboom".into()),
+            duration_ms: 1,
+            truncated: false,
+        });
+        let shown = screen_tick(&w, 0);
+        assert_eq!(shown.matches("boom").count(), 1, "{shown}");
     }
 
     fn call(w: &mut Watch, id: &str) {
