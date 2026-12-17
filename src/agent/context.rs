@@ -11,7 +11,13 @@ use super::events::{Event, EventPayload};
 use crate::providers::provider::{ModelMessage, ModelToolCall};
 
 pub const SYSTEM_PROMPT: &str = "You are forge, a coding agent working inside the user's \
-    repository. Use the tools to inspect it before answering. Answer concisely.";
+    repository. Use the tools to inspect it before answering. Answer concisely.\
+    \n\nWhen asked to change code: first find or write a command that fails because of the \
+    problem, such as a test, and note a command that passes now and must keep passing. Put them \
+    on your todo_write steps as checks, change the code, and run the checks again. A step is \
+    finished when its check passes, not when you believe it is. If the task text and an existing \
+    test or convention disagree, say so. In your final answer say plainly what is not done or \
+    not verified.";
 
 /// Sent in place of a pruned tool result. The call that produced it is still
 /// in the message above, so the model knows what to run again.

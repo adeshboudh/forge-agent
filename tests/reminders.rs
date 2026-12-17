@@ -424,3 +424,18 @@ async fn a_step_already_completed_stays_so_after_later_edits_and_no_check_means_
     let (_, log) = work(script, |_| {}).await;
     assert_eq!(accepted(&log), vec![true, true]);
 }
+
+#[tokio::test]
+async fn the_system_prompt_asks_for_a_failing_check_first() {
+    let requests = run(config(), vec![says("hi")], &mut MemoryLog::default()).await;
+    let ModelMessage::System { content } = &requests[0].messages[0] else {
+        panic!("no system message");
+    };
+    for want in [
+        "fails because of the problem",
+        "as checks",
+        "not done or not verified",
+    ] {
+        assert!(content.contains(want), "{want:?} missing: {content}");
+    }
+}
