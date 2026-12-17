@@ -45,3 +45,15 @@ _Avoid_: pane, pty (in prose; `pty_start` and the other tool names keep the word
 
 **Terminal log**
 The plain text a terminal has finished printing, kept so the agent can search it after it has scrolled out of view. It holds finished lines only, not the part of the screen still changing, and not a full-screen program's picture. It lasts no longer than the session that started the terminal, and only recent output is kept: older output is dropped.
+
+**Goal**
+What the person asked for, restated so that anyone can tell whether it is done: something that fails now and should pass at the end, and what must keep passing. The agent states it at the start of a piece of work, and the person can correct it.
+
+**Step**
+One item in the agent's task list: a part of the goal that can be finished and shown to be finished. It is open, in progress or finished, and may carry a check.
+_Avoid_: checkpoint (it also means a saved state to return to), todo (that is the tool's name)
+
+**Check**
+A command whose result says whether a goal or a step holds, such as a test run. A step carrying a check is not finished until the check has passed **since the last edit**: an older pass says nothing about code that has changed since.
+_Avoid_: test (a check may be a test, but also a build or a script)
+
