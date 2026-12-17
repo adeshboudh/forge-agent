@@ -19,6 +19,14 @@ use forge::session::store::log_path;
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(25);
 
+/// On Linux a replaced binary's path reads `.../forge (deleted)`, which is
+/// nowhere. Without this the person sees "No such file or directory".
+fn updated_while_running() -> String {
+    "forge was updated or rebuilt while it was running, so it cannot start a session \
+     from the old copy. Quit and start forge again."
+        .to_owned()
+}
+
 /// Run `forge --worker <id> <args>` detached, and return once its socket
 /// accepts connections: that, not the process merely existing, is what makes
 /// `attach` and `cancel` work straight away.
@@ -34,7 +42,13 @@ pub async fn start(sessions: &Path, id: &str, args: &[String]) -> Result<(), Str
         .open(&err_path)
         .map_err(|e| fail("cannot open the session's error file", e))?;
 
-    let mut command = Command::new(env::current_exe().map_err(|e| fail("cannot find forge", e))?);
+    let exe = env::current_exe().map_err(|e| fail("cannot find forge", e))?;
+    // Updated or rebuilt while running: the worker must be the same version as
+    // this process (they speak a socket protocol), so say so, never guess.
+    if !exe.exists() {
+        return Err(updated_while_running());
+    }
+    let mut command = Command::new(exe);
     command
         .arg("--worker")
         .arg(id)
@@ -92,4 +106,19 @@ pub async fn start(sessions: &Path, id: &str, args: &[String]) -> Result<(), Str
         START_TIMEOUT.as_secs(),
         err_path.display()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    #[test]
+    fn a_replaced_binary_reads_as_a_path_that_is_gone() {
+        // What /proc/self/exe gives after the file is replaced.
+        let gone = Path::new("/nowhere/target/debug/forge (deleted)");
+        assert!(!gone.exists());
+        // And the running test binary is not mistaken for a replaced one.
+        assert!(std::env::current_exe().unwrap().exists());
+        assert!(super::updated_while_running().contains("Quit and start forge again"));
+    }
 }
