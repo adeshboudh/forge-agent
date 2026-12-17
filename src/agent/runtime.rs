@@ -16,7 +16,7 @@ use super::context::build_messages;
 use super::events::{ApprovalChoice, ErrorCategory, Event, EventPayload, StopReason};
 use super::inbox::Inbox;
 use super::instructions::Instructions;
-use super::reminders::{Budget, reminder, unfinished};
+use super::reminders::{Budget, reminder, stale_check, unfinished};
 use super::summary::write_checkpoint;
 use crate::providers::pricing::PriceBook;
 use crate::providers::provider::{
@@ -382,6 +382,13 @@ impl Runtime {
                     calls_made += 1;
                     match check(&self.registry, self.config.mode, &call) {
                         Err(refused) => refused,
+                        // Needs the log, which a tool cannot see.
+                        Ok(_)
+                            if call.name == "todo_write"
+                                && let Some(why) = stale_check(out.log.events(), &call.args) =>
+                        {
+                            ToolOutcome::fail(why)
+                        }
                         Ok(checked) => self.permit(checked, &call, turn, &mut out, &cancel).await?,
                     }
                 };

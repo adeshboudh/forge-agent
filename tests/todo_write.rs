@@ -43,6 +43,7 @@ fn statuses_are_snake_case_in_the_log_and_in_the_schema() {
         id: "1".into(),
         content: "c".into(),
         status: TodoStatus::InProgress,
+        check: None,
     })
     .unwrap();
     assert_eq!(written, item("1", "c", "in_progress"));
@@ -161,4 +162,21 @@ async fn at_most_one_item_in_progress() {
     .await;
     assert!(error.contains("in_progress"), "{error}");
     assert!(error.contains("pending"), "{error}");
+}
+
+#[tokio::test]
+async fn an_item_may_carry_a_check_one_line_long_and_it_shows_in_the_list() {
+    let mut with = item("1", "fix it", "pending");
+    with["check"] = json!("pytest tests/test_a.py");
+    let outcome = call(json!({ "items": [with.clone()] })).await;
+    assert!(outcome.ok, "{:?}", outcome.error);
+    assert!(
+        outcome
+            .output
+            .unwrap()
+            .contains("fix it (check: pytest tests/test_a.py)")
+    );
+
+    with["check"] = json!("pytest\nrm -rf x");
+    assert!(refusal(vec![with]).await.contains("items[0].check"));
 }

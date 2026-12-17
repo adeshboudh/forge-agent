@@ -19,6 +19,7 @@ use super::tool::{ToolContext, ToolOutcome, ToolRisk, TypedTool};
 const MAX_ITEMS: usize = 30;
 const MAX_ID_CHARS: usize = 20;
 const MAX_CONTENT_CHARS: usize = 200;
+const MAX_CHECK_CHARS: usize = 300;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -35,6 +36,11 @@ pub struct TodoItem {
     /// The task, as one line of at most 200 characters.
     pub content: String,
     pub status: TodoStatus,
+    /// A shell command whose success shows this item is done, such as a test
+    /// run. Optional. An item with one cannot be marked completed until the
+    /// command has succeeded since the last file edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -59,7 +65,10 @@ impl TypedTool for TodoWrite {
          things. Do not use it for a question or a change you can finish in \
          one or two steps. Keep one item in_progress while you work on it, and \
          mark it completed as soon as it is done, not in a batch at the end. \
-         Mark an item completed only if it really is."
+         Mark an item completed only if it really is. \
+         Give an item a check (a shell command, such as a test run) when one \
+         can show it is done: it is refused as completed until that exact \
+         command has run and succeeded since your last file edit."
     }
 
     // It touches neither the workspace nor anything outside it, so it is also
@@ -91,7 +100,12 @@ pub fn render(items: &[TodoItem]) -> String {
                 TodoStatus::InProgress => '>',
                 TodoStatus::Completed => 'x',
             };
-            format!("[{mark}] {}: {}", item.id, item.content)
+            match &item.check {
+                Some(command) => {
+                    format!("[{mark}] {}: {} (check: {command})", item.id, item.content)
+                }
+                None => format!("[{mark}] {}: {}", item.id, item.content),
+            }
         })
         .collect();
     lines.join("\n")
@@ -116,6 +130,9 @@ fn check(items: &[TodoItem]) -> Result<(), String> {
                 "items[{i}].id: \"{}\" is used twice. Give each item its own id.",
                 item.id
             ));
+        }
+        if let Some(command) = &item.check {
+            line(command, MAX_CHECK_CHARS).map_err(|why| format!("items[{i}].check: {why}"))?;
         }
         active += usize::from(item.status == TodoStatus::InProgress);
     }

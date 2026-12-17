@@ -8,7 +8,7 @@ use forge::security::permissions::PermissionMode;
 use forge::session::{EventLog, MemoryLog};
 use forge::tools::registry::ToolRegistry;
 use forge::tools::todo_write::TodoWrite;
-use serde_json::json;
+use serde_json::{Value, json};
 
 async fn run(config: RunConfig, script: Vec<FakeTurn>, log: &mut MemoryLog) -> Vec<ModelRequest> {
     let provider = Arc::new(FakeProvider::new(script));
@@ -335,4 +335,92 @@ async fn it_is_said_when_the_run_is_cut_off_by_the_turn_limit() {
         open_facts(&log),
         vec![vec!["Your last test run failed.".to_owned()]]
     );
+}
+
+// Steps that carry checks (docs/notes/goals-and-checks.md, part 3).
+
+fn step(id: &str, status: &str, check: Option<&str>) -> Value {
+    let mut item = json!({"id": id, "content": format!("step {id}"), "status": status});
+    if let Some(command) = check {
+        item["check"] = json!(command);
+    }
+    item
+}
+
+fn list(items: Vec<Value>) -> FakeTurn {
+    calls_tool("todo_write", json!({ "items": items }))
+}
+
+/// Whether each `todo_write` in the log was accepted, in order.
+fn accepted(log: &MemoryLog) -> Vec<bool> {
+    let mut writes = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for event in log.events() {
+        match &event.payload {
+            EventPayload::ToolCall { id, tool, .. } if tool == "todo_write" => {
+                writes.insert(id.clone());
+            }
+            EventPayload::ToolResult { id, ok, .. } if writes.contains(id) => out.push(*ok),
+            _ => {}
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn a_step_cannot_be_completed_until_its_check_has_passed_since_the_last_edit() {
+    let done = || list(vec![step("1", "completed", Some("true # pytest"))]);
+    let script = vec![
+        done(),                // never run: refused
+        bash("true # pytest"), // passes
+        done(),                // accepted
+        says("ok"),
+    ];
+    let (_, log) = work(script, |_| {}).await;
+    assert_eq!(accepted(&log), vec![false, true]);
+
+    // An edit after the pass makes the pass stale.
+    let script = vec![
+        bash("true # pytest"),
+        write("a.txt"),
+        done(),
+        bash("true # pytest"),
+        done(),
+        says("ok"),
+    ];
+    let (_, log) = work(script, |_| {}).await;
+    assert_eq!(accepted(&log), vec![false, true]);
+
+    // A check that failed does not count.
+    let script = vec![bash("exit 1 # pytest"), done(), says("ok")];
+    let (_, log) = work(script, |_| {}).await;
+    assert_eq!(accepted(&log), vec![false]);
+}
+
+#[tokio::test]
+async fn the_refusal_names_the_item_and_its_command() {
+    let script = vec![
+        list(vec![step("7", "completed", Some("make test"))]),
+        says("ok"),
+    ];
+    let (requests, _) = work(script, |_| {}).await;
+    let refused = format!("{:?}", requests[1].messages);
+    assert!(refused.contains("item 7: `make test`"), "{refused}");
+}
+
+#[tokio::test]
+async fn a_step_already_completed_stays_so_after_later_edits_and_no_check_means_no_rule() {
+    let script = vec![
+        bash("true # pytest"),
+        list(vec![step("1", "completed", Some("true # pytest"))]),
+        write("a.txt"),
+        // Same list again, plus a new step with no check: nothing is stale.
+        list(vec![
+            step("1", "completed", Some("true # pytest")),
+            step("2", "completed", None),
+        ]),
+        says("ok"),
+    ];
+    let (_, log) = work(script, |_| {}).await;
+    assert_eq!(accepted(&log), vec![true, true]);
 }

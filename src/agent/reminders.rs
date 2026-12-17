@@ -71,6 +71,69 @@ const TEST_WORDS: [&str; 12] = [
     "mvn test",
 ];
 
+/// Why this `todo_write` must be refused, when it marks an item completed
+/// whose check has not passed since the last file edit. `None` when it may go
+/// ahead.
+///
+/// Only an item that is newly completed is held to it: one already completed in
+/// the current list stays so after later edits. A step is done when it was
+/// shown, not for ever.
+///
+/// NAIVE: a file changed by a shell command (`sed -i`) is not seen as an edit,
+/// and the check must match a past `bash` command exactly.
+pub fn stale_check(history: &[Event], args: &Value) -> Option<String> {
+    let items: Vec<TodoItem> = serde_json::from_value(args["items"].clone()).ok()?;
+    let before = current_todos(history);
+    let newly_done = |item: &&TodoItem| {
+        item.status == TodoStatus::Completed
+            && !before
+                .iter()
+                .any(|b| b.id == item.id && b.status == TodoStatus::Completed)
+    };
+    let wanted: Vec<(&str, &str)> = items
+        .iter()
+        .filter(newly_done)
+        .filter_map(|i| Some((i.id.as_str(), i.check.as_deref()?)))
+        .collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    // For each command: has it succeeded since the last successful edit?
+    let mut calls: std::collections::HashMap<&str, (&str, &Value)> = Default::default();
+    let mut passed: std::collections::HashSet<String> = Default::default();
+    for event in history {
+        match &event.payload {
+            EventPayload::ToolCall { id, tool, args } => {
+                calls.insert(id, (tool, args));
+            }
+            EventPayload::ToolResult { id, ok: true, .. } => match calls.get(id.as_str()) {
+                Some(("edit_file" | "write_file", _)) => passed.clear(),
+                Some(("bash", args)) => {
+                    if let Some(command) = args["command"].as_str() {
+                        passed.insert(command.trim().to_owned());
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    let stale: Vec<String> = wanted
+        .iter()
+        .filter(|(_, command)| !passed.contains(command.trim()))
+        .map(|(id, command)| format!("item {id}: `{command}`"))
+        .collect();
+    if stale.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Not recorded: these items have a check that has not succeeded since \
+         your last file edit: {}. Run the check, and mark the item completed \
+         once it passes.",
+        stale.join("; ")
+    ))
+}
+
 /// The finish gate (docs/notes/goals-and-checks.md, part 1): facts, read from
 /// the log, that say the model is ending a run with work open. Empty when
 /// there is nothing to say.
