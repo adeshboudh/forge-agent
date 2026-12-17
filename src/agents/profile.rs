@@ -115,7 +115,12 @@ pub struct Loaded {
 
 /// Where a person's profiles live.
 pub fn user_dir(home: &Path) -> PathBuf {
-    home.join(".forge-agent").join(DIR)
+    in_forge_dir(&home.join(".forge-agent"))
+}
+
+/// The same folder, given forge's own folder (`~/.forge-agent`).
+pub fn in_forge_dir(forge_dir: &Path) -> PathBuf {
+    forge_dir.join(DIR)
 }
 
 /// Read every `<name>.md` in `dir`. A missing folder is no profiles, not an

@@ -16,6 +16,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cmd {
     Help,
+    Config,
     Connect,
     Model,
     New,
@@ -42,6 +43,13 @@ pub const ALL: &[Command] = &[
         help: "stop the current run (the session stays)",
         cmd: Cmd::Cancel,
         in_session: true,
+    },
+    Command {
+        name: "config",
+        aliases: &["settings"],
+        help: "settings: which other agent programs forge may use",
+        cmd: Cmd::Config,
+        in_session: false,
     },
     Command {
         name: "connect",
@@ -196,16 +204,16 @@ mod tests {
         assert_eq!(
             names("", true),
             [
-                "cancel", "connect", "diff", "exit", "help", "model", "new", "sessions"
+                "cancel", "config", "connect", "diff", "exit", "help", "model", "new", "sessions"
             ]
         );
     }
 
     #[test]
     fn names_that_start_with_it_come_before_ones_that_only_contain_it() {
-        // "se" starts "sessions" and is only inside the others' descriptions
+        // "ses" starts "sessions" and is only inside the others' descriptions
         // ("session keeps running"), so they come after.
-        let found = names("se", true);
+        let found = names("ses", true);
         assert_eq!(found[0], "sessions", "the name match leads: {found:?}");
         assert!(found.len() > 1, "descriptions follow: {found:?}");
         // "run" is in no name, but is in cancel's description.
@@ -215,6 +223,7 @@ mod tests {
     #[test]
     fn an_alias_finds_its_command() {
         assert_eq!(names("quit", true), ["exit"]);
+        assert_eq!(names("settings", true), ["config"]);
         assert_eq!(names("stop", true), ["cancel"]);
     }
 
@@ -222,7 +231,7 @@ mod tests {
     fn commands_that_need_a_session_are_hidden_without_one() {
         assert_eq!(
             names("", false),
-            ["connect", "exit", "help", "model", "sessions"]
+            ["config", "connect", "exit", "help", "model", "sessions"]
         );
     }
 

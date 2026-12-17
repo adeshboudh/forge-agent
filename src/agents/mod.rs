@@ -18,6 +18,7 @@
 //! PATH is searched, so a harness inside WSL, a container or another machine is
 //! not found (on this machine the WSL `claude` is a shim of the Windows one).
 
+pub mod integrations;
 pub mod profile;
 
 use std::ffi::OsString;
@@ -30,20 +31,26 @@ pub struct Harness {
     pub command: &'static str,
     /// For people.
     pub name: &'static str,
+    /// How a launch is held back from writing, in words for the settings
+    /// screen. From each tool's own `--help`, not from running it.
+    pub posture: &'static str,
 }
 
 pub const KNOWN: [Harness; 3] = [
     Harness {
         command: "claude",
         name: "Claude Code",
+        posture: "runs in plan mode, which does not edit",
     },
     Harness {
         command: "codex",
         name: "Codex",
+        posture: "runs in the read-only sandbox",
     },
     Harness {
         command: "opencode",
         name: "OpenCode",
+        posture: "has no read-only switch, so it can edit when run",
     },
 ];
 

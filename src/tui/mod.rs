@@ -20,6 +20,7 @@
 mod accounts;
 mod changes;
 mod commands;
+mod config;
 mod metrics;
 mod status;
 mod watch;
@@ -138,6 +139,8 @@ enum Overlay {
     },
     /// `/connect` and `/model`; may hold a key, so nothing here is `Debug`.
     Account(Box<accounts::Flow>),
+    /// `/config`.
+    Config(Box<config::Config>),
 }
 
 impl App {
@@ -644,6 +647,12 @@ impl App {
         match cmd {
             Cmd::Exit => return Flow::Quit,
             Cmd::Help => self.overlay = Some(Overlay::Help),
+            Cmd::Config => {
+                self.overlay = Some(Overlay::Config(Box::new(config::Config::open(
+                    &config::search_dirs(),
+                    &forge::agents::profile::in_forge_dir(&self.accounts.dir),
+                ))));
+            }
             Cmd::Connect => {
                 self.overlay = Some(Overlay::Account(Box::new(self.accounts.connect())));
             }
@@ -721,6 +730,12 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
             return Flow::Quit;
+        }
+        if let Some(Overlay::Config(config)) = &mut self.overlay {
+            if let config::Next::Close = config.on_key(key) {
+                self.overlay = None;
+            }
+            return Flow::Continue;
         }
         let Some(Overlay::Sessions { items, sel }) = &mut self.overlay else {
             // Help: any key closes it.
@@ -846,6 +861,7 @@ fn draw_overlay(frame: &mut Frame, area: Rect, overlay: &Overlay, accounts: &acc
     let dim = Style::new().fg(Color::Rgb(0x9a, 0x8e, 0x80));
     let (title, lines, selected): (String, Vec<Line>, Option<usize>) = match overlay {
         Overlay::Account(flow) => accounts::view(flow, accounts),
+        Overlay::Config(config) => config.view(),
         Overlay::Help => {
             let mut lines: Vec<Line> = commands::ALL
                 .iter()
@@ -1515,6 +1531,22 @@ mod tests {
         assert!(app.draft().is_empty(), "the command text is consumed");
         assert!(render(&app).contains("any key closes"));
         app.on_key(press(KeyCode::Char('x')), SCREEN);
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn config_is_a_command_that_opens_the_settings_screen_and_esc_closes_it() {
+        let rt = runtime();
+        let mut app = App::new(Path::new("/nonexistent"), rt.handle().clone(), Vec::new());
+        type_str(&mut app, "/config");
+        assert_eq!(app.on_key(press(KeyCode::Enter), SCREEN), Flow::Continue);
+        assert!(matches!(app.overlay, Some(Overlay::Config(_))));
+        let shown = render(&app);
+        assert!(
+            shown.contains("settings") && shown.contains("Integrations") && shown.contains("Codex"),
+            "{shown}"
+        );
+        assert_eq!(app.on_key(press(KeyCode::Esc), SCREEN), Flow::Continue);
         assert!(app.overlay.is_none());
     }
 
