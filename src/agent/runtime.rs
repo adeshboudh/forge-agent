@@ -16,7 +16,7 @@ use super::context::build_messages;
 use super::events::{ApprovalChoice, ErrorCategory, Event, EventPayload, StopReason};
 use super::inbox::Inbox;
 use super::instructions::Instructions;
-use super::reminders::{Budget, reminder};
+use super::reminders::{Budget, reminder, unfinished};
 use super::summary::write_checkpoint;
 use crate::providers::pricing::PriceBook;
 use crate::providers::provider::{
@@ -203,6 +203,11 @@ impl Runtime {
 
         let mut turn = 0;
         let mut calls_made = 0;
+        // The finish gate speaks once per run, as Claude Code's Stop hook does
+        // once `stop_hook_active` is set: a gate that blocked again would trap
+        // a model that cannot satisfy it.
+        let mut gated = false;
+        let mut gate_note: Option<String> = None;
         let reason = loop {
             if cancel.is_cancelled() {
                 break StopReason::Cancelled;
@@ -272,6 +277,7 @@ impl Runtime {
             let budget = Budget {
                 turns_left: self.config.max_turns - turn + 1,
                 calls_left: self.config.max_tool_calls.saturating_sub(calls_made),
+                unfinished: gate_note.take(),
             };
             if let Some(text) = reminder(out.log.events(), self.config.mode, &budget) {
                 out.emit(turn, EventPayload::ContextReminder { text })
@@ -328,7 +334,23 @@ impl Runtime {
             // A message that arrived while the model was giving its answer would
             // otherwise be lost; it starts another turn (pi and Codex do the same).
             if done && self.inbox.is_empty() {
-                break StopReason::FinalResponse;
+                // NAIVE: with no turn left there is nobody to ask, so the run
+                // ends as it was. Forge should then say what is open itself.
+                let facts = unfinished(out.log.events());
+                let may_ask = !gated
+                    && self.config.mode != PermissionMode::Plan
+                    && turn < self.config.max_turns
+                    && !facts.is_empty();
+                if !may_ask {
+                    break StopReason::FinalResponse;
+                }
+                gated = true;
+                gate_note = Some(format!(
+                    "You gave a final answer, but: {} Finish the work, or say plainly in \
+                     your answer what is not done.",
+                    facts.join(" ")
+                ));
+                continue;
             }
             if done {
                 continue;

@@ -47,6 +47,84 @@ fn current_todos(history: &[Event]) -> Vec<TodoItem> {
 pub struct Budget {
     pub turns_left: u32,
     pub calls_left: u32,
+    /// What the finish gate found when the model last tried to end the run.
+    pub unfinished: Option<String>,
+}
+
+/// Command words that make a shell command count as a test run.
+///
+/// NAIVE: matched on the command's text. A script named `check.sh` is missed
+/// and `echo pytest` is a false hit. The fix is for the model to name the
+/// command of a step's check (docs/notes/goals-and-checks.md, part 3).
+const TEST_WORDS: [&str; 12] = [
+    "pytest",
+    "unittest",
+    "runtests",
+    "tox",
+    "cargo test",
+    "cargo nextest",
+    "go test",
+    "npm test",
+    "pnpm test",
+    "yarn test",
+    "make test",
+    "mvn test",
+];
+
+/// The finish gate (docs/notes/goals-and-checks.md, part 1): facts, read from
+/// the log, that say the model is ending a run with work open. Empty when
+/// there is nothing to say.
+///
+/// A missing test run is not a fact: a run that never ran tests may have had
+/// none to run. Only a test run that is stale or failed counts.
+pub fn unfinished(history: &[Event]) -> Vec<String> {
+    let mut facts = Vec::new();
+    let open = current_todos(history)
+        .iter()
+        .filter(|t| t.status != TodoStatus::Completed)
+        .count();
+    if open > 0 {
+        facts.push(format!(
+            "{open} item(s) on your TODO list are not finished."
+        ));
+    }
+
+    let mut calls: std::collections::HashMap<&str, (&str, &Value)> = Default::default();
+    // None: no test run yet. Some(true): the last one passed.
+    let mut last_test: Option<bool> = None;
+    let mut edited_since = false;
+    for event in history {
+        match &event.payload {
+            EventPayload::ToolCall { id, tool, args } => {
+                calls.insert(id, (tool, args));
+            }
+            EventPayload::ToolResult { id, ok, .. } => {
+                let Some((tool, args)) = calls.get(id.as_str()) else {
+                    continue;
+                };
+                match *tool {
+                    "edit_file" | "write_file" if *ok => edited_since = true,
+                    "bash" => {
+                        let command = args["command"].as_str().unwrap_or("").to_lowercase();
+                        if TEST_WORDS.iter().any(|w| command.contains(w)) {
+                            last_test = Some(*ok);
+                            edited_since = false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    match last_test {
+        Some(false) => facts.push("Your last test run failed.".into()),
+        Some(true) if edited_since => {
+            facts.push("You changed files after your last test run.".into());
+        }
+        _ => {}
+    }
+    facts
 }
 
 /// `None` when there is nothing the model needs to hear.
@@ -63,6 +141,9 @@ pub fn reminder(history: &[Event], mode: PermissionMode, budget: &Budget) -> Opt
     let todos = current_todos(history);
     if todos.iter().any(|t| t.status != TodoStatus::Completed) {
         notes.push(format!("Your TODO list:\n{}", render(&todos)));
+    }
+    if let Some(text) = &budget.unfinished {
+        notes.push(text.clone());
     }
     if budget.turns_left == 1 {
         notes.push("This is your last turn: answer now, without calling tools.".into());

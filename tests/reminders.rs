@@ -60,6 +60,8 @@ async fn the_todo_list_rides_at_the_end_and_only_the_latest_one() {
         todos("write the parser", "pending"),
         todos("test the parser", "in_progress"),
         says("done"),
+        // The gate sends the model back once, because an item is still open.
+        says("done, really"),
     ];
     let requests = run(config(), script, &mut log).await;
 
@@ -89,7 +91,7 @@ async fn the_todo_list_rides_at_the_end_and_only_the_latest_one() {
         .iter()
         .filter(|e| matches!(e.payload, EventPayload::ContextReminder { .. }))
         .count();
-    assert_eq!(recorded, 2);
+    assert_eq!(recorded, 3);
 }
 
 #[tokio::test]
@@ -130,4 +132,134 @@ async fn the_skill_manifest_joins_the_prefix_before_the_instructions() {
     };
     let skills = content.find("how to ship").unwrap();
     assert!(skills < content.find("prefer tabs").unwrap());
+}
+
+// The finish gate (docs/notes/goals-and-checks.md, part 1).
+
+/// A run in a real temp folder, in sandbox mode so that shell commands are not
+/// asked about, with the tools the gate reads.
+async fn work(
+    script: Vec<FakeTurn>,
+    tweak: impl FnOnce(&mut RunConfig),
+) -> (Vec<ModelRequest>, MemoryLog) {
+    use forge::tools::bash::Bash;
+    use forge::tools::write_file::WriteFile;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = RunConfig::new("fake-1", dir.path().into());
+    config.mode = PermissionMode::Sandbox;
+    tweak(&mut config);
+    let provider = Arc::new(FakeProvider::new(script));
+    let mut registry = ToolRegistry::default();
+    registry.register(Arc::new(TodoWrite)).unwrap();
+    registry.register(Arc::new(Bash)).unwrap();
+    registry.register(Arc::new(WriteFile)).unwrap();
+    let runtime = Runtime::new(provider.clone(), Arc::new(registry), config);
+    let (sender, _) = tokio::sync::mpsc::channel(1);
+    let mut log = MemoryLog::default();
+    runtime
+        .run("go", &mut log, sender, Default::default())
+        .await
+        .unwrap();
+    (provider.requests(), log)
+}
+
+fn bash(command: &str) -> FakeTurn {
+    calls_tool("bash", json!({ "command": command }))
+}
+
+fn write(path: &str) -> FakeTurn {
+    calls_tool("write_file", json!({"path": path, "content": "x\n"}))
+}
+
+fn end_reason(log: &MemoryLog) -> forge::agent::events::StopReason {
+    log.events()
+        .iter()
+        .find_map(|e| match &e.payload {
+            EventPayload::RunEnd { reason } => Some(*reason),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_final_answer_with_an_open_item_gets_one_more_turn_and_a_note() {
+    let script = vec![
+        todos("fix it", "in_progress"),
+        says("done"),
+        says("really done"),
+    ];
+    let (requests, log) = work(script, |_| {}).await;
+    assert_eq!(requests.len(), 3, "one extra request");
+    let note = reminders(&requests[2]);
+    assert_eq!(note.len(), 1);
+    assert!(note[0].contains("final answer, but"), "{note:?}");
+    assert!(note[0].contains("1 item(s) on your TODO list"), "{note:?}");
+    assert!(
+        note[0].contains("fix it"),
+        "the list still rides along: {note:?}"
+    );
+    assert_eq!(
+        end_reason(&log),
+        forge::agent::events::StopReason::FinalResponse
+    );
+}
+
+#[tokio::test]
+async fn the_gate_speaks_once_so_a_second_answer_ends_the_run() {
+    let script = vec![todos("fix it", "pending"), says("a"), says("b"), says("c")];
+    let (requests, log) = work(script, |_| {}).await;
+    assert_eq!(requests.len(), 3, "the third answer is never asked for");
+    assert!(!reminders(&requests[2])[0].is_empty());
+    assert_eq!(
+        end_reason(&log),
+        forge::agent::events::StopReason::FinalResponse
+    );
+}
+
+#[tokio::test]
+async fn a_failed_last_test_run_and_edits_after_a_pass_are_both_facts() {
+    let script = vec![bash("echo 1; exit 1 # pytest"), says("done"), says("ok")];
+    let (requests, _) = work(script, |_| {}).await;
+    assert!(reminders(&requests[2])[0].contains("last test run failed"));
+
+    let script = vec![
+        bash("true # pytest"),
+        write("a.txt"),
+        says("done"),
+        says("ok"),
+    ];
+    let (requests, _) = work(script, |_| {}).await;
+    assert!(reminders(&requests[3])[0].contains("after your last test run"));
+}
+
+#[tokio::test]
+async fn a_clean_finish_is_not_asked_again() {
+    // Passing test run after the last edit, list finished: nothing to say.
+    let script = vec![
+        write("a.txt"),
+        bash("true # pytest"),
+        todos("fix it", "completed"),
+        says("done"),
+    ];
+    let (requests, _) = work(script, |_| {}).await;
+    assert_eq!(requests.len(), 4);
+    // And a run that never ran tests is not nagged for it.
+    let (requests, _) = work(vec![write("a.txt"), says("done")], |_| {}).await;
+    assert_eq!(requests.len(), 2);
+}
+
+#[tokio::test]
+async fn plan_mode_and_the_last_turn_are_never_gated() {
+    let script = vec![todos("fix it", "pending"), says("done")];
+    let (requests, _) = work(script, |c| c.mode = PermissionMode::Plan).await;
+    assert_eq!(requests.len(), 2);
+
+    // Turn 2 of 2: nobody is left to ask.
+    let script = vec![todos("fix it", "pending"), says("done")];
+    let (requests, log) = work(script, |c| c.max_turns = 2).await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        end_reason(&log),
+        forge::agent::events::StopReason::FinalResponse
+    );
 }
