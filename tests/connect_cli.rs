@@ -161,7 +161,8 @@ async fn a_model_that_fails_the_probe_leaves_nothing_behind() {
         !dir.join("credentials.json").exists(),
         "a key was kept for a model that failed"
     );
-    assert!(!dir.join("selection.json").exists());
+    assert!(!dir.join("settings.json").exists());
+    assert!(!dir.join("state.json").exists());
 }
 
 #[tokio::test]

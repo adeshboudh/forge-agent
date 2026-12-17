@@ -1,26 +1,45 @@
 //! Which provider and model forge uses, and which models are known to work.
 //!
-//! `~/.forge-agent/selection.json`. Not secret (the keys are in
-//! `credentials.json`), so it is only written atomically, not read-checked.
-//! Its own file, not the `config.json` the spec sketches (section 17): that
-//! one will gather unrelated settings, and a rewrite of a file this module
-//! does not own would drop what it does not know.
+//! Two files in `~/.forge-agent`, because they are two different things (the
+//! split Claude Code makes between `settings.json` and its own state file, and
+//! Codex between `config.toml` and its caches; read from their docs, not their
+//! source):
 //!
-//! `verified` is what `qualify` proved *on this machine*. It replaces a shipped
-//! model list, which would go stale and read as knowledge we do not have. It is
-//! evidence about one provider at one time: a model can be withdrawn or changed
-//! under the same id, so a later failure should not be argued with.
+//! - **`settings.json`**: what the *person* chose. Meant to be edited by hand,
+//!   so a rewrite keeps every key this module does not know about (a note, or a
+//!   setting a newer forge added) instead of dropping it. Today the only key is
+//!   `selected`; more preferences (default mode, context window) go here.
+//! - **`state.json`**: what forge *found out* on this machine: `verified`, the
+//!   models that passed `qualify`. Not for editing. It replaces a shipped model
+//!   list, which would go stale and read as knowledge we do not have, and it is
+//!   evidence about one provider at one time: a model can be withdrawn or
+//!   changed under the same id, so a later failure should not be argued with.
+//!
+//! Neither is secret (keys are in `credentials.json`, which stays its own file
+//! with its own permissions). `pricing.json` is a downloaded cache, not a
+//! setting, so it is left alone.
+//!
+//! **Migration.** Older forge kept both in `selection.json`. The first read
+//! that finds that file and no `settings.json` splits it: `state.json` first,
+//! then `settings.json`, then the old file is removed. A crash between steps
+//! leaves the old file, so the next read does it again; nothing is lost.
+//!
+//! NAIVE: no project-level settings file. When one exists it must not be able
+//! to set providers or keys (a cloned repo would choose where your code goes).
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use super::catalog::valid_id;
 use crate::private_file::write_atomic;
 
-const FILE: &str = "selection.json";
+const SETTINGS: &str = "settings.json";
+const STATE: &str = "state.json";
+const LEGACY: &str = "selection.json";
 const VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,10 +48,28 @@ pub struct Selected {
     pub model: String,
 }
 
+/// `settings.json`. `other` is every key we do not know, kept as written.
 #[derive(Debug, Default, Serialize, Deserialize)]
-struct Data {
+struct Settings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selected: Option<Selected>,
+    #[serde(flatten)]
+    other: Map<String, Value>,
+}
+
+/// `state.json`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct State {
+    version: u32,
+    verified: BTreeMap<String, Vec<String>>,
+}
+
+/// The shape `selection.json` had.
+#[derive(Debug, Deserialize)]
+struct Legacy {
     version: u32,
     selected: Option<Selected>,
+    #[serde(default)]
     verified: BTreeMap<String, Vec<String>>,
 }
 
@@ -56,88 +93,160 @@ impl Selection {
         Self { dir: dir.into() }
     }
 
-    fn path(&self) -> PathBuf {
-        self.dir.join(FILE)
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
     }
 
-    fn load(&self) -> Result<Data, SelectionError> {
-        let path = self.path();
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Data {
-                    version: VERSION,
-                    ..Data::default()
-                });
-            }
-            Err(e) => return Err(fail("cannot read", &path, e)),
+    /// Read a file, or `None` if it is not there.
+    fn read(&self, name: &str) -> Result<Option<Vec<u8>>, SelectionError> {
+        let path = self.path(name);
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(fail("cannot read", &path, e)),
+        }
+    }
+
+    fn write<T: Serialize>(&self, name: &str, value: &T) -> Result<(), SelectionError> {
+        let body = serde_json::to_vec_pretty(value)
+            .map_err(|e| SelectionError(format!("cannot encode {name}: {e}")))?;
+        write_atomic(&self.dir, name, &body).map_err(|e| fail("cannot write", &self.path(name), e))
+    }
+
+    /// Split an old `selection.json`, if that is all there is.
+    fn migrate(&self) -> Result<(), SelectionError> {
+        if self.path(SETTINGS).exists() {
+            return Ok(());
+        }
+        let Some(bytes) = self.read(LEGACY)? else {
+            return Ok(());
         };
-        let data: Data = serde_json::from_slice(&bytes).map_err(|e| {
+        let path = self.path(LEGACY);
+        let old: Legacy = serde_json::from_slice(&bytes).map_err(|e| {
             SelectionError(format!(
                 "{} is not a valid selection file ({e}). Delete it to start over.",
                 path.display()
             ))
         })?;
-        if data.version != VERSION {
+        if old.version != VERSION {
             return Err(SelectionError(format!(
                 "{} is version {}, this forge reads version {VERSION}",
                 path.display(),
-                data.version
+                old.version
             )));
         }
-        Ok(data)
+        self.write(
+            STATE,
+            &State {
+                version: VERSION,
+                verified: old.verified,
+            },
+        )?;
+        self.write(
+            SETTINGS,
+            &Settings {
+                selected: old.selected,
+                other: Map::new(),
+            },
+        )?;
+        fs::remove_file(&path).map_err(|e| fail("cannot remove", &path, e))
     }
 
-    fn save(&self, data: &Data) -> Result<(), SelectionError> {
-        let body = serde_json::to_vec_pretty(data)
-            .map_err(|e| SelectionError(format!("cannot encode the selection: {e}")))?;
-        write_atomic(&self.dir, FILE, &body).map_err(|e| fail("cannot write", &self.path(), e))
+    fn settings(&self) -> Result<Settings, SelectionError> {
+        self.migrate()?;
+        let Some(bytes) = self.read(SETTINGS)? else {
+            return Ok(Settings::default());
+        };
+        let path = self.path(SETTINGS);
+        let settings: Settings = serde_json::from_slice(&bytes).map_err(|e| {
+            SelectionError(format!(
+                "{} is not valid JSON for forge's settings ({e}). Fix it, or delete it to start over.",
+                path.display()
+            ))
+        })?;
+        // A person can edit this file, so what they wrote is checked as what we
+        // write is: a model id goes into a request body.
+        if let Some(s) = &settings.selected {
+            check(&s.provider, &s.model)
+                .map_err(|e| SelectionError(format!("{}: selected: {e}", path.display())))?;
+        }
+        Ok(settings)
+    }
+
+    fn state(&self) -> Result<State, SelectionError> {
+        self.migrate()?;
+        let Some(bytes) = self.read(STATE)? else {
+            return Ok(State {
+                version: VERSION,
+                ..State::default()
+            });
+        };
+        let path = self.path(STATE);
+        let state: State = serde_json::from_slice(&bytes).map_err(|e| {
+            SelectionError(format!(
+                "{} is not a valid state file ({e}). Delete it to start over; forge will test the model again.",
+                path.display()
+            ))
+        })?;
+        if state.version != VERSION {
+            return Err(SelectionError(format!(
+                "{} is version {}, this forge reads version {VERSION}",
+                path.display(),
+                state.version
+            )));
+        }
+        Ok(state)
     }
 
     pub fn selected(&self) -> Result<Option<Selected>, SelectionError> {
-        Ok(self.load()?.selected)
+        Ok(self.settings()?.selected)
     }
 
     /// Choose what to use from now on. Does not check that it works: the caller
     /// has just run `qualify`, or is honouring an explicit override.
     pub fn select(&self, provider: &str, model: &str) -> Result<(), SelectionError> {
         check(provider, model)?;
-        let mut data = self.load()?;
-        data.selected = Some(Selected {
+        let mut settings = self.settings()?;
+        settings.selected = Some(Selected {
             provider: provider.into(),
             model: model.into(),
         });
-        self.save(&data)
+        self.write(SETTINGS, &settings)
     }
 
     /// Models that passed `qualify` for this provider, in the order proven.
     pub fn verified(&self, provider: &str) -> Result<Vec<String>, SelectionError> {
-        Ok(self.load()?.verified.remove(provider).unwrap_or_default())
+        Ok(self.state()?.verified.remove(provider).unwrap_or_default())
     }
 
     pub fn record_verified(&self, provider: &str, model: &str) -> Result<(), SelectionError> {
         check(provider, model)?;
-        let mut data = self.load()?;
-        let list = data.verified.entry(provider.into()).or_default();
+        let mut state = self.state()?;
+        let list = state.verified.entry(provider.into()).or_default();
         if !list.iter().any(|m| m == model) {
             list.push(model.into());
         }
-        self.save(&data)
+        self.write(STATE, &state)
     }
 
     /// A provider was disconnected: forget what was proven about it, and stop
     /// selecting it. Whatever was selected for another provider stays.
     pub fn forget(&self, provider: &str) -> Result<(), SelectionError> {
-        let mut data = self.load()?;
-        data.verified.remove(provider);
-        if data
+        let mut state = self.state()?;
+        let mut settings = self.settings()?;
+        state.verified.remove(provider);
+        let selected_here = settings
             .selected
             .as_ref()
-            .is_some_and(|s| s.provider == provider)
-        {
-            data.selected = None;
+            .is_some_and(|s| s.provider == provider);
+        if selected_here {
+            settings.selected = None;
         }
-        self.save(&data)
+        self.write(STATE, &state)?;
+        if selected_here {
+            self.write(SETTINGS, &settings)?;
+        }
+        Ok(())
     }
 }
 
