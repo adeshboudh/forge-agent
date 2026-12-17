@@ -1,6 +1,13 @@
 # Goals, steps and checks
 
-Status: design, nothing built. Vocabulary is in `GLOSSARY.md` (**goal**, **step**, **check**).
+Status: parts 1 to 3 are built (commits `543f8fa`, `e1f19fd`, `5ceb241`, `0f18bff`, `8552788`).
+Part 4 is not. None of it is measured yet: the tests show the mechanism works, not that it
+raises the SWE-bench score. Built differently from the text below: the gate's reminder and the
+`run.open` event read the same facts (`reminders.rs`, `unfinished`); a check is matched by exact
+command text; a check's result in the panel is read from the log by the watch screen.
+Not built: the model-facing "say what is open" wording beyond the system prompt line, and a
+setting to switch the gate off.
+Earlier status line: Vocabulary is in `GLOSSARY.md` (**goal**, **step**, **check**).
 Why it is wanted: `swe-bench-failures.md`. Of the three failed runs, two ended with the agent
 believing it was done while its own last test run had failed or a to-do item was still open.
 
