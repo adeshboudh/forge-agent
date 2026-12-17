@@ -79,6 +79,8 @@ struct Cli {
     /// results once 75% of it is used; without it nothing is ever pruned.
     #[arg(long)]
     context_window: Option<u64>,
+    #[command(flatten)]
+    limits: Limits,
     /// Continue an earlier session, by the id forge printed when it started.
     /// The prompt becomes the next message in that conversation.
     #[arg(long, value_name = "ID")]
@@ -113,6 +115,8 @@ enum Command {
         /// The model's context window in tokens (see `forge --help`).
         #[arg(long)]
         context_window: Option<u64>,
+        #[command(flatten)]
+        limits: Limits,
     },
     /// Watch a session and answer its approvals. Closing this never stops it.
     Attach {
@@ -131,6 +135,18 @@ enum Command {
     Update,
 }
 
+/// How long one run may go. The defaults (30 turns, 100 tool calls) are for
+/// working with a person watching; a long unattended task needs more.
+#[derive(clap::Args, Clone, Copy, Default)]
+struct Limits {
+    /// Most model replies in one run [default: 30]
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    max_turns: Option<u32>,
+    /// Most tool calls in one run [default: 100]
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    max_tool_calls: Option<u32>,
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Mode {
     /// Read only.
@@ -139,6 +155,9 @@ enum Mode {
     Work,
     /// Edit files without asking.
     Full,
+    /// Edit files and run commands without asking. Only for a disposable
+    /// machine or container; destructive actions still ask.
+    Sandbox,
 }
 
 /// A problem with how forge was invoked, as opposed to a failed run.
@@ -167,9 +186,10 @@ async fn main() -> ExitCode {
             model,
             mode,
             context_window,
+            limits,
         }) => {
             // The same options a detached run takes, minus the prompt.
-            let worker = worker_args(model, *mode, *context_window, None, None);
+            let worker = worker_args(model, *mode, *context_window, *limits, None, None);
             return tui(worker, prompt.clone(), session.clone()).await;
         }
         Some(Command::Attach { id }) => return attach(id).await,
@@ -412,6 +432,7 @@ fn worker_args(
     model: &Option<String>,
     mode: Mode,
     context_window: Option<u64>,
+    limits: Limits,
     resume: Option<&String>,
     prompt: Option<&String>,
 ) -> Vec<String> {
@@ -424,6 +445,12 @@ fn worker_args(
     }
     if let Some(window) = context_window {
         args.extend(["--context-window".into(), window.to_string()]);
+    }
+    if let Some(n) = limits.max_turns {
+        args.extend(["--max-turns".into(), n.to_string()]);
+    }
+    if let Some(n) = limits.max_tool_calls {
+        args.extend(["--max-tool-calls".into(), n.to_string()]);
     }
     if let Some(id) = resume {
         args.extend(["--resume".into(), id.clone()]);
@@ -440,6 +467,7 @@ async fn detach(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         &cli.model,
         cli.mode,
         cli.context_window,
+        cli.limits,
         cli.resume.as_ref(),
         cli.prompt.as_ref(),
     );
@@ -670,7 +698,14 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
         Mode::Plan => PermissionMode::Plan,
         Mode::Work => PermissionMode::Work,
         Mode::Full => PermissionMode::Full,
+        Mode::Sandbox => PermissionMode::Sandbox,
     };
+    if let Some(n) = cli.limits.max_turns {
+        config.max_turns = n;
+    }
+    if let Some(n) = cli.limits.max_tool_calls {
+        config.max_tool_calls = n;
+    }
     let cancel = CancellationToken::new();
     // A worker has no terminal, so approvals and cancellation arrive on its
     // socket. The session's lock is held by now, which is what makes it safe

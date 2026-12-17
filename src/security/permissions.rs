@@ -22,6 +22,13 @@ pub enum PermissionMode {
     Work,
     /// Edit the workspace freely. Commands still ask until there is a sandbox.
     Full,
+    /// The sandbox: edit and run commands without asking. For a machine or
+    /// container that is thrown away (a benchmark run, CI), where there is
+    /// nobody to answer and nothing to protect. Never a default, and only
+    /// chosen by name. Destructive actions still ask, which unattended means
+    /// refused: the permission table is still what decides, only its answers
+    /// differ.
+    Sandbox,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +39,7 @@ pub enum PermissionDecision {
 }
 
 pub fn decide(mode: PermissionMode, risk: ToolRisk) -> PermissionDecision {
-    use PermissionMode::{Full, Plan, Work};
+    use PermissionMode::{Full, Plan, Sandbox, Work};
     use ToolRisk::{Destructive, ExternalEffect, ReadOnly, WorkspaceWrite};
 
     let ask = |reason: &str| PermissionDecision::Ask {
@@ -43,12 +50,14 @@ pub fn decide(mode: PermissionMode, risk: ToolRisk) -> PermissionDecision {
     };
     // Every pair is written out, so a new mode or risk cannot slip through.
     match (mode, risk) {
-        (_, ReadOnly) | (Full, WorkspaceWrite) => PermissionDecision::Allow,
+        (_, ReadOnly) | (Full | Sandbox, WorkspaceWrite) | (Sandbox, ExternalEffect) => {
+            PermissionDecision::Allow
+        }
         (Plan, WorkspaceWrite | ExternalEffect | Destructive) => deny("plan mode is read-only"),
         (Work, WorkspaceWrite) => ask("changes files in the workspace"),
         (Work | Full, ExternalEffect) => ask("can do anything you can, including use the network"),
         (Work, Destructive) => deny("destructive actions need full mode"),
-        (Full, Destructive) => ask("destructive"),
+        (Full | Sandbox, Destructive) => ask("destructive"),
     }
 }
 

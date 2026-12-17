@@ -56,8 +56,9 @@ pub fn reminder(history: &[Event], mode: PermissionMode, budget: &Budget) -> Opt
         PermissionMode::Plan => notes.push(
             "PLAN mode: changes and commands are refused. Investigate and describe a plan.".into(),
         ),
-        // The default, and `full` changes nothing about what the model should do.
-        PermissionMode::Work | PermissionMode::Full => {}
+        // The default, and `full` and `sandbox` change nothing about what the
+        // model should do.
+        PermissionMode::Work | PermissionMode::Full | PermissionMode::Sandbox => {}
     }
     let todos = current_todos(history);
     if todos.iter().any(|t| t.status != TodoStatus::Completed) {
