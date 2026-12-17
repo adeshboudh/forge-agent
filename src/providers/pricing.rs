@@ -7,7 +7,7 @@
 //! A price is data keyed by `(provider id, model id)` strings, so this stays
 //! provider-agnostic: no vendor wire format appears here.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -66,6 +66,11 @@ pub struct PriceBook {
     pub fetched_at: u64,
     /// `"provider/model"` -> price.
     prices: BTreeMap<String, Price>,
+    /// `"provider/model"` that models.dev marks `status: "deprecated"`.
+    /// `None` is a cache written before we kept this, which says nothing
+    /// either way: it reads as stale so the next refresh fills it in.
+    #[serde(default)]
+    deprecated: Option<BTreeSet<String>>,
 }
 
 fn key(provider: &str, model: &str) -> String {
@@ -85,6 +90,7 @@ impl PriceBook {
         let all: Value = serde_json::from_slice(json).map_err(|e| format!("not JSON: {e}"))?;
         let all = all.as_object().ok_or("not a provider map")?;
         let mut prices = BTreeMap::new();
+        let mut deprecated = BTreeSet::new();
         for provider in CATALOG {
             let Some(models) = all
                 .get(provider.id)
@@ -94,6 +100,11 @@ impl PriceBook {
                 continue;
             };
             for (id, model) in models {
+                // Before the price checks: a retired model often has no
+                // price left, and that is exactly when it must still be flagged.
+                if model.get("status").and_then(Value::as_str) == Some("deprecated") {
+                    deprecated.insert(key(provider.id, id));
+                }
                 let Some(cost) = model.get("cost") else {
                     continue;
                 };
@@ -119,6 +130,7 @@ impl PriceBook {
         Ok(Self {
             fetched_at: now,
             prices,
+            deprecated: Some(deprecated),
         })
     }
 
@@ -132,7 +144,16 @@ impl PriceBook {
     }
 
     pub fn is_stale(&self, now: u64) -> bool {
-        now.saturating_sub(self.fetched_at) > MAX_AGE_SECS
+        self.deprecated.is_none() || now.saturating_sub(self.fetched_at) > MAX_AGE_SECS
+    }
+
+    /// True only when models.dev says so. A model it does not list at all is
+    /// *not* reported: absent from the list is not the same as retired (see
+    /// docs/notes/pricing.md), and a false alarm would be worse than silence.
+    pub fn is_deprecated(&self, provider: &str, model: &str) -> bool {
+        self.deprecated
+            .as_ref()
+            .is_some_and(|d| d.contains(&key(provider, model)))
     }
 
     /// Add or replace one price. For callers that know a price the list does
@@ -202,7 +223,10 @@ mod tests {
       "meta": {"models": {
         "muse-spark-1.3-contributor": {"cost": {"input": 0.1, "output": 0.2, "cache_read": 0.002}},
         "no-price": {"name": "x"},
-        "half": {"cost": {"input": 1.0}}
+        "half": {"cost": {"input": 1.0}},
+        "old-no-price": {"status": "deprecated"},
+        "old-priced": {"status": "deprecated", "cost": {"input": 1, "output": 2}},
+        "new-beta": {"status": "beta"}
       }},
       "openai": {"models": {"gpt-x": {"cost": {"input": 2, "output": 10}}}},
       "somebody-else": {"models": {"m": {"cost": {"input": 1, "output": 1}}}}
@@ -215,7 +239,7 @@ mod tests {
     #[test]
     fn only_complete_prices_of_providers_we_know_are_kept() {
         let b = book();
-        assert_eq!(b.len(), 2);
+        assert_eq!(b.len(), 3);
         assert!(b.get("meta", "no-price").is_none(), "absent is not free");
         assert!(
             b.get("meta", "half").is_none(),
@@ -223,6 +247,27 @@ mod tests {
         );
         assert!(b.get("somebody-else", "m").is_none());
         assert_eq!(b.get("openai", "gpt-x").unwrap().output, 10.0);
+    }
+
+    #[test]
+    fn deprecated_is_what_models_dev_says_even_with_no_price() {
+        let b = book();
+        assert!(b.is_deprecated("meta", "old-no-price"));
+        assert!(b.is_deprecated("meta", "old-priced"));
+        assert!(!b.is_deprecated("meta", "new-beta"), "beta is not retired");
+        assert!(!b.is_deprecated("meta", "not-listed-at-all"));
+        assert!(
+            !b.is_deprecated("openai", "old-priced"),
+            "keyed per provider"
+        );
+    }
+
+    #[test]
+    fn a_cache_from_before_we_kept_status_is_stale_at_once() {
+        let old = r#"{"fetched_at": 1000, "prices": {}}"#;
+        let b: PriceBook = serde_json::from_str(old).unwrap();
+        assert!(b.is_stale(1001));
+        assert!(!b.is_deprecated("meta", "x"));
     }
 
     #[test]
@@ -257,7 +302,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         book().save(dir.path()).unwrap();
         let loaded = PriceBook::load(dir.path()).unwrap();
-        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded.len(), 3);
         assert!(!loaded.is_stale(1000 + 60));
         assert!(loaded.is_stale(1000 + MAX_AGE_SECS + 1));
         assert!(PriceBook::load(&dir.path().join("nope")).is_none());
