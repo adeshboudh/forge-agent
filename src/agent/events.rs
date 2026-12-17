@@ -82,6 +82,11 @@ pub enum EventPayload {
     },
     #[serde(rename = "run.end")]
     RunEnd { reason: StopReason },
+    /// Forge's own statement, written just before `run.end`, of what the run
+    /// leaves open: facts read from the log (reminders.rs `unfinished`), not
+    /// the model's opinion. Never sent to the model.
+    #[serde(rename = "run.open")]
+    RunOpen { facts: Vec<String> },
 
     /// Project instructions as read at the start of the session. Recorded so
     /// that replay and resume send the same bytes even if the file changed.
@@ -203,6 +208,7 @@ impl EventPayload {
             Self::AssistantDelta { .. } | Self::ToolOutput { .. } => false,
             Self::RunStart { .. }
             | Self::RunEnd { .. }
+            | Self::RunOpen { .. }
             | Self::ProjectInstructions { .. }
             | Self::SkillManifest { .. }
             | Self::ContextReminder { .. }

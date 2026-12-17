@@ -263,3 +263,76 @@ async fn plan_mode_and_the_last_turn_are_never_gated() {
         forge::agent::events::StopReason::FinalResponse
     );
 }
+
+// The end-of-run report: forge says what is open, whatever the model said.
+
+fn open_facts(log: &MemoryLog) -> Vec<Vec<String>> {
+    log.events()
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::RunOpen { facts } => Some(facts.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn forge_lists_what_is_open_even_after_the_model_argued_past_the_gate() {
+    let script = vec![
+        todos("fix it", "pending"),
+        says("done"),
+        says("really done"),
+    ];
+    let (requests, log) = work(script, |_| {}).await;
+    let open = open_facts(&log);
+    assert_eq!(open.len(), 1);
+    assert!(open[0][0].contains("TODO list"), "{open:?}");
+    // It is written just before run.end, and the model never sees it.
+    let kinds: Vec<_> = log
+        .events()
+        .iter()
+        .rev()
+        .take(2)
+        .map(|e| &e.payload)
+        .collect();
+    assert!(matches!(kinds[0], EventPayload::RunEnd { .. }));
+    assert!(matches!(kinds[1], EventPayload::RunOpen { .. }));
+    assert!(
+        requests
+            .iter()
+            .all(|r| !format!("{r:?}").contains("left open"))
+    );
+}
+
+#[tokio::test]
+async fn it_is_said_when_the_turns_run_out_and_not_when_all_is_done_or_planned() {
+    // Turn limit reached with a failed test run: the gate has no turn to use.
+    let script = vec![bash("exit 1 # pytest"), says("done")];
+    let (_, log) = work(script, |c| c.max_turns = 2).await;
+    assert_eq!(
+        open_facts(&log),
+        vec![vec!["Your last test run failed.".to_owned()]]
+    );
+
+    let (_, log) = work(vec![says("done")], |_| {}).await;
+    assert!(open_facts(&log).is_empty());
+
+    let (_, log) = work(vec![todos("x", "pending"), says("done")], |c| {
+        c.mode = PermissionMode::Plan
+    })
+    .await;
+    assert!(open_facts(&log).is_empty());
+}
+
+#[tokio::test]
+async fn it_is_said_when_the_run_is_cut_off_by_the_turn_limit() {
+    // Two turns of work and no answer: the run ends in MaxTurns, not in a
+    // final response, and the failed test run is still reported.
+    let script = vec![bash("exit 1 # pytest"), bash("true")];
+    let (_, log) = work(script, |c| c.max_turns = 2).await;
+    assert_eq!(end_reason(&log), forge::agent::events::StopReason::MaxTurns);
+    assert_eq!(
+        open_facts(&log),
+        vec![vec!["Your last test run failed.".to_owned()]]
+    );
+}

@@ -411,7 +411,7 @@ impl Watch {
             other => {
                 let tone = match other {
                     EventPayload::ToolCall { .. } => Tone::Tool,
-                    EventPayload::Error { .. } => Tone::Error,
+                    EventPayload::Error { .. } | EventPayload::RunOpen { .. } => Tone::Error,
                     _ => Tone::Note,
                 };
                 for text in describe(other) {

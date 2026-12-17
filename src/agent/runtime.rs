@@ -395,6 +395,19 @@ impl Runtime {
             }
         };
 
+        // Said by forge, not the model: a model that ran out of turns, or
+        // argued past the gate, cannot be trusted to list what it left undone.
+        // Not for a cancelled or failed run, where the person already knows.
+        if matches!(
+            reason,
+            StopReason::FinalResponse | StopReason::MaxTurns | StopReason::MaxToolCalls
+        ) && self.config.mode != PermissionMode::Plan
+        {
+            let facts = unfinished(out.log.events());
+            if !facts.is_empty() {
+                out.emit(turn, EventPayload::RunOpen { facts }).await?;
+            }
+        }
         out.emit(turn, EventPayload::RunEnd { reason }).await?;
         Ok(reason)
     }

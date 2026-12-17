@@ -142,6 +142,7 @@ pub fn build_messages(history: &[Event]) -> Vec<ModelMessage> {
             // A new run restarts turn numbers.
             EventPayload::RunStart { .. } => open = None,
             EventPayload::RunEnd { .. }
+            | EventPayload::RunOpen { .. }
             | EventPayload::ProjectInstructions { .. }
             | EventPayload::SkillManifest { .. }
             | EventPayload::ContextReminder { .. }
