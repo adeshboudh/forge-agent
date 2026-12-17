@@ -1705,8 +1705,13 @@ mod tests {
         std::fs::create_dir_all(home).unwrap();
         let mut app = App::new(&home.join("sessions"), rt.handle().clone(), Vec::new());
         app.accounts.net = std::sync::Arc::new(net);
-        app.accounts.env = std::sync::Arc::new(|_| None);
+        app.accounts.env = std::sync::Arc::new(test_env);
         app
+    }
+
+    /// Keys stay in memory in tests: never the real keychain.
+    fn test_env(name: &str) -> Option<String> {
+        (name == "FORGE_SECRET_STORE").then(|| "memory".to_owned())
     }
 
     /// Tick until the overlay stops saying it is working.
@@ -1820,7 +1825,7 @@ mod tests {
             (sel.provider.as_str(), sel.model.as_str()),
             ("openai", "gpt-b")
         );
-        let stored = forge::providers::credentials::Credentials::in_dir(dir.path())
+        let stored = forge::providers::vault::Vault::open(dir.path(), &test_env)
             .get("openai")
             .unwrap()
             .unwrap();
@@ -1922,8 +1927,9 @@ mod tests {
         forge::providers::selection::Selection::in_dir(dir.path())
             .select("openai", "m1")
             .unwrap();
-        app.accounts.env = std::sync::Arc::new(|name| {
-            (name == "OPENAI_API_KEY").then(|| "sk-from-env-0123456789".to_owned())
+        app.accounts.env = std::sync::Arc::new(|name| match name {
+            "OPENAI_API_KEY" => Some("sk-from-env-0123456789".to_owned()),
+            _ => test_env(name),
         });
         type_str(&mut app, "/model");
         app.on_key(press(KeyCode::Enter), SCREEN);
@@ -1971,8 +1977,9 @@ mod tests {
         forge::providers::selection::Selection::in_dir(dir.path())
             .select("openai", "priced")
             .unwrap();
-        app.accounts.env = std::sync::Arc::new(|n| {
-            (n == "OPENAI_API_KEY").then(|| "sk-env-0123456789ab".to_owned())
+        app.accounts.env = std::sync::Arc::new(|n| match n {
+            "OPENAI_API_KEY" => Some("sk-env-0123456789ab".to_owned()),
+            _ => test_env(n),
         });
         type_str(&mut app, "/model");
         app.on_key(press(KeyCode::Enter), SCREEN);

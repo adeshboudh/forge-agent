@@ -34,7 +34,7 @@ The first time, run `forge` with no prompt and type `/connect`. Pick a provider,
 
 Chat commands: `/help`, `/connect` (alias `/login`), `/logout`, `/exit`. Ctrl-C stops the current run; Ctrl-D leaves.
 
-A key set in the provider's environment variable is used in preference to a stored one. Stored keys live in `~/.forge-agent/credentials.json`, readable by you only. Sessions are logged to `~/.forge-agent/sessions/`.
+A key set in the provider's environment variable is used in preference to a stored one. Stored keys live in your operating system's secret store (Windows Credential Manager, or GNOME Keyring / KWallet on Linux), not in a file; the first run after updating moves any keys from the old `~/.forge-agent/credentials.json` and deletes it. On a machine with no secret store, `FORGE_SECRET_STORE=file` keeps keys in that file instead (readable by you only). Sessions are logged to `~/.forge-agent/sessions/`.
 
 `--model` or `FORGE_MODEL` override the chosen model for one run. `FORGE_BASE_URL` points forge at a different server.
 

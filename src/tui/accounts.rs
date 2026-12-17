@@ -29,11 +29,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use forge::providers::catalog::{CATALOG, ProviderInfo, find};
-use forge::providers::credentials::{Credentials, Resolved, clean_key, resolve_key};
+use forge::providers::credentials::{Resolved, clean_key, resolve_key};
 use forge::providers::pricing::PriceBook;
 use forge::providers::provider::ProviderError;
 use forge::providers::qualify::{Status, Verdict};
 use forge::providers::selection::Selection;
+use forge::providers::vault::Vault;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -179,7 +180,7 @@ impl Accounts {
             .ok_or("no provider connected yet: /connect first")?;
         let provider = find(&selected.provider)
             .ok_or("the selected provider is not one this forge knows: /connect again")?;
-        let auth = match resolve_key(provider, &*self.env, &Credentials::in_dir(&self.dir))
+        let auth = match resolve_key(provider, &*self.env, &Vault::open(&self.dir, &*self.env))
             .map_err(|e| e.to_string())?
         {
             Resolved::Key(key, _) => Auth {
@@ -554,7 +555,7 @@ impl Accounts {
             if auth.store
                 && let Some(key) = &auth.key
             {
-                Credentials::in_dir(&self.dir)
+                Vault::open(&self.dir, &*self.env)
                     .set(provider.id, key)
                     .map_err(|e| e.to_string())?;
             }
@@ -653,7 +654,7 @@ pub fn view(flow: &Flow, accounts: &Accounts) -> (String, Vec<Line<'static>>, Op
     };
     match flow {
         Flow::Providers { sel } => {
-            let stored = Credentials::in_dir(&accounts.dir)
+            let stored = Vault::open(&accounts.dir, &*accounts.env)
                 .providers()
                 .unwrap_or_default();
             let lines = CATALOG

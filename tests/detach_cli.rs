@@ -16,6 +16,7 @@ fn forge(home: &Path, url: &str, key: bool) -> Command {
         .env_clear()
         .envs(support::os_basics())
         .env("HOME", home)
+        .env("FORGE_SECRET_STORE", "file")
         .env("FORGE_BASE_URL", url)
         .current_dir(home);
     if key {
