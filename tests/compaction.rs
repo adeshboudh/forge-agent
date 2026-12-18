@@ -31,6 +31,7 @@ fn log_with_reads(ids: &[&str]) -> MemoryLog {
                 error: None,
                 duration_ms: 1,
                 truncated: false,
+                site: None,
             },
         )
         .unwrap();

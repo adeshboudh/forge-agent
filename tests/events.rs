@@ -39,6 +39,7 @@ fn messages_and_results_are_persisted() {
         error: None,
         duration_ms: 3,
         truncated: false,
+        site: None,
     };
     assert!(result.is_durable());
 }
@@ -97,6 +98,7 @@ fn wire_format_is_stable() {
                 error: Some("nope".into()),
                 duration_ms: 7,
                 truncated: false,
+                site: None,
             },
             json!({"type": "tool.result", "id": "t1", "ok": false, "error": "nope",
                    "durationMs": 7, "truncated": false}),
@@ -149,4 +151,34 @@ fn a_usage_event_without_cache_or_cost_still_reads_and_leaves_them_out() {
     };
     assert_eq!((*cache_read_tokens, *cost_usd), (None, None));
     assert_eq!(serde_json::to_string(&payload).unwrap(), old);
+}
+
+#[test]
+fn a_tool_result_carries_the_edit_site_and_older_logs_without_one_still_load() {
+    use forge::agent::events::EditSite;
+    let with = EventPayload::ToolResult {
+        id: "c1".into(),
+        ok: true,
+        output: Some("Edited a.rs".into()),
+        error: None,
+        duration_ms: 3,
+        truncated: false,
+        site: Some(EditSite {
+            line: 43,
+            before: vec!["fn f(".into()],
+            after: vec![],
+        }),
+    };
+    let json = serde_json::to_string(&with).unwrap();
+    assert!(
+        json.contains(r#""site":{"line":43,"before":["fn f("]}"#),
+        "{json}"
+    );
+    assert_eq!(serde_json::from_str::<EventPayload>(&json).unwrap(), with);
+    // A line written before the field existed.
+    let old = r#"{"type":"tool.result","id":"c1","ok":true,"output":"x","durationMs":1,"truncated":false}"#;
+    assert!(matches!(
+        serde_json::from_str::<EventPayload>(old).unwrap(),
+        EventPayload::ToolResult { site: None, .. }
+    ));
 }

@@ -77,7 +77,9 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = Mode::Work)]
     mode: Mode,
     /// The model's context window in tokens. Turns on pruning of old tool
-    /// results once 75% of it is used; without it nothing is ever pruned.
+    /// results once 75% of it is used. Without it, the window is taken from
+    /// the cached model list (models.dev) when the model is in it; when it
+    /// is not, nothing is ever pruned.
     #[arg(long)]
     context_window: Option<u64>,
     #[command(flatten)]
@@ -93,6 +95,10 @@ struct Cli {
     /// Internal: this process is the detached session with this id.
     #[arg(long, hide = true, value_name = "ID")]
     worker: Option<String>,
+    /// Internal: read the prompt from this file, and delete it. A prompt too
+    /// long for a command line comes this way (see `detach::start`).
+    #[arg(long, hide = true, value_name = "PATH", conflicts_with = "prompt")]
+    prompt_file: Option<std::path::PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -113,7 +119,8 @@ enum Command {
         /// What forge may do without asking.
         #[arg(long, value_enum, default_value_t = Mode::Work)]
         mode: Mode,
-        /// The model's context window in tokens (see `forge --help`).
+        /// The model's context window in tokens (see `forge --help`). Without
+        /// it the window is read from the model list (models.dev), when listed.
         #[arg(long)]
         context_window: Option<u64>,
         #[command(flatten)]
@@ -176,7 +183,19 @@ async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .init();
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    if let Some(path) = cli.prompt_file.take() {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let _ = std::fs::remove_file(&path);
+                cli.prompt = Some(text);
+            }
+            Err(e) => {
+                eprintln!("forge: cannot read the prompt file {}: {e}", path.display());
+                return ExitCode::from(WORKER_ERROR);
+            }
+        }
+    }
 
     // None of these involve the model, so none needs a key.
     match &cli.command {
@@ -491,9 +510,9 @@ async fn detach(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         cli.context_window,
         cli.limits,
         cli.resume.as_ref(),
-        cli.prompt.as_ref(),
+        None,
     );
-    detach::start(&sessions, &id, &args).await?;
+    detach::start(&sessions, &id, &args, cli.prompt.as_deref()).await?;
     println!("{id}");
     eprintln!("forge: running in the background. Watch it with: forge attach {id}");
     Ok(())

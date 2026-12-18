@@ -146,6 +146,18 @@ impl Runtime {
             .unwrap_or_else(|| self.config.model.clone())
     }
 
+    /// How compaction is set up for this run. What the run was configured
+    /// with wins (`--context-window`). Otherwise the model's own window from
+    /// models.dev, looked up each run, because `/model` can change the model.
+    /// With neither, nothing: forge does not guess a window.
+    fn compaction(&self) -> Option<CompactionConfig> {
+        self.config.compaction.or_else(|| {
+            let book = self.pricing.as_ref()?;
+            let window = book.window(self.provider.id(), &self.model())?;
+            Some(CompactionConfig::new(window))
+        })
+    }
+
     /// Run one user turn to a stopping condition. `Err` only when the log
     /// itself fails; every other problem is recorded and ends in a reason.
     pub async fn run<L: EventLog>(
@@ -160,12 +172,13 @@ impl Runtime {
             render,
             cancel: cancel.clone(),
         };
+        let compaction = self.compaction();
         let start = EventPayload::RunStart {
             input: input.into(),
             cwd: self.config.workspace_root.display().to_string(),
             provider: self.provider.id().into(),
             model: self.model(),
-            context_window: self.config.compaction.as_ref().map(|c| c.context_window),
+            context_window: compaction.as_ref().map(|c| c.context_window),
             mode: Some(self.config.mode.label().into()),
         };
         out.emit(0, start).await?;
@@ -220,7 +233,7 @@ impl Runtime {
 
             // Before the reminder: the builder only sends a reminder that is
             // the last event.
-            if let Some(compaction) = &self.config.compaction {
+            if let Some(compaction) = &compaction {
                 match plan_compaction(out.log.events(), compaction) {
                     Some(Compaction::Prune(ids)) => {
                         out.emit(turn, EventPayload::ContextPruned { ids }).await?;
@@ -545,5 +558,10 @@ fn result(id: String, outcome: ToolOutcome, started: Instant) -> EventPayload {
         error: outcome.error,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         truncated,
+        site: outcome
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("site"))
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
     }
 }

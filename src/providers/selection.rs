@@ -53,6 +53,14 @@ pub struct Selected {
 struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     selected: Option<Selected>,
+    /// Show the git branch and directory in the screen's header. Absent means
+    /// yes: a setting nobody touched should not hide something.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    show_workspace: Option<bool>,
+    /// A blank line between messages in the transcript. Absent means no: a
+    /// blank row is a whole line of height, more than most people want.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message_spacing: Option<bool>,
     #[serde(flatten)]
     other: Map<String, Value>,
 }
@@ -146,6 +154,8 @@ impl Selection {
             SETTINGS,
             &Settings {
                 selected: old.selected,
+                show_workspace: None,
+                message_spacing: None,
                 other: Map::new(),
             },
         )?;
@@ -211,6 +221,38 @@ impl Selection {
             provider: provider.into(),
             model: model.into(),
         });
+        self.write(SETTINGS, &settings)
+    }
+
+    /// Whether the header shows the branch and directory. True unless turned
+    /// off. A settings file that cannot be read is also true: a display
+    /// preference is not worth failing a screen over, and the same error
+    /// reaches the person where it matters (choosing a model).
+    pub fn show_workspace(&self) -> bool {
+        self.settings()
+            .ok()
+            .and_then(|s| s.show_workspace)
+            .unwrap_or(true)
+    }
+
+    pub fn set_show_workspace(&self, show: bool) -> Result<(), SelectionError> {
+        let mut settings = self.settings()?;
+        settings.show_workspace = Some(show);
+        self.write(SETTINGS, &settings)
+    }
+
+    /// Whether the transcript has a blank line between messages. False unless
+    /// turned on.
+    pub fn message_spacing(&self) -> bool {
+        self.settings()
+            .ok()
+            .and_then(|s| s.message_spacing)
+            .unwrap_or(false)
+    }
+
+    pub fn set_message_spacing(&self, on: bool) -> Result<(), SelectionError> {
+        let mut settings = self.settings()?;
+        settings.message_spacing = Some(on);
         self.write(SETTINGS, &settings)
     }
 

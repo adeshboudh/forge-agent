@@ -176,6 +176,7 @@ async fn a_call_that_was_answered_is_left_alone() {
         error: None,
         duration_ms: 5,
         truncated: false,
+        site: None,
     }]);
     resume(&mut log).await;
     let results = log

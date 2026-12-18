@@ -1,4 +1,4 @@
-//! forge's identity as the program uses it: the colours, the banner, and
+//! forge's identity as the program uses it: the colours, the logo, and
 //! Spark, the mascot whose glyph shows what the agent is doing. The files that
 //! define the brand are in `docs/brand/` (BRAND.md); this is the same thing in
 //! the form a terminal can draw.
@@ -97,36 +97,19 @@ fn orbit_in(tick: u64, ascii: bool) -> &'static str {
     frames[(tick % frames.len() as u64) as usize]
 }
 
-/// The logo as text, for a terminal that can draw it.
-pub fn banner() -> &'static str {
-    banner_in(ascii())
+/// The logo: an anvil with a spark over it, four rows, seven cells wide. It
+/// is the header icon of the design (an SVG there) turned into terminal blocks.
+/// Row 0 is the spark alone, so a caller can colour it apart from the anvil.
+pub fn glyph() -> [&'static str; 4] {
+    glyph_in(ascii())
 }
 
-fn banner_in(ascii: bool) -> &'static str {
+fn glyph_in(ascii: bool) -> [&'static str; 4] {
     if ascii {
-        " \\\n  \\    *\n  /\n /    ___   forge\n"
+        ["   *   ", "#######", "  ###  ", " ##### "]
     } else {
-        " ▀▄\n   ▀▄    ✦\n   ▄▀\n ▄▀    ▂▂▂   forge\n"
+        ["  ✦    ", "██████▙", " ▀██▛  ", "▗█████▙"]
     }
-}
-
-/// The block-letter FORGE of the start screen, six rows, 43 cells wide, or
-/// `None` where only ASCII may be drawn: the letters are box-drawing glyphs
-/// and a flattened ASCII copy would not read as the word. The caller falls
-/// back to Spark and the name on one line.
-pub fn wordmark() -> Option<[&'static str; 6]> {
-    wordmark_in(ascii())
-}
-
-fn wordmark_in(ascii: bool) -> Option<[&'static str; 6]> {
-    (!ascii).then_some([
-        "███████╗ ██████╗ ██████╗  ██████╗ ███████╗",
-        "██╔════╝██╔═══██╗██╔══██╗██╔════╝ ██╔════╝",
-        "█████╗  ██║   ██║██████╔╝██║  ███╗█████╗  ",
-        "██╔══╝  ██║   ██║██╔══██╗██║   ██║██╔══╝  ",
-        "██║     ╚██████╔╝██║  ██║╚██████╔╝███████╗",
-        "╚═╝      ╚═════╝ ╚═╝  ╚═╝ ╚═════╝ ╚══════╝",
-    ])
 }
 
 /// Whether to draw only ASCII. Chosen once.
@@ -243,13 +226,14 @@ mod tests {
     }
 
     #[test]
-    fn the_ascii_banner_is_ascii_and_the_same_shape() {
-        assert!(banner_in(true).is_ascii());
-        assert_eq!(
-            banner_in(true).lines().count(),
-            banner_in(false).lines().count()
-        );
-        assert!(!banner_in(false).is_ascii());
+    fn the_glyph_is_four_rows_of_one_width_in_both_sets() {
+        let cells = |rows: [&str; 4]| rows.map(|r| r.chars().count());
+        assert_eq!(cells(glyph_in(false)), [7; 4]);
+        assert_eq!(cells(glyph_in(true)), [7; 4]);
+        assert!(glyph_in(true).iter().all(|r| r.is_ascii()));
+        assert!(!glyph_in(false).iter().all(|r| r.is_ascii()));
+        // The spark is on row 0 only: that row has no anvil block in it.
+        assert!(glyph_in(false)[0].contains('✦') && !glyph_in(false)[0].contains('█'));
     }
 
     #[test]

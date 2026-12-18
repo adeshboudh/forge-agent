@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use forge::agent::events::{ApprovalChoice, EventPayload, StopReason};
-use forge::brand::{Mood, forge_sparks, orbit, spark};
+use forge::brand::{Mood, orbit, spark};
 use forge::session::SessionError;
 use forge::session::follow::Follower;
 use forge::session::state::SessionState;
@@ -31,8 +31,10 @@ use serde_json::Value;
 
 use super::changes::{Changes, FileChange, Hunk, Kind};
 use super::commands::{self, Command};
+use super::draft::Draft;
 use super::metrics::{Reading, format_ram};
 use super::status::Level;
+use super::workspace::Place;
 use crate::attach::keep_latest_run;
 use crate::render::{describe, one_line, preview};
 
@@ -42,16 +44,25 @@ const DIALOG_WIDTH: u16 = 72;
 const DIALOG_ROWS: usize = 14;
 /// Columns left for the text after the dialog's border and padding.
 const DIALOG_TEXT: usize = DIALOG_WIDTH as usize - 4;
-/// The sidebar's width, and its width while a diff is open (a diff needs the
-/// room). Below `SIDEBAR_MIN_SCREEN` columns there is no sidebar at all.
-const SIDEBAR: u16 = 38;
-const SIDEBAR_WIDE: u16 = 68;
+/// The sidebar is a share of the screen, as in the Stitch mocks: about 30%
+/// normally, and 5 of 12 columns while a diff is open (the diff mock's
+/// `col-span-5`). Never narrower than the floor, so its rows still read.
+/// Alt+Left / Alt+Right move it from there by `SIDEBAR_STEP` columns a press,
+/// within `SIDEBAR_MIN`..60% of the screen. Below `SIDEBAR_MIN_SCREEN`
+/// columns there is no sidebar at all.
+const SIDEBAR_MIN: u16 = 30;
+const SIDEBAR_FLOOR: u16 = 40;
+const SIDEBAR_STEP: i16 = 4;
 const SIDEBAR_MIN_SCREEN: u16 = 100;
 /// Enter allows a question, so a question that appears while Enter is being
 /// pressed for something else must not be allowed by that press. Ignored for
 /// this long after it opens. NAIVE: a fixed delay; a real fix is to ask for a
 /// distinct key press, which the design traded away for one-key answers.
 const ALLOW_GUARD: Duration = Duration::from_millis(500);
+
+/// Two Esc presses this close together are one double-Esc: the second clears
+/// what is typed. NAIVE: a fixed window, as with `ALLOW_GUARD`.
+pub(super) const DOUBLE_ESC: Duration = Duration::from_millis(500);
 
 const AMBER: Color = Color::Rgb(0xf0, 0xa0, 0x4b);
 /// The logo's spark colour (docs/brand/BRAND.md).
@@ -95,6 +106,9 @@ struct Row {
     out: Vec<String>,
     /// How many earlier lines were left out of `out`.
     out_more: usize,
+    /// The first line of its message. A message with line breaks is several
+    /// rows; only its first starts something the spacing can go before.
+    begins: bool,
 }
 
 /// A tool call split into what the line draws separately.
@@ -171,8 +185,19 @@ struct TermView {
     log_trouble: Option<String>,
 }
 
-/// A message longer than this cannot be typed. The socket takes 64 KiB a request.
-pub(super) const MAX_DRAFT: usize = 8000;
+/// A line typed into a program's terminal. A message to the agent has no limit
+/// here (the socket's own is 16 MiB, `control::MAX_REQUEST_BYTES`, and a send
+/// over it fails with a message); a line for a shell does not need to be long.
+const MAX_TERM_LINE: usize = 8000;
+
+/// The last `n` characters of `text`, found from the end: the box shows where
+/// the cursor is, and a paste of a million characters must not be walked on
+/// every frame to show forty of them.
+pub(super) fn tail_chars(text: &str, n: usize) -> String {
+    let mut tail: Vec<char> = text.chars().rev().take(n).collect();
+    tail.reverse();
+    tail.into_iter().collect()
+}
 
 pub struct Watch {
     pub id: String,
@@ -188,7 +213,7 @@ pub struct Watch {
     /// What is being typed. The input is always live, so no plain letter is a
     /// command: typing "yes" cannot approve anything (answers are Enter and
     /// Esc, and the diff keys carry Alt).
-    draft: String,
+    draft: Draft,
     /// The terminal keys are going to, fixed when typing started: by id, so
     /// a terminal that closes mid-line cannot send the rest to another
     /// program. NAIVE: a line at a time (see `on_terminal_key`).
@@ -215,6 +240,11 @@ pub struct Watch {
     /// The diff panel: which file, which of its hunks, how far scrolled.
     diff_open: bool,
     sel_file: usize,
+    /// A blank line between messages (a setting, read each second).
+    pub(super) spaced: bool,
+    /// How far the person has moved the sidebar from its automatic width, in
+    /// columns (Alt+Left widens, Alt+Right narrows). Kept for this screen only.
+    side_delta: i16,
     sel_hunk: usize,
     diff_scroll: usize,
     /// The model's task list: the latest `todo_write` that succeeded, as the
@@ -236,6 +266,14 @@ pub struct Watch {
     model: Option<String>,
     /// The permission mode the latest run started in, for the header.
     mode: Option<String>,
+    /// When Esc was last pressed, for telling a double-Esc from two single ones.
+    last_esc: Option<Instant>,
+    /// Where the latest run works, from the log. The app reads the branch
+    /// for it on its refresh timer and hands the result back as `place`.
+    cwd: Option<String>,
+    /// Branch and directory for the header: `None` when the person turned it
+    /// off in /config, or before the first read.
+    pub place: Option<Place>,
     window: Option<u64>,
     /// The latest request's input tokens: about how full the context is.
     tokens: Option<u64>,
@@ -267,7 +305,7 @@ impl Watch {
             first_poll: true,
             rows: Vec::new(),
             back: 0,
-            draft: String::new(),
+            draft: Draft::default(),
             typing_to: None,
             term_line: String::new(),
             queued: Vec::new(),
@@ -279,6 +317,8 @@ impl Watch {
             changes: Changes::default(),
             diff_open: false,
             sel_file: 0,
+            spaced: false,
+            side_delta: 0,
             sel_hunk: 0,
             diff_scroll: 0,
             todos: Vec::new(),
@@ -292,6 +332,9 @@ impl Watch {
             denied: 0,
             model: None,
             mode: None,
+            last_esc: None,
+            cwd: None,
+            place: None,
             window: None,
             tokens: None,
             total_in: 0,
@@ -334,8 +377,12 @@ impl Watch {
                 model,
                 context_window,
                 mode,
+                cwd,
                 ..
             } => {
+                // A resumed session starts a new run in the same log.
+                self.ended = None;
+                self.cwd = Some(cwd.clone());
                 self.model = Some(one_line(model, 60));
                 self.mode = mode.as_deref().map(|m| one_line(m, 12));
                 self.window = *context_window;
@@ -388,7 +435,13 @@ impl Watch {
                 self.rows[last].mark = Mark::Running;
                 self.call_rows.insert(id.clone(), last);
             }
-            EventPayload::ToolResult { id, ok, output, .. } => {
+            EventPayload::ToolResult {
+                id,
+                ok,
+                output,
+                site,
+                ..
+            } => {
                 if let Some((call, items)) = self.todo_call.take() {
                     if &call == id {
                         if *ok {
@@ -407,7 +460,7 @@ impl Watch {
                         self.runs.insert(command, *ok);
                     }
                 }
-                let counts = self.changes.finished(id, *ok);
+                let counts = self.changes.finished(id, *ok, site.as_ref());
                 if let Some(&i) = self.call_rows.get(id) {
                     let row = &mut self.rows[i];
                     row.mark = Mark::Done(*ok);
@@ -506,8 +559,9 @@ impl Watch {
     /// Text from a model or a tool is untrusted on a screen that interprets
     /// escape sequences, so it goes through the same filter as `forge ps`.
     fn push(&mut self, tone: Tone, text: &str) {
-        for line in text.split('\n') {
+        for (n, line) in text.split('\n').enumerate() {
             self.rows.push(Row {
+                begins: n == 0,
                 tone,
                 text: one_line(line, 4000),
                 mark: Mark::None,
@@ -540,12 +594,25 @@ impl Watch {
     /// line the breaks become spaces, since that line is sent whole on Enter.
     pub fn paste(&mut self, text: &str) {
         let text = crate::render::paste_text(text);
-        let (line, joined) = match self.typing_to {
-            Some(_) => (&mut self.term_line, text.replace('\n', " ")),
-            None => (&mut self.draft, text),
-        };
-        let room = MAX_DRAFT.saturating_sub(line.chars().count());
-        line.extend(joined.chars().take(room));
+        match self.typing_to {
+            Some(_) => {
+                let room = MAX_TERM_LINE.saturating_sub(self.term_line.chars().count());
+                self.term_line
+                    .extend(text.replace('\n', " ").chars().take(room));
+            }
+            None => self.draft.paste(&text),
+        }
+    }
+
+    /// The directory the latest run works in, for the app to look up.
+    pub fn cwd(&self) -> Option<&str> {
+        self.cwd.as_deref()
+    }
+
+    /// True when the run is over, so nothing is listening on the session's
+    /// socket and a message has to start a new run (see `App::say`).
+    pub fn over(&self) -> bool {
+        self.ended.is_some()
     }
 
     /// The loop calls this once the session has accepted the message.
@@ -646,7 +713,7 @@ impl Watch {
                 Some(Action::None)
             }
             KeyCode::Char(c)
-                if !ctrl && !c.is_control() && self.term_line.chars().count() < MAX_DRAFT =>
+                if !ctrl && !c.is_control() && self.term_line.chars().count() < MAX_TERM_LINE =>
             {
                 self.term_line.push(c);
                 Some(Action::None)
@@ -722,12 +789,12 @@ impl Watch {
     }
 
     pub fn draft_text(&self) -> &str {
-        &self.draft
+        self.draft.raw()
     }
 
     /// The command popup completes into the input, and clears it after a run.
     pub fn set_draft(&mut self, text: String) {
-        self.draft = text;
+        self.draft.set(text);
     }
 
     /// `/diff`: open the side panel on the first changed file. False when
@@ -837,6 +904,15 @@ impl Watch {
                 self.pick_file(1);
                 Action::None
             }
+            // Wider / narrower sidebar.
+            KeyCode::Left if alt => {
+                self.resize_sidebar(SIDEBAR_STEP, screen);
+                Action::None
+            }
+            KeyCode::Right if alt => {
+                self.resize_sidebar(-SIDEBAR_STEP, screen);
+                Action::None
+            }
             KeyCode::Char('[') if alt => {
                 self.step_hunk(-1);
                 Action::None
@@ -845,14 +921,28 @@ impl Watch {
                 self.step_hunk(1);
                 Action::None
             }
-            // Esc is the one "back out" key, and it backs out of the
-            // innermost thing first: typed text, then an open question (deny),
-            // then the diff panel, then the screen. Leaving never stops the
-            // session, even with a question open: it waits, and anyone can
-            // answer it later.
+            // Esc stops things; Ctrl-C leaves (above). From the innermost
+            // thing out: an open question is denied (the safe answer, and
+            // never delayed), an open diff closes, and otherwise a live run is
+            // interrupted. Leaving never stops the session: it keeps running
+            // without this screen. Pressed twice quickly, the second Esc
+            // clears what is typed instead, so discarding a half-typed
+            // message does not cost a second interrupt.
+            //
+            // The trade-off, said plainly: mid-run, the first Esc of a
+            // double-Esc has already interrupted. Clearing the message while
+            // the agent works therefore also stops it. (Claude Code behaves
+            // the same way, from its docs, not its source.)
             KeyCode::Esc => {
-                if !self.draft.is_empty() {
+                let now = Instant::now();
+                let double = self
+                    .last_esc
+                    .is_some_and(|before| now.duration_since(before) < DOUBLE_ESC);
+                self.last_esc = Some(now);
+                if double && !self.draft.is_empty() {
                     self.draft.clear();
+                    // Used up: a third Esc is the first of the next pair.
+                    self.last_esc = None;
                     Action::None
                 } else if let Some(question) = self.asking.first() {
                     Action::Answer {
@@ -862,21 +952,36 @@ impl Watch {
                 } else if self.diff_open {
                     self.diff_open = false;
                     Action::None
+                } else if self.live() {
+                    Action::Cancel
                 } else {
-                    Action::Back
+                    Action::None
                 }
             }
+            // A line break in the message, not a send. Alt+Enter works in every
+            // terminal; Ctrl+J is the same key as a line feed; Shift+Enter
+            // arrives as itself only where the terminal reports it.
+            KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.draft.newline();
+                Action::None
+            }
+            KeyCode::Char('j') if ctrl => {
+                self.draft.newline();
+                Action::None
+            }
             KeyCode::Enter => {
-                if !self.draft.trim().is_empty() {
+                if !self.draft.expanded().trim().is_empty() {
                     // With a question open, what is typed is the reason for
                     // refusing it.
+                    // Labels for pasted blocks are the box's business: what
+                    // goes out is the text itself.
                     return match self.asking.first() {
                         Some(question) => Action::Deny {
                             id: question.id.clone(),
-                            reason: self.draft.clone(),
+                            reason: self.draft.expanded(),
                         },
                         None => Action::Say {
-                            text: self.draft.clone(),
+                            text: self.draft.expanded(),
                         },
                     };
                 }
@@ -895,9 +1000,7 @@ impl Watch {
                 self.draft.pop();
                 Action::None
             }
-            KeyCode::Char(c)
-                if !ctrl && !alt && !c.is_control() && self.draft.chars().count() < MAX_DRAFT =>
-            {
+            KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => {
                 self.draft.push(c);
                 Action::None
             }
@@ -1305,7 +1408,7 @@ pub(super) fn inline_spans(
 /// long log costs the same as a short one. Nobody's name is printed: what you
 /// said is a filled block, what the agent did is plain text, tool calls are
 /// dim one-liners.
-fn tail(rows: &[Row], width: usize, height: usize, tick: u64) -> Vec<Line<'static>> {
+fn tail(rows: &[Row], width: usize, height: usize, tick: u64, spaced: bool) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     for (i, row) in rows.iter().enumerate().rev() {
         if row.mark != Mark::None {
@@ -1314,6 +1417,10 @@ fn tail(rows: &[Row], width: usize, height: usize, tick: u64) -> Vec<Line<'stati
             // Built bottom-up like everything here, so the block goes first.
             out.extend(output_block(row, last, width).into_iter().rev());
             out.push(tool_line(row, last, width, tick));
+            // A run of calls is one block: the blank goes above its first.
+            if spaced && i > 0 && rows[i - 1].mark == Mark::None {
+                out.push(Line::raw(""));
+            }
             if out.len() >= height {
                 break;
             }
@@ -1343,6 +1450,11 @@ fn tail(rows: &[Row], width: usize, height: usize, tick: u64) -> Vec<Line<'stati
             });
         }
         out.extend(lines.into_iter().rev());
+        // Above the first line of a message, never inside one. Notes and
+        // errors are asides and stay close to what they are about.
+        if spaced && i > 0 && row.begins && matches!(row.tone, Tone::You | Tone::Agent) {
+            out.push(Line::raw(""));
+        }
         if out.len() >= height {
             break;
         }
@@ -1381,31 +1493,110 @@ fn diff_rows(view: &View, width: usize, active: usize) -> (Vec<Line<'static>>, V
         } else {
             Style::new().fg(BLUE).add_modifier(dim)
         };
-        let title = format!(
-            "{}@@ {} {} of {} @@",
-            if on { "▸ " } else { "  " },
-            one_line(&hunk.title, 60),
-            i + 1,
-            hunks.len()
-        );
+        let marker = if on { "▸ " } else { "  " };
+        // With a recorded site the header is git's: `@@ -41,6 +41,7 @@`, and
+        // each row gets the line number it has before and after the edit.
+        // Without one (an older log, a pending edit, write_file) it is the
+        // plain title and no numbers.
+        let title = match &hunk.site {
+            Some(site) => {
+                let before = site.before.len() as u64;
+                let count = |kinds: &[Kind]| {
+                    hunk.lines
+                        .iter()
+                        .filter(|l| kinds.contains(&l.kind))
+                        .count() as u64
+                        + before
+                        + site.after.len() as u64
+                };
+                let start = site.line.saturating_sub(before).max(1);
+                format!(
+                    "{marker}@@ -{start},{} +{start},{} @@ edit {} of {}",
+                    count(&[Kind::Same, Kind::Del]),
+                    count(&[Kind::Same, Kind::Add]),
+                    i + 1,
+                    hunks.len()
+                )
+            }
+            None => format!(
+                "{marker}@@ {} {} of {} @@",
+                one_line(&hunk.title, 60),
+                i + 1,
+                hunks.len()
+            ),
+        };
         rows.push(Line::from(Span::styled(title, head_style)));
-        for line in &hunk.lines {
-            let (sign, style) = match line.kind {
-                Kind::Add => ('+', Style::new().fg(GREEN).bg(ADD_BG)),
-                Kind::Del => ('-', Style::new().fg(RED).bg(DEL_BG)),
-                Kind::Same => (' ', Style::new().fg(DIM)),
+        // Two number columns when the position is known, none when not.
+        let numbered = hunk.site.is_some();
+        let gutter = if numbered { 10 } else { 0 };
+        let mut push = |old: Option<u64>, new: Option<u64>, sign: char, kind: Kind, text: &str| {
+            let (fg, bg) = match kind {
+                Kind::Add => (GREEN, Some(ADD_BG)),
+                Kind::Del => (RED, Some(DEL_BG)),
+                Kind::Same => (DIM, None),
+            };
+            let style = |st: Style| match bg {
+                Some(bg) => st.bg(bg),
+                None => st,
             };
             // Text from a model is untrusted on a screen that interprets
             // escapes: the same filter as everywhere else.
-            let text: String = one_line(&line.text.replace('\t', "    "), 4000)
+            let text: String = one_line(&text.replace('\t', "    "), 4000)
                 .chars()
-                .take(width.saturating_sub(3))
+                .take(width.saturating_sub(3 + gutter))
                 .collect();
-            let pad = width.saturating_sub(3).saturating_sub(text.chars().count());
-            rows.push(Line::from(Span::styled(
+            let pad = width
+                .saturating_sub(3 + gutter)
+                .saturating_sub(text.chars().count());
+            let num = |n: Option<u64>| n.map_or("    ".to_owned(), |n| format!("{n:>4}"));
+            let mut spans = Vec::new();
+            if numbered {
+                spans.push(Span::styled(
+                    format!("{} {} ", num(old), num(new)),
+                    style(Style::new().fg(FAINT).add_modifier(dim)),
+                ));
+            }
+            spans.push(Span::styled(
                 format!(" {sign} {text}{}", " ".repeat(pad)),
-                style.add_modifier(dim),
-            )));
+                style(Style::new().fg(fg)).add_modifier(dim),
+            ));
+            rows.push(Line::from(spans));
+        };
+        let site = hunk.site.as_ref();
+        let first = site.map_or(0, |s| s.line.saturating_sub(s.before.len() as u64));
+        // The counters hold the last number used, so they start one short.
+        let (mut old_n, mut new_n) = (first.saturating_sub(1), first.saturating_sub(1));
+        let number = |old: &mut u64, new: &mut u64, kind: Kind| match kind {
+            Kind::Same => {
+                *old += 1;
+                *new += 1;
+                (Some(*old), Some(*new))
+            }
+            Kind::Del => {
+                *old += 1;
+                (Some(*old), None)
+            }
+            Kind::Add => {
+                *new += 1;
+                (None, Some(*new))
+            }
+        };
+        for text in site.map_or(&[][..], |s| &s.before[..]) {
+            let (o, n) = number(&mut old_n, &mut new_n, Kind::Same);
+            push(o, n, ' ', Kind::Same, text);
+        }
+        for line in &hunk.lines {
+            let sign = match line.kind {
+                Kind::Add => '+',
+                Kind::Del => '-',
+                Kind::Same => ' ',
+            };
+            let (o, n) = number(&mut old_n, &mut new_n, line.kind);
+            push(o, n, sign, line.kind, &line.text);
+        }
+        for text in site.map_or(&[][..], |s| &s.after[..]) {
+            let (o, n) = number(&mut old_n, &mut new_n, Kind::Same);
+            push(o, n, ' ', Kind::Same, text);
         }
     }
     (rows, starts)
@@ -1458,6 +1649,7 @@ fn elapsed(watch: &Watch) -> Option<String> {
 /// The state words and their colour, for the header and the sidebar.
 fn status(watch: &Watch) -> (String, Color) {
     match (watch.ended, watch.state) {
+        (Some(StopReason::FinalResponse), _) => ("done".to_owned(), DIM),
         (Some(reason), _) => (format!("ended: {reason:?}"), DIM),
         (None, Some(SessionState::Interrupted)) => {
             ("interrupted: nothing is running it".to_owned(), AMBER)
@@ -1469,14 +1661,34 @@ fn status(watch: &Watch) -> (String, Color) {
 }
 
 impl Watch {
+    /// The width with no offset: a share of the screen, with a floor.
+    fn auto_sidebar(&self, total: u16) -> i32 {
+        let share = if self.view_open() {
+            i32::from(total) * 5 / 12
+        } else {
+            i32::from(total) * 3 / 10
+        };
+        share.max(i32::from(SIDEBAR_FLOOR))
+    }
+
     fn sidebar_width(&self, total: u16) -> u16 {
         if total < SIDEBAR_MIN_SCREEN {
-            0
-        } else if self.view_open() {
-            SIDEBAR_WIDE.min(total / 2)
-        } else {
-            SIDEBAR
+            return 0;
         }
+        let moved = self.auto_sidebar(total) + i32::from(self.side_delta);
+        moved.clamp(i32::from(SIDEBAR_MIN), i32::from(total) * 6 / 10) as u16
+    }
+
+    /// Move the sidebar by `columns` (positive widens). The offset is stored
+    /// as what was actually reached, so pressing at a limit banks nothing and
+    /// the next press the other way moves it at once.
+    fn resize_sidebar(&mut self, columns: i16, screen: Size) {
+        if self.sidebar_width(screen.width) == 0 {
+            return;
+        }
+        let now = i32::from(self.sidebar_width(screen.width)) + i32::from(columns);
+        let to = now.clamp(i32::from(SIDEBAR_MIN), i32::from(screen.width) * 6 / 10);
+        self.side_delta = (to - self.auto_sidebar(screen.width)) as i16;
     }
 }
 
@@ -1489,6 +1701,11 @@ pub struct Look<'a> {
 }
 
 impl Watch {
+    /// A run is in progress: something there is to interrupt.
+    fn live(&self) -> bool {
+        self.ended.is_none() && matches!(self.state, Some(SessionState::Running))
+    }
+
     /// The agent is working and nothing is waiting on a person: the cue to
     /// animate. Not while a question is open (it is waiting, not working) or
     /// once the run has ended.
@@ -1527,8 +1744,12 @@ pub fn draw(
     let [left, side] =
         Layout::horizontal([Constraint::Min(0), Constraint::Length(side_w)]).areas(main);
 
-    let [body, input] = Layout::vertical([Constraint::Min(0), Constraint::Length(3)]).areas(left);
-    draw_input(frame, input, watch);
+    let [body, input] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(input_height(watch, left.width)),
+    ])
+    .areas(left);
+    draw_input(frame, input, watch, look.tick);
     let body = if watch.terms.is_empty() {
         body
     } else {
@@ -1566,7 +1787,7 @@ pub fn draw(
     // The last line is kept for the "working" cue, so it never covers a row.
     let working = watch.working() && watch.back == 0 && inner.height > 1;
     let room = inner.height as usize - usize::from(working);
-    let mut lines = tail(shown, inner.width as usize, room, look.tick);
+    let mut lines = tail(shown, inner.width as usize, room, look.tick, watch.spaced);
     if working {
         let mut cue = vec![Span::styled(
             format!("{} ", orbit(look.tick)),
@@ -1592,7 +1813,7 @@ pub fn draw(
         );
     }
     if side_w > 0 {
-        draw_sidebar(frame, side, watch, reading, look.tick);
+        draw_sidebar(frame, side, watch);
     }
     if let Some((rect, lines)) = dialog {
         draw_dialog(frame, rect, lines);
@@ -1668,7 +1889,7 @@ fn context(watch: &Watch) -> String {
     }
 }
 
-fn draw_sidebar(frame: &mut Frame, area: Rect, watch: &Watch, reading: &Reading, tick: u64) {
+fn draw_sidebar(frame: &mut Frame, area: Rect, watch: &Watch) {
     let block = Block::new()
         .borders(Borders::LEFT)
         .border_style(Style::new().fg(FAINT));
@@ -1681,83 +1902,85 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, watch: &Watch, reading: &Reading,
     };
     let dim = Style::new().fg(DIM);
     let hi = Style::new();
-    let (state, color) = status(watch);
-
-    // Few figures in a small space. The model first: it is what everything
-    // below was spent on, and it can change mid-session with /model.
-    let mut stats = vec![Line::from(vec![
-        Span::styled("model ", dim),
-        Span::styled(
-            one_line(
-                watch.model.as_deref().unwrap_or("--"),
-                (inner.width as usize).saturating_sub(6),
-            ),
-            hi,
-        ),
-    ])];
-    stats.push(Line::from(vec![
-        // The dot spins while the agent works, so the sidebar shows life too.
-        Span::styled(
-            if watch.working() {
-                format!("{} ", spinner(tick))
-            } else {
-                "● ".to_owned()
-            },
-            Style::new().fg(color),
-        ),
-        Span::styled(state, hi),
-        Span::styled(" · ", dim),
-        Span::styled(elapsed(watch).unwrap_or_else(|| "--:--".into()), hi),
-        Span::styled(" · turn ", dim),
-        Span::styled(watch.turn.to_string(), hi),
-    ]));
-    let used = watch.tokens.map_or("--".to_owned(), kmg);
-    let mut ctx = vec![Span::styled("ctx ", dim), Span::styled(used, hi)];
-    if let (Some(window), Some(tokens)) = (watch.window, watch.tokens) {
-        ctx.push(Span::styled(format!("/{}  ", kmg(window)), dim));
-        let cells = 10usize;
-        let fill = ((tokens as f64 / window as f64) * cells as f64).round() as usize;
-        let fill = fill.min(cells);
-        ctx.push(Span::styled("━".repeat(fill), Style::new().fg(AMBER)));
-        ctx.push(Span::styled(
-            "━".repeat(cells - fill),
-            Style::new().fg(FAINT),
-        ));
-    }
-    stats.push(Line::from(ctx));
-    stats.push(Line::from(vec![
+    let width = inner.width as usize;
+    // Rows of figures, as in the Stitch mock. The model is first here (not in the header)
+    // and the machine's load is in the footer, so it is not repeated.
+    //
+    // Row 1: what it has done. What it is doing (forging, done, waiting for
+    // you, and for how long) is on the input box, where you act on it.
+    let done = vec![
         Span::styled(watch.calls.to_string(), hi),
         Span::styled(" calls · ", dim),
         Span::styled(watch.asked.to_string(), hi),
         Span::styled(" asked · ", dim),
         Span::styled(watch.denied.to_string(), hi),
         Span::styled(" denied", dim),
-    ]));
-    // What the session has used and what it cost. Cost counts only the
-    // responses that had a published price, and says so when some did not.
-    stats.push(Line::from(vec![
+    ];
+    let mut stats = Vec::new();
+    // The model first: what everything below was spent on. It can change
+    // mid-session with /model, which is why it is read from the log.
+    if let Some(model) = &watch.model {
+        stats.push(Line::from(vec![
+            Span::styled("◆ ", Style::new().fg(AMBER)),
+            Span::styled(one_line(model, width.saturating_sub(10)), hi),
+            Span::styled(
+                watch
+                    .mode
+                    .as_deref()
+                    .map_or(String::new(), |m| format!(" · {m}")),
+                dim,
+            ),
+        ]));
+    }
+    stats.push(Line::from(done));
+    // Row 2: how full the context is, with a thin bar that takes the rest of
+    // the row and the share it stands for on its right.
+    let used = watch.tokens.map_or("--".to_owned(), kmg);
+    let mut ctx = vec![Span::styled("ctx ", dim), Span::styled(used, hi)];
+    if let Some(window) = watch.window {
+        ctx.push(Span::styled(format!("/{}  ", kmg(window)), dim));
+        // Before the first reply nothing is measured: an empty track, not 0%.
+        let tokens = watch.tokens.unwrap_or(0);
+        let pct = watch.tokens.map_or(String::new(), |t| {
+            format!(" {}%", (t as f64 * 100.0 / window as f64).round() as u64)
+        });
+        let cells = width
+            .saturating_sub(spans_width(&ctx) + pct.chars().count())
+            .max(4);
+        ctx.extend(ctx_bar(tokens, window, cells));
+        ctx.push(Span::styled(pct, dim));
+    }
+    stats.push(Line::from(ctx));
+    // Row 3: what the session has used and what it cost (the mock has no cost;
+    // it is kept). Cost counts only the responses that had a published price,
+    // and says so when some did not.
+    let used = vec![
         Span::styled("in ", dim),
         Span::styled(kmg(watch.total_in), hi),
         Span::styled(" · cache ", dim),
         Span::styled(kmg(watch.total_cached), hi),
         Span::styled(" · out ", dim),
         Span::styled(kmg(watch.total_out), hi),
-    ]));
-    stats.push(Line::from(vec![
+    ];
+    let cost = vec![
         Span::styled("cost ", dim),
         Span::styled(money(watch.cost, watch.unpriced), hi),
-    ]));
-    // Machine-wide, not forge's own: see metrics.rs.
-    let cpu = reading
-        .cpu_percent
-        .map_or("--".to_owned(), |p| format!("{p}%"));
-    let ram = reading.ram.map_or("--".to_owned(), format_ram);
-    stats.push(Line::from(vec![
-        Span::styled("cpu ", dim),
-        Span::styled(cpu, hi),
-        Span::styled(" · ram ", dim),
-        Span::styled(ram, hi),
-    ]));
+    ];
+    // The whole spend and its price share a row; the split is under it. The
+    // total adds every response's input and output, so the prompt counts again
+    // each turn: it only grows, unlike `ctx` above.
+    let total = vec![
+        Span::styled("◈ ", Style::new().fg(BLUE)),
+        Span::styled(kmg(watch.total_in + watch.total_out), hi),
+        Span::styled(" tokens", dim),
+    ];
+    if spans_width(&total) + spans_width(&cost) + 2 <= width {
+        stats.push(spread(total, cost, width, Style::new()));
+    } else {
+        stats.push(Line::from(total));
+        stats.push(Line::from(cost));
+    }
+    stats.push(Line::from(used));
 
     let files = watch.changes.files();
     let pending = watch.view().and_then(|v| match v {
@@ -1765,14 +1988,22 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, watch: &Watch, reading: &Reading,
         View::File(_) => None,
     });
     let listed = files.len().min(6) + usize::from(pending.is_some());
+    // The header, the rows, and a rule under the section, as in the mock.
     let files_h = 2 + listed.max(1) as u16;
     let [stats_area, files_area, diff_area] = Layout::vertical([
-        Constraint::Length(8),
+        Constraint::Length(stats.len() as u16 + 1),
         Constraint::Length(files_h),
         Constraint::Min(0),
     ])
     .areas(inner);
+    let rule = |area: Rect| Rect {
+        y: area.bottom().saturating_sub(1),
+        height: 1,
+        ..area
+    };
+    let rule_line = Line::styled("─".repeat(width), Style::new().fg(FAINT));
     frame.render_widget(Paragraph::new(stats), stats_area);
+    frame.render_widget(Paragraph::new(rule_line.clone()), rule(stats_area));
 
     let mut rows = vec![Line::from(Span::styled(
         "FILES CHANGED",
@@ -1787,32 +2018,46 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, watch: &Watch, reading: &Reading,
     for (i, file) in files.iter().enumerate().skip(first).take(6) {
         let (a, d) = file.counts();
         let on = watch.diff_open && i == watch.sel_file && pending.is_none();
-        let name_style = if on {
-            Style::new().fg(AMBER).bg(ME_BG)
+        // The picked row is a raised band across the whole width.
+        let band = if on {
+            Style::new().bg(ME_BG)
         } else {
-            hi
+            Style::new()
         };
-        let room = files_area.width as usize;
-        let tail_text = format!(" +{a} −{d}");
+        let counts = format!("+{a} −{d}");
         let name: String = one_line(&file.path, 200)
             .chars()
-            .take(room.saturating_sub(tail_text.chars().count() + 2))
+            .take(width.saturating_sub(counts.chars().count() + 4))
             .collect();
-        rows.push(Line::from(vec![
-            Span::styled(
+        rows.push(spread(
+            vec![Span::styled(
                 format!("{}{name}", if on { "▸ " } else { "  " }),
-                name_style,
-            ),
-            Span::styled(tail_text, Style::new().fg(GREEN)),
-        ]));
+                if on { band.fg(AMBER) } else { band },
+            )],
+            vec![Span::styled(counts, band.fg(GREEN))],
+            width,
+            band,
+        ));
     }
     if let Some((path, (a, d))) = &pending {
-        rows.push(Line::from(vec![
-            Span::styled(format!("▸ {}", one_line(path, 100)), Style::new().fg(AMBER)),
-            Span::styled(format!(" +{a} −{d} pending"), Style::new().fg(AMBER)),
-        ]));
+        let band = Style::new().bg(ME_BG).fg(AMBER);
+        let counts = format!("+{a} −{d} pending");
+        let name: String = one_line(path, 100)
+            .chars()
+            .take(width.saturating_sub(counts.chars().count() + 4))
+            .collect();
+        rows.push(spread(
+            vec![Span::styled(format!("▸ {name}"), band)],
+            vec![Span::styled(counts, band)],
+            width,
+            band,
+        ));
     }
     frame.render_widget(Paragraph::new(rows), files_area);
+    // The diff pane draws its own top edge; do not stack two rules.
+    if !(watch.view().is_some() && diff_area.height >= 4) {
+        frame.render_widget(Paragraph::new(rule_line), rule(files_area));
+    }
 
     // One pane, two views. A diff being read, or an edit waiting for a yes,
     // takes it; otherwise it shows the task list, if the model has made one.
@@ -1823,6 +2068,53 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, watch: &Watch, reading: &Reading,
     } else if !watch.todos.is_empty() && !watch.view_open() && diff_area.height >= 3 {
         draw_todos(frame, diff_area, watch);
     }
+}
+
+/// A thin bar `cells` wide for `used` of `window` tokens, in half-cell steps
+/// (`━` whole, `╸` half), the track dimmer behind it. Amber, and red from 75%:
+/// that is where compaction starts (`CompactionConfig::threshold`), so red
+/// means "the next reply may be summarised". A window is only known when
+/// compaction is on, which is why the bar only exists then. Anything used
+/// shows at least half a cell, so a small start is not invisible.
+fn ctx_bar(used: u64, window: u64, cells: usize) -> Vec<Span<'static>> {
+    let share = if window == 0 {
+        0.0
+    } else {
+        (used as f64 / window as f64).clamp(0.0, 1.0)
+    };
+    let mut halves = (share * cells as f64 * 2.0).round() as usize;
+    if used > 0 {
+        halves = halves.max(1);
+    }
+    let halves = halves.min(cells * 2);
+    let (whole, half) = (halves / 2, halves % 2);
+    let color = if share >= 0.75 { RED } else { AMBER };
+    let track = cells - whole - half;
+    vec![
+        Span::styled("━".repeat(whole), Style::new().fg(color)),
+        Span::styled(if half == 1 { "╸" } else { "" }, Style::new().fg(color)),
+        Span::styled("━".repeat(track), Style::new().fg(FAINT)),
+    ]
+}
+
+/// How many cells these spans take.
+fn spans_width(spans: &[Span]) -> usize {
+    spans.iter().map(|s| s.content.chars().count()).sum()
+}
+
+/// `left` at the left edge and `right` at the right, the gap between filled
+/// with `fill` so a background runs the whole row.
+fn spread(
+    left: Vec<Span<'static>>,
+    right: Vec<Span<'static>>,
+    width: usize,
+    fill: Style,
+) -> Line<'static> {
+    let gap = width.saturating_sub(spans_width(&left) + spans_width(&right));
+    let mut spans = left;
+    spans.push(Span::styled(" ".repeat(gap), fill));
+    spans.extend(right);
+    Line::from(spans)
 }
 
 /// The model's task list: how far along it is, and what it is on now.
@@ -2034,47 +2326,99 @@ fn draw_terminal(frame: &mut Frame, area: Rect, watch: &Watch) {
 /// The input is always live: there is nowhere else to type. Typing into a
 /// terminal (F3) is the one exception, and says so first, and which one: a
 /// line typed for the wrong place is the mistake worth preventing.
-fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch) {
-    let (title, text, hint) = if let Some(id) = watch.typing_to {
-        (
-            format!("Type to pty {id} · Enter sends · Esc stops · the model may type too"),
-            &watch.term_line,
-            "",
-        )
-    } else if watch.has_question() {
-        (String::new(), &watch.draft, "type a reason to deny with it")
+/// What the session is doing, as one short line: `● forging · 04:12 · turn 3`.
+/// It sits on the top edge of the input box, next to where you answer it.
+fn status_line(watch: &Watch, tick: u64) -> Line<'static> {
+    let dim = Style::new().fg(DIM);
+    let (state, color) = status(watch);
+    let word = if watch.working() {
+        "forging".to_owned()
     } else {
-        (
-            String::new(),
-            &watch.draft,
-            "message the agent while it works",
-        )
+        state
     };
+    let mut spans = vec![
+        Span::raw(" "),
+        // The dot spins while the agent works, so the box shows life too.
+        Span::styled(
+            if watch.working() {
+                format!("{} ", spinner(tick))
+            } else {
+                "● ".to_owned()
+            },
+            Style::new().fg(color),
+        ),
+    ];
+    if !word.is_empty() {
+        spans.push(Span::raw(word));
+        spans.push(Span::styled(" · ", dim));
+    }
+    spans.push(Span::raw(elapsed(watch).unwrap_or_else(|| "--:--".into())));
+    spans.push(Span::styled(" · turn ", dim));
+    spans.push(Span::raw(format!("{} ", watch.turn)));
+    Line::from(spans)
+}
+
+/// The most rows of message the box grows to; past it the box shows the end.
+const INPUT_MAX_ROWS: usize = 8;
+
+/// The box's height: its two border rows and the rows of what is typed.
+fn input_height(watch: &Watch, width: u16) -> u16 {
+    if watch.typing_to.is_some() {
+        return 3;
+    }
+    // Inside the border, after the two-cell prompt.
+    let text_width = (width as usize).saturating_sub(4);
+    watch.draft.height(text_width, INPUT_MAX_ROWS) as u16 + 2
+}
+
+fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch, tick: u64) {
     // The raised surface of the mock (#1c1815): the box is a filled block, not
     // only an outline.
     let surface = Style::new().bg(RAISED);
-    let block = Block::bordered()
-        .title(title)
-        .style(surface)
-        .border_style(Style::new().fg(AMBER));
-    let inner = block.inner(area);
-    let room = (inner.width as usize).saturating_sub(3);
-    // The end of the draft, which is where the cursor is.
-    // A paste can hold line breaks; this box is one row, so they show as ↵.
-    let clean = one_line(&text.replace('\n', "↵"), MAX_DRAFT);
-    let skip = clean.chars().count().saturating_sub(room);
-    let shown: String = clean.chars().skip(skip).collect();
-    let mut spans = vec![Span::styled("› ", Style::new().fg(AMBER)), Span::raw(shown)];
-    // A block, always drawn (the mock's cursor), in the box's own surface so
-    // it reads as a cell and not a stray character.
-    spans.push(Span::styled(
-        " ",
-        Style::new().bg(Color::Rgb(0xe8, 0xe0, 0xd4)),
-    ));
-    if text.is_empty() && !hint.is_empty() {
-        spans.push(Span::styled(format!(" {hint}"), Style::new().fg(FAINT)));
+    let block = |title: Line<'static>| {
+        Block::bordered()
+            .title(title)
+            .style(surface)
+            .border_style(Style::new().fg(AMBER))
+    };
+    if let Some(id) = watch.typing_to {
+        let block = block(Line::raw(format!(
+            "Type to pty {id} · Enter sends · Esc stops · the model may type too"
+        )));
+        let inner = block.inner(area);
+        let room = (inner.width as usize).saturating_sub(3);
+        // The end of the line, which is where the cursor is.
+        let shown = one_line(&tail_chars(&watch.term_line, room), room + 1);
+        let spans = vec![
+            Span::styled("› ", Style::new().fg(AMBER)),
+            Span::raw(shown),
+            // A block, always drawn (the mock's cursor).
+            Span::styled(" ", Style::new().bg(Color::Rgb(0xe8, 0xe0, 0xd4))),
+        ];
+        frame.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
+        return;
     }
-    frame.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
+    let hint = if watch.has_question() {
+        "type a reason to deny with it"
+    } else {
+        "message the agent while it works"
+    };
+    let block = block(status_line(watch, tick));
+    let inner = block.inner(area);
+    let mut lines = watch.draft.lines(
+        (inner.width as usize).saturating_sub(2),
+        INPUT_MAX_ROWS,
+        surface,
+        Span::styled("› ", surface.fg(AMBER)),
+    );
+    if watch.draft.is_empty()
+        && let Some(first) = lines.first_mut()
+    {
+        first
+            .spans
+            .push(Span::styled(format!(" {hint}"), Style::new().fg(FAINT)));
+    }
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, watch: &Watch, level: Level, tick: u64) {
@@ -2091,66 +2435,59 @@ fn draw_header(frame: &mut Frame, area: Rect, watch: &Watch, level: Level, tick:
     } else {
         Mood::Ready
     };
-    let mut left = vec![
+    // One row. Who on the left; on the right, a stack that ends at the edge:
+    // queued, then a notice, then where the agent works. Where it works is
+    // last, so it is always the item at the corner. The spend and the mode
+    // are in the sidebar now.
+    let fence = || Span::styled("  │ ", Style::new().fg(FAINT));
+    let left = Line::from(vec![
         Span::styled(spark(mood), Style::new().fg(GLOW)),
         Span::styled("forge", Style::new().fg(AMBER).add_modifier(Modifier::BOLD)),
         Span::styled("  session ", dim),
         Span::raw(one_line(&watch.id, 40)),
-    ];
-    // While it works, the hammer throws sparks and the pill says which turn.
-    // Dropped on a narrow screen, where it would run into the right-hand side.
-    if watch.working() && area.width >= 90 {
-        let turn = match watch.turn {
-            0 => "forging".to_owned(),
-            n => format!("forging · turn {n}"),
-        };
-        left.push(Span::styled("  │ ", Style::new().fg(FAINT)));
-        left.push(Span::styled(forge_sparks(tick), Style::new().fg(AMBER)));
-        left.push(Span::raw(turn));
-    }
-    let left = Line::from(left);
-    // The pill already says "forging", so the state word would say it twice.
-    let pill = watch.working() && area.width >= 90;
-    let (text, color) = status(watch);
-    let mut right = Vec::new();
-    if !pill {
-        right.push(Span::styled(text, Style::new().fg(color)));
-    }
-    // What the session has spent, from the log's own usage events. Not the
-    // sidebar's `ctx` (the latest request, how full the window is): this only
-    // grows. Hidden below 100 columns, where it would run into the left side.
-    let spent = watch.total_in + watch.total_out;
-    if spent > 0 && area.width >= 100 {
-        if !right.is_empty() {
-            right.push(Span::styled(" · ", dim));
+    ]);
+    let mut room = (area.width as usize).saturating_sub(left.width() + 2);
+    let mut stack: Vec<Vec<Span>> = Vec::new();
+    // Where the agent works. Kept even when tight: the directory is cut
+    // before the segment is dropped. Absent only when /config turned it off.
+    if let Some(place) = &watch.place {
+        let mut ws = Vec::new();
+        if let Some(branch) = &place.branch {
+            ws.push(Span::styled("git ", Style::new().fg(BLUE)));
+            ws.push(Span::raw(one_line(branch, 30)));
+            ws.push(Span::raw("  "));
         }
-        right.push(Span::styled("◈ ", Style::new().fg(BLUE)));
-        right.push(Span::raw(format!("{} tokens", kmg(spent))));
+        ws.push(Span::styled("pwd ", dim));
+        let used = Line::from(ws.clone()).width();
+        ws.push(Span::raw(tail_chars(
+            &one_line(&place.dir, 200),
+            room.saturating_sub(used).clamp(8, 60),
+        )));
+        room = room.saturating_sub(Line::from(ws.clone()).width());
+        stack.push(ws);
     }
-    if let Some(model) = &watch.model {
-        if !right.is_empty() {
-            right.push(Span::styled(" · ", dim));
-        }
-        right.push(Span::styled("◆ ", Style::new().fg(AMBER)));
-        right.push(Span::styled(model.clone(), dim));
-        // The mode rides with the model, as in the mock: "glm-5 · work".
-        if let Some(mode) = &watch.mode {
-            right.push(Span::styled(format!(" · {mode}"), dim));
+    // A notice is how an error reaches you: cut to fit, never lost.
+    if let Some(notice) = &watch.notice {
+        let space = room.saturating_sub(4);
+        if space >= 8 {
+            let text: String = one_line(notice, 120).chars().take(space).collect();
+            room = room.saturating_sub(text.chars().count() + 4);
+            stack.push(vec![Span::styled(text, Style::new().fg(level.color()))]);
         }
     }
     if !watch.queued.is_empty() {
-        right.push(Span::styled(" · ", dim));
-        right.push(Span::styled(
-            format!("{} queued", watch.queued.len()),
-            Style::new().fg(BLUE),
-        ));
+        let text = format!("{} queued", watch.queued.len());
+        if room >= text.len() + 4 {
+            stack.push(vec![Span::styled(text, Style::new().fg(BLUE))]);
+        }
     }
-    if let Some(notice) = &watch.notice {
-        right.push(Span::styled(" · ", dim));
-        right.push(Span::styled(
-            one_line(notice, 60),
-            Style::new().fg(level.color()),
-        ));
+    // Pushed nearest-the-corner first, shown farthest first.
+    let mut right = Vec::new();
+    for (n, segment) in stack.into_iter().rev().enumerate() {
+        if n > 0 {
+            right.push(fence());
+        }
+        right.extend(segment);
     }
     frame.render_widget(Paragraph::new(left), area);
     frame.render_widget(
@@ -2166,7 +2503,9 @@ fn dialog_lines(screen: Size, watch: &Watch, question: &Question) -> Vec<Line<'s
     let fits = watch.fits(screen);
     let body: Vec<Line> = if !fits {
         vec![
-            Line::raw("It does not fit on this screen, so it can only be denied."),
+            // Short on purpose: the dialog sits in the space beside the sidebar,
+            // and a sentence that gets cut there hides the one fact that matters.
+            Line::raw("Too big for this screen: it can only be denied."),
             Line::raw(format!(
                 "Read it with: forge attach {}",
                 one_line(&watch.id, 40)
@@ -2251,7 +2590,7 @@ mod tests {
             first_poll: false,
             rows: Vec::new(),
             back: 0,
-            draft: String::new(),
+            draft: Draft::default(),
             typing_to: None,
             term_line: String::new(),
             queued: Vec::new(),
@@ -2263,6 +2602,8 @@ mod tests {
             changes: Changes::default(),
             diff_open: false,
             sel_file: 0,
+            spaced: false,
+            side_delta: 0,
             sel_hunk: 0,
             diff_scroll: 0,
             todos: Vec::new(),
@@ -2276,6 +2617,9 @@ mod tests {
             denied: 0,
             model: None,
             mode: None,
+            last_esc: None,
+            cwd: None,
+            place: None,
             window: None,
             tokens: None,
             total_in: 0,
@@ -2398,7 +2742,7 @@ mod tests {
             }
         );
         let shown = screen(&w, 100, 30);
-        assert!(shown.contains("can only be denied"));
+        assert!(shown.contains("can only be denied"), "{shown}");
         assert!(
             !shown.contains(" allow "),
             "no allow button when it cannot be allowed"
@@ -2418,26 +2762,64 @@ mod tests {
     }
 
     #[test]
-    fn leaving_and_cancelling_are_different_keys() {
+    fn esc_interrupts_a_live_run_and_ctrl_c_leaves() {
         let mut w = watch();
-        // `q` is a letter now; Esc leaves, and with a question open it denies
-        // instead (the question is the innermost thing to back out of).
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        // `q` is a letter, not a way out.
         assert_eq!(w.on_key(press(KeyCode::Char('q')), BIG), Action::None);
         w.draft.clear();
-        assert_eq!(w.on_key(press(KeyCode::Esc), BIG), Action::Back);
-        require(&mut w, "c1", json!({"command": "make"}));
+        // Nothing running (no state yet, finished, or ended): Esc has nothing to stop.
+        assert_eq!(w.on_key(press(KeyCode::Esc), BIG), Action::None);
+        w.state = Some(SessionState::Completed);
+        assert_eq!(w.on_key(press(KeyCode::Esc), BIG), Action::None);
+        // Running: Esc interrupts. It does not leave.
+        w.state = Some(SessionState::Running);
+        assert_eq!(w.on_key(press(KeyCode::Esc), BIG), Action::Cancel);
+        w.ended = Some(StopReason::Cancelled);
+        assert_eq!(w.on_key(press(KeyCode::Esc), BIG), Action::None);
+        w.ended = None;
+        // Ctrl-C leaves, whatever is going on; F4 is still an interrupt.
+        assert_eq!(w.on_key(ctrl_c, BIG), Action::Back);
+        assert_eq!(w.on_key(press(KeyCode::F(4)), BIG), Action::Cancel);
+    }
+
+    #[test]
+    fn esc_goes_inward_first_deny_a_question_then_close_the_diff_then_interrupt() {
+        let mut w = watch();
+        w.state = Some(SessionState::Running);
+        require(&mut w, "c1", json!({"command": "ls"}));
+        // The question wins over interrupting: denying is the safe answer, and
+        // the run carries on, told no.
         assert!(matches!(
-            w.on_key(press(KeyCode::Esc), BIG),
+            w.on_key(press(KeyCode::Esc), SCREEN),
             Action::Answer { allow: false, .. }
         ));
-        assert_eq!(
-            w.on_key(
-                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-                BIG
-            ),
-            Action::Back
-        );
-        assert_eq!(w.on_key(press(KeyCode::F(4)), BIG), Action::Cancel);
+        w.answered("c1");
+        w.diff_open = true;
+        w.last_esc = None;
+        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::None);
+        assert!(!w.diff_open, "closed, and the run was not stopped by it");
+        w.last_esc = None;
+        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::Cancel);
+    }
+
+    #[test]
+    fn a_double_esc_clears_the_message_and_does_not_interrupt_twice() {
+        let mut w = watch();
+        w.state = Some(SessionState::Running);
+        type_text(&mut w, "steer left");
+        // The first Esc interrupts (it cannot know a second is coming) and
+        // keeps the text.
+        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::Cancel);
+        assert_eq!(w.draft, "steer left");
+        // The second, right after, clears it and sends nothing.
+        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::None);
+        assert!(w.draft.is_empty());
+        // Two Escs far apart are two single ones: the text stays.
+        type_text(&mut w, "again");
+        w.last_esc = Instant::now().checked_sub(Duration::from_secs(2));
+        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::Cancel);
+        assert_eq!(w.draft, "again");
     }
 
     #[test]
@@ -2588,24 +2970,6 @@ mod tests {
     }
 
     #[test]
-    fn esc_backs_out_one_thing_at_a_time_text_then_question_then_screen() {
-        let mut w = watch();
-        require(&mut w, "c1", json!({"command": "ls"}));
-        type_text(&mut w, "half");
-        // First Esc clears what was typed and nothing else.
-        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::None);
-        assert!(w.draft.is_empty());
-        assert_eq!(w.asking.len(), 1);
-        // The next one denies the question.
-        assert!(matches!(
-            w.on_key(press(KeyCode::Esc), SCREEN),
-            Action::Answer { allow: false, .. }
-        ));
-        w.answered("c1");
-        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::Back);
-    }
-
-    #[test]
     fn control_keys_are_not_typed_and_ctrl_c_still_leaves() {
         let mut w = watch();
         let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
@@ -2617,7 +2981,7 @@ mod tests {
     #[test]
     fn model_text_cannot_inject_terminal_control_sequences_through_the_draft() {
         let mut w = watch();
-        w.draft = "\u{1b}[2Jhi\u{202e}".into();
+        w.draft.set("\u{1b}[2Jhi\u{202e}".into());
         let shown = screen(&w, 60, 10);
         assert!(!shown.contains('\u{1b}') && !shown.contains('\u{202e}'));
     }
@@ -3004,6 +3368,34 @@ mod tests {
         assert_eq!(styled_at(&w, 0, 60, 20, "w"), Some(Color::Reset), "{shown}");
     }
 
+    #[test]
+    fn a_message_has_no_length_limit_and_the_box_shows_its_end() {
+        let mut w = watch();
+        // Far past the old 8,000: typed, then pasted, all of it kept.
+        for _ in 0..9_000 {
+            w.on_key(press(KeyCode::Char('a')), SCREEN);
+        }
+        w.paste(&"b".repeat(2_000_000));
+        w.paste("the end");
+        // All of it is in the message that goes out...
+        assert_eq!(w.draft.size().0, 9_000 + 2_000_000 + 7);
+        assert!(w.draft.expanded().ends_with("bbbthe end"));
+        // ...and the box shows the big paste as a label, not 2 MB of b's.
+        let shown = screen(&w, 80, 20);
+        assert!(shown.contains("[Pasted text #1]the end"), "{shown}");
+        // A line for a program's terminal is still bounded.
+        w.typing_to = Some(1);
+        w.paste(&"c".repeat(20_000));
+        assert_eq!(w.term_line.chars().count(), MAX_TERM_LINE);
+    }
+
+    #[test]
+    fn the_tail_of_a_string_is_taken_from_its_end_by_characters() {
+        assert_eq!(tail_chars("héllo wörld", 5), "wörld");
+        assert_eq!(tail_chars("short", 50), "short");
+        assert_eq!(tail_chars("", 3), "");
+    }
+
     fn styled_at(w: &Watch, tick: u64, width: u16, height: u16, needle: &str) -> Option<Color> {
         let backend = ratatui::backend::TestBackend::new(width, height);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
@@ -3046,6 +3438,7 @@ mod tests {
             error: None,
             duration_ms: 1,
             truncated: false,
+            site: None,
         });
     }
 
@@ -3242,6 +3635,7 @@ mod tests {
             error: Some("exit code 1\nboom".into()),
             duration_ms: 1,
             truncated: false,
+            site: None,
         });
         let shown = screen_tick(&w, 0);
         assert_eq!(shown.matches("boom").count(), 1, "{shown}");
@@ -3263,6 +3657,7 @@ mod tests {
             error: (!ok).then(|| "boom".to_owned()),
             duration_ms: 1,
             truncated: false,
+            site: None,
         });
     }
 
@@ -3409,6 +3804,359 @@ mod tests {
         assert!(side(&w).contains("TODO 0/1"), "{}", side(&w));
     }
 
+    /// A watch with two edited files, the diff open on the first.
+    fn two_files_with_the_diff_open() -> Watch {
+        let mut w = watch();
+        for (i, (path, old, new)) in [
+            ("src/render.rs", "a", "a\nb"),
+            ("src/main.rs", "Ps,", "Ps { no_color: bool },"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let id = format!("e{i}");
+            w.apply(&EventPayload::ToolCall {
+                id: id.clone(),
+                tool: "edit_file".into(),
+                args: json!({"path": path, "old_text": old, "new_text": new}),
+            });
+            result(&mut w, &id, true);
+        }
+        w.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT), SCREEN);
+        w
+    }
+
+    #[test]
+    fn the_files_list_puts_counts_at_the_right_edge_and_raises_the_picked_row() {
+        let w = two_files_with_the_diff_open();
+        let (width, height) = (150u16, 30u16);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|f| {
+                let look = Look {
+                    reading: &Reading::default(),
+                    level: Level::Info,
+                    tick: 0,
+                };
+                draw(f, f.area(), &w, &look, None)
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let row = |needle: &str| {
+            (0..height)
+                .find(|&y| {
+                    (0..width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                        .contains(needle)
+                })
+                .unwrap_or_else(|| panic!("no row with {needle:?}"))
+        };
+        let text_of = |y: u16| -> String { (0..width).map(|x| buffer[(x, y)].symbol()).collect() };
+        let picked = row("▸ src/render.rs");
+        let other = row("  src/main.rs");
+        // The counts end at the same column on both rows: the panel's right edge.
+        let end = |y: u16| text_of(y).trim_end().chars().count();
+        assert_eq!(
+            end(picked),
+            end(other),
+            "{}\n{}",
+            text_of(picked),
+            text_of(other)
+        );
+        assert!(
+            text_of(picked).trim_end().ends_with("+1 −0"),
+            "{}",
+            text_of(picked)
+        );
+        // The picked row is a band: the gap between name and counts is filled.
+        let gap_x = text_of(picked).find("render.rs").unwrap() as u16 + 40;
+        let band = |y: u16| buffer[(gap_x, y)].bg;
+        assert_eq!(band(picked), ME_BG);
+        assert_ne!(band(other), ME_BG, "only the picked row is raised");
+    }
+
+    #[test]
+    fn a_recorded_site_gives_git_headers_and_two_number_columns() {
+        use forge::agent::events::EditSite;
+        let mut w = watch();
+        w.apply(&EventPayload::ToolCall {
+            id: "e1".into(),
+            tool: "edit_file".into(),
+            args: json!({"path": "src/render.rs", "old_text": "let b = 1;", "new_text": "let b = 2;\nlet c = 3;"}),
+        });
+        w.apply(&EventPayload::ToolResult {
+            id: "e1".into(),
+            ok: true,
+            output: Some("Edited".into()),
+            error: None,
+            duration_ms: 1,
+            truncated: false,
+            site: Some(EditSite {
+                line: 42,
+                before: vec!["fn f() {".into(), "let a = 0;".into()],
+                after: vec!["}".into()],
+            }),
+        });
+        w.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT), SCREEN);
+        let shown = screen(&w, 150, 30);
+        // 2 lines above, 1 replaced, 1 below: 4 old lines; 5 new.
+        assert!(shown.contains("@@ -40,4 +40,5 @@"), "{shown}");
+        for want in [
+            "  40   40    fn f() {",
+            "  42        - let b = 1;",
+            "       42 + let b = 2;",
+            "       43 + let c = 3;",
+            "  43   44    }",
+        ] {
+            let squeezed = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                shown.lines().any(|l| squeezed(l).contains(&squeezed(want))),
+                "{want:?} missing:\n{shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_that_ended_is_over_until_a_resumed_run_starts() {
+        let mut w = with_figures();
+        assert!(!w.over());
+        w.apply(&EventPayload::RunEnd {
+            reason: StopReason::FinalResponse,
+        });
+        assert!(w.over(), "the worker is gone: a message must resume");
+        w.apply(&EventPayload::RunStart {
+            provider: "p".into(),
+            model: "m".into(),
+            context_window: None,
+            mode: None,
+            cwd: "/repo".into(),
+            input: "two".into(),
+        });
+        assert!(!w.over(), "a new run in the same log is live again");
+    }
+
+    #[test]
+    fn the_sidebar_is_a_share_of_the_screen_and_alt_arrows_move_it_within_limits() {
+        let mut w = watch();
+        let side = |w: &Watch, total| w.sidebar_width(total);
+        // A share of the screen (30%), with a floor: wider screens, wider panel.
+        assert_eq!(side(&w, 100), 40);
+        assert_eq!(side(&w, 160), 48);
+        assert_eq!(side(&w, 220), 66);
+        assert_eq!(side(&w, 99), 0, "too narrow for one");
+        // Alt+Left widens, Alt+Right narrows.
+        let alt = |code| KeyEvent::new(code, KeyModifiers::ALT);
+        let screen = Size {
+            width: 160,
+            height: 40,
+        };
+        w.on_key(alt(KeyCode::Left), screen);
+        assert_eq!(side(&w, 160), 52);
+        w.on_key(alt(KeyCode::Right), screen);
+        w.on_key(alt(KeyCode::Right), screen);
+        assert_eq!(side(&w, 160), 44);
+        // Limits: never past 60% of the screen, never under the minimum, and
+        // a held key does not bank presses it could not use.
+        for _ in 0..60 {
+            w.on_key(alt(KeyCode::Left), screen);
+        }
+        assert_eq!(side(&w, 160), 96);
+        w.on_key(alt(KeyCode::Right), screen);
+        assert_eq!(side(&w, 160), 92, "one press back moves it at once");
+        for _ in 0..60 {
+            w.on_key(alt(KeyCode::Right), screen);
+        }
+        assert_eq!(side(&w, 160), SIDEBAR_MIN);
+        w.on_key(alt(KeyCode::Left), screen);
+        assert_eq!(side(&w, 160), SIDEBAR_MIN + 4);
+        // The diff gets its mock's 5 of 12.
+        let w = two_files_with_the_diff_open();
+        assert_eq!(side(&w, 120), 50);
+        assert_eq!(side(&w, 200), 83);
+    }
+
+    #[test]
+    fn the_context_bar_is_thin_has_half_steps_and_turns_red_where_compaction_starts() {
+        let text = |spans: &[Span]| {
+            spans
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect::<String>()
+        };
+        let color = |spans: &[Span]| spans[0].style.fg;
+        // Always `cells` wide, whatever the fill.
+        for used in [0, 1, 500, 6_400, 63_999, 128_000, 999_999] {
+            assert_eq!(
+                text(&ctx_bar(used, 128_000, 20)).chars().count(),
+                20,
+                "{used}"
+            );
+        }
+        // Nothing used: all track. A little used: still visible, as half a cell.
+        assert_eq!(text(&ctx_bar(0, 128_000, 10)), "━━━━━━━━━━");
+        assert!(text(&ctx_bar(1, 128_000, 10)).starts_with('╸'));
+        // 12.4k of 128k on 20 cells is about 2 cells; half is 10 cells.
+        let tenth = ctx_bar(12_400, 128_000, 20);
+        assert_eq!(tenth[0].content.chars().count(), 2, "{}", text(&tenth));
+        assert_eq!(ctx_bar(64_000, 128_000, 20)[0].content.chars().count(), 10);
+        // Amber below 75%, red from it: the compaction threshold.
+        assert_eq!(color(&ctx_bar(95_000, 128_000, 20)), Some(AMBER));
+        assert_eq!(color(&ctx_bar(96_000, 128_000, 20)), Some(RED));
+        assert_eq!(
+            color(&ctx_bar(300_000, 128_000, 20)),
+            Some(RED),
+            "over is full, not wider"
+        );
+    }
+
+    #[test]
+    fn the_sidebar_shows_the_context_share_beside_the_bar() {
+        let shown = screen(&with_figures(), 160, 30);
+        let ctx = shown
+            .lines()
+            .filter_map(|l| l.split('│').nth(1))
+            .find(|l| l.contains("ctx "))
+            .unwrap();
+        // 12.0k of 128.0k is 9%.
+        assert!(
+            ctx.contains("ctx 12.0k/128.0k") && ctx.trim_end().ends_with("9%"),
+            "{ctx}"
+        );
+    }
+
+    #[test]
+    fn a_known_window_shows_an_empty_bar_before_the_first_reply_and_none_without_a_window() {
+        let ctx_row = |w: &Watch| {
+            screen(w, 160, 30)
+                .lines()
+                .filter_map(|l| l.split('│').nth(1))
+                .find(|l| l.contains("ctx "))
+                .unwrap()
+                .to_owned()
+        };
+        let mut w = watch();
+        w.window = Some(128_000);
+        let row = ctx_row(&w);
+        assert!(
+            row.contains("ctx --/128.0k") && row.contains("━━━━"),
+            "{row}"
+        );
+        assert!(!row.contains('%'), "nothing measured yet: {row}");
+        // No window known (a session started with compaction off): no bar.
+        w.window = None;
+        let row = ctx_row(&w);
+        assert!(!row.contains('━'), "{row}");
+    }
+
+    #[test]
+    fn in_the_watch_box_alt_enter_adds_a_line_a_big_paste_is_a_label_and_enter_sends_the_text() {
+        let mut w = watch();
+        type_text(&mut w, "look at");
+        w.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), SCREEN);
+        let big = (1..=50)
+            .map(|n| format!("log line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        w.paste(&big);
+        let shown = screen(&w, 100, 24);
+        assert!(shown.contains("[Pasted text #1 +49 lines]"), "{shown}");
+        assert!(!shown.contains("log line 20"), "{shown}");
+        // Enter sends everything, the label expanded.
+        let sent = w.on_key(press(KeyCode::Enter), SCREEN);
+        assert_eq!(
+            sent,
+            Action::Say {
+                text: format!("look at\n{big}")
+            }
+        );
+        // A deny reason expands the same way.
+        let mut w = watch();
+        require(&mut w, "c1", json!({"command": "ls"}));
+        w.paste(&big);
+        let Action::Deny { reason, .. } = w.on_key(press(KeyCode::Enter), SCREEN) else {
+            panic!("expected a denial")
+        };
+        assert_eq!(reason, big);
+    }
+
+    #[test]
+    fn the_watch_box_grows_with_the_message_up_to_a_limit_and_shows_its_end() {
+        let mut w = watch();
+        let prompt_row = |w: &Watch| {
+            screen(w, 100, 30)
+                .lines()
+                .position(|l| l.contains("› "))
+                .unwrap()
+        };
+        let before = prompt_row(&w);
+        for i in 0..20 {
+            type_text(&mut w, &format!("line{i}"));
+            w.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), SCREEN);
+        }
+        let shown = screen(&w, 100, 30);
+        // Capped at 8 rows of text: the first row of the box moved up 7.
+        assert_eq!(prompt_row(&w), before - 7, "{shown}");
+        assert!(
+            shown.contains("line19") && !shown.contains("line0 "),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn spacing_puts_a_blank_line_between_messages_and_before_a_run_of_calls_but_not_inside_them() {
+        let say = |w: &mut Watch, text: &str| {
+            w.apply(&EventPayload::AssistantMessage {
+                text: text.into(),
+                is_final: false,
+            })
+        };
+        let build = |spaced: bool| {
+            let mut w = watch();
+            w.spaced = spaced;
+            w.apply(&EventPayload::UserMessage {
+                text: "do it".into(),
+            });
+            say(&mut w, "first\nsecond line of the same message");
+            call(&mut w, "c1");
+            result(&mut w, "c1", true);
+            call(&mut w, "c2");
+            result(&mut w, "c2", true);
+            say(&mut w, "done");
+            w
+        };
+        let rows = |w: &Watch| -> Vec<String> {
+            screen(w, 100, 30)
+                .lines()
+                .map(|l| l.split('│').next().unwrap().trim_end().to_owned())
+                .collect()
+        };
+        let at = |rows: &[String], t: &str| rows.iter().position(|l| l.contains(t)).unwrap();
+        let tight = rows(&build(false));
+        let airy = rows(&build(true));
+        // Off: as before, nothing between the message and the answer.
+        assert_eq!(at(&tight, "first"), at(&tight, "do it") + 1, "{tight:?}");
+        // On: a blank above the answer, none inside it, one above the calls,
+        // one above the last answer.
+        assert!(airy[at(&airy, "first") - 1].is_empty(), "{airy:?}");
+        assert_eq!(
+            at(&airy, "second line of the same message"),
+            at(&airy, "first") + 1,
+            "no gap inside one message: {airy:?}"
+        );
+        assert!(airy[at(&airy, "done") - 1].is_empty(), "{airy:?}");
+        // The two calls stay a block: no blank between them.
+        let calls: Vec<usize> = airy
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.contains("bash") || l.contains("run"))
+            .map(|(i, _)| i)
+            .collect();
+        assert!(calls.len() >= 2, "{airy:?}");
+        assert!(calls.windows(2).all(|p| p[1] == p[0] + 1), "{airy:?}");
+    }
+
     #[test]
     fn a_list_taller_than_the_pane_drops_finished_items_first() {
         let mut w = watch();
@@ -3419,7 +4167,7 @@ mod tests {
         items.push(("pending", "the last step".to_owned()));
         let borrowed: Vec<(&str, &str)> = items.iter().map(|(s, c)| (*s, c.as_str())).collect();
         todos(&mut w, "t1", &borrowed, true);
-        let shown = screen(&w, 120, 16)
+        let shown = screen(&w, 120, 13)
             .lines()
             .filter_map(|l| l.split('│').next_back())
             .collect::<Vec<_>>()
@@ -3478,22 +4226,35 @@ mod tests {
     }
 
     #[test]
-    fn a_wide_screen_shows_the_model_context_and_cost_in_the_sidebar() {
-        let shown = screen(&with_figures(), 120, 30);
+    fn a_wide_screen_shows_the_model_context_and_cost_in_the_sidebar_not_the_header() {
+        let shown = screen(&with_figures(), 160, 30);
         let side: Vec<&str> = shown.lines().filter_map(|l| l.split('│').nth(1)).collect();
         let side = side.join("\n");
         for want in [
-            "model muse-spark-1.3",
             "ctx 12.0k/128.0k",
+            "in 12.0k · cache 3.0k · out 800",
             "cost $0.0123",
-            "cpu ",
-            "ram ",
         ] {
             assert!(
                 side.contains(want),
                 "{want:?} missing from the sidebar:\n{shown}"
             );
         }
+        // Said once each: the model in the sidebar (not the header), the
+        // machine's load in the footer.
+        assert!(side.contains("◆ muse-spark-1.3"), "{side}");
+        assert!(!side.contains("cpu "), "{side}");
+        assert!(
+            !shown.lines().next().unwrap().contains("muse-spark"),
+            "{shown}"
+        );
+        // Wide enough, the state and the counts share a row, and the bar runs on.
+        assert!(side.contains("calls · 0 asked · 0 denied"), "{side}");
+        let ctx = side.lines().find(|l| l.contains("ctx ")).unwrap();
+        assert!(
+            ctx.matches('━').count() > 10,
+            "the bar takes the row: {ctx}"
+        );
     }
 
     #[test]
@@ -3588,50 +4349,115 @@ mod tests {
     }
 
     #[test]
-    fn the_header_shows_tokens_spent_and_the_model_and_drops_tokens_when_narrow() {
+    fn the_header_stack_ends_at_the_right_edge_and_the_spend_and_mode_are_in_the_sidebar() {
         let mut w = watch();
         w.state = Some(SessionState::Running);
         w.model = Some("glm-5".into());
+        w.mode = Some("work".into());
         w.total_in = 11_000;
         w.total_out = 1_400;
-        let wide = screen_sized(&w, 0, 120, 20);
-        let head = wide.lines().next().unwrap();
-        assert!(head.contains("◈ 12.4k tokens"), "{head}");
-        assert!(head.contains("◆ glm-5"), "{head}");
-        w.mode = Some("work".into());
-        let wide = screen_sized(&w, 0, 120, 20);
-        let head = wide.lines().next().unwrap();
-        assert!(head.contains("◆ glm-5 · work"), "{head}");
-        // The pill says "forging", so the state word is not repeated.
-        assert!(!head.contains("running"), "{head}");
-        // Narrow: the model stays, the token count goes.
-        let narrow = screen_sized(&w, 0, 80, 20);
-        let head = narrow.lines().next().unwrap();
+        w.place = Some(Place {
+            branch: Some("main".into()),
+            dir: "~/p/forge".into(),
+        });
+        w.notice = Some("saved".into());
+        let shown = screen_sized(&w, 0, 160, 20);
+        let head = shown.lines().next().unwrap();
+        // Who on the left; the stack ends in the corner, place last.
         assert!(
-            head.contains("◆ glm-5") && !head.contains("tokens"),
+            head.trim_end().ends_with("git main  pwd ~/p/forge"),
             "{head}"
         );
-        // Nothing spent yet: no "0 tokens".
-        w.total_in = 0;
-        w.total_out = 0;
-        assert!(!screen_sized(&w, 0, 120, 20).contains("tokens"));
+        assert!(head.contains("saved  │ git main"), "{head}");
+        assert!(head.find("session").unwrap() < 40, "{head}");
+        // Spend and mode are not in the header any more.
+        assert!(!head.contains("tokens") && !head.contains("work"), "{head}");
+        let side: String = shown
+            .lines()
+            .filter_map(|l| l.split('│').nth(1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(side.contains("◈ 12.4k tokens"), "{side}");
+        assert!(side.contains("◆ glm-5 · work"), "{side}");
+        // Tight: git and pwd stay, the notice gives way first.
+        let tight = screen_sized(&w, 0, 60, 20);
+        let head = tight.lines().next().unwrap();
+        assert!(head.contains("git main") && head.contains("pwd "), "{head}");
     }
 
     #[test]
-    fn the_header_pill_throws_sparks_and_counts_turns_only_while_working() {
+    fn a_run_that_finished_normally_says_nothing_but_a_bad_end_is_said() {
+        let mut w = watch();
+        w.ended = Some(StopReason::FinalResponse);
+        let shown = screen_sized(&w, 0, 120, 20);
+        assert!(!shown.lines().next().unwrap().contains("ended"), "{shown}");
+        assert!(!shown.contains("FinalResponse"), "{shown}");
+        w.ended = Some(StopReason::Error);
+        let shown = screen_sized(&w, 0, 120, 20);
+        assert!(shown.contains("ended: Error"), "{shown}");
+        assert!(!shown.lines().next().unwrap().contains("ended"), "{shown}");
+    }
+
+    #[test]
+    fn the_header_names_the_branch_and_directory_when_there_is_room() {
+        let mut w = watch();
+        w.state = Some(SessionState::Running);
+        w.model = Some("glm-5".into());
+        w.place = Some(Place {
+            branch: Some("main".into()),
+            dir: "~/p/forge".into(),
+        });
+        let wide = screen_sized(&w, 0, 160, 20);
+        let head = wide.lines().next().unwrap();
+        assert!(head.contains("git main  pwd ~/p/forge"), "{head}");
+        assert!(
+            !head.contains("·  ·") && !head.contains("│  │"),
+            "no empty item between separators: {head}"
+        );
+        // Tight: the directory is cut, but git and pwd stay.
+        let narrow = screen_sized(&w, 0, 60, 20);
+        let head = narrow.lines().next().unwrap();
+        assert!(head.contains("git main") && head.contains("pwd "), "{head}");
+        // Turned off, or not read yet: nothing.
+        w.place = None;
+        assert!(!screen_sized(&w, 0, 160, 20).contains("pwd"));
+        // Not a branch (a plain folder): the directory alone.
+        w.place = Some(Place {
+            branch: None,
+            dir: "/srv/x".into(),
+        });
+        let plain = screen_sized(&w, 0, 160, 20);
+        assert!(
+            plain.lines().next().unwrap().contains("pwd /srv/x") && !plain.contains("git "),
+            "{plain}"
+        );
+    }
+
+    #[test]
+    fn the_input_box_carries_the_status_and_it_moves_while_working() {
         let mut w = watch();
         w.state = Some(SessionState::Running);
         w.turn = 3;
         let wide = |w: &Watch, tick| screen_sized(w, tick, 120, 20);
         let (a, b) = (wide(&w, 0), wide(&w, 2));
-        assert!(a.contains("forging · turn 3"), "{a}");
-        assert!(a.contains(forge::brand::forge_sparks(0).trim_end()), "{a}");
-        assert!(b.contains(forge::brand::forge_sparks(2).trim_end()), "{b}");
-        assert_ne!(a, b);
-        // Not working: no pill.
+        // The box's top edge, the row above the line you type on.
+        let edge = |shown: &str| {
+            let at = shown.lines().position(|l| l.contains("› ")).unwrap();
+            shown.lines().nth(at - 1).unwrap().to_owned()
+        };
+        assert!(edge(&a).contains("forging · "), "{}", edge(&a));
+        assert!(edge(&a).contains("· turn 3"), "{}", edge(&a));
+        assert_ne!(edge(&a), edge(&b), "the dot spins");
+        // Said once: not in the header, not in the sidebar.
+        assert!(!a.lines().next().unwrap().contains("forging"), "{a}");
+        assert_eq!(a.matches("forging").count(), 1, "{a}");
+        // Waiting on a person, and finished.
+        w.state = Some(SessionState::WaitingApproval);
+        assert!(edge(&wide(&w, 0)).contains("waiting for you"));
         w.state = Some(SessionState::Completed);
-        let idle = wide(&w, 0);
-        assert!(!idle.contains("forging"), "{idle}");
+        w.ended = Some(StopReason::FinalResponse);
+        let done = wide(&w, 0);
+        assert!(edge(&done).contains("done ·"), "{}", edge(&done));
     }
 
     #[test]

@@ -231,3 +231,27 @@ fn settings_that_already_exist_are_not_replaced_by_an_old_file() {
         "not ours to remove once settings exist"
     );
 }
+
+#[test]
+fn the_header_shows_the_workspace_until_it_is_turned_off_and_other_keys_survive() {
+    let (home, store) = store();
+    assert!(store.show_workspace(), "on when nothing says otherwise");
+    let dir = home.path().join(".forge-agent");
+    store.select("openai", "gpt-a").unwrap();
+    // A key forge does not know, written by hand, must survive the rewrite.
+    let file = dir.join("settings.json");
+    let mut json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    json["note"] = "mine".into();
+    fs::write(&file, json.to_string()).unwrap();
+
+    store.set_show_workspace(false).unwrap();
+    assert!(!Selection::in_dir(&dir).show_workspace());
+    let kept = fs::read_to_string(&file).unwrap();
+    assert!(
+        kept.contains("\"note\"") && kept.contains("gpt-a"),
+        "{kept}"
+    );
+    store.set_show_workspace(true).unwrap();
+    assert!(Selection::in_dir(&dir).show_workspace());
+}

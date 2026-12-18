@@ -1,5 +1,17 @@
 <p align="center"><img src="docs/brand/lockup.svg" alt="forge" width="360"></p>
 
+<p align="center"><b>How it looks in a terminal</b></p>
+
+```text
+   ✦
+ ██████▙   ███████╗ ██████╗ ██████╗  ██████╗ ███████╗
+  ▀██▛     ██╔════╝██╔═══██╗██╔══██╗██╔════╝ ██╔════╝
+ ▗█████▙   █████╗  ██║   ██║██████╔╝██║  ███╗█████╗
+           ██╔══╝  ██║   ██║██╔══██╗██║   ██║██╔══╝
+           ██║     ╚██████╔╝██║  ██║╚██████╔╝███████╗
+           ╚═╝      ╚═════╝ ╚═╝  ╚═╝ ╚═════╝ ╚══════╝
+```
+
 <p align="center"><b>A coding agent for your terminal, written in Rust.</b><br>
 It explores your code, edits it, runs commands and tests, and asks before anything that changes your machine.</p>
 

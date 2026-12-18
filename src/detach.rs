@@ -34,7 +34,63 @@ fn updated_while_running() -> String {
 /// The worker's stderr goes to `<id>.err`, because nothing else will ever see
 /// it. If the worker dies before it is reachable, that file says why.
 /// NAIVE: the file is never cleaned up.
-pub async fn start(sessions: &Path, id: &str, args: &[String]) -> Result<(), String> {
+///
+/// `prompt` is the task, kept apart from `args` because it can be huge. A
+/// command line is not a place for 100,000 words: Linux refuses one argument
+/// over 128 KiB and Windows a whole line over 32 KB, and every other user of
+/// the machine can read it in the process list. So a short prompt goes as the
+/// last argument as before, and a long one goes in a private file the worker
+/// reads and deletes (`--prompt-file`). NAIVE: the threshold is a guess that
+/// stays well under both limits; always using the file would also keep short
+/// prompts out of the process list, and is the better default once nothing
+/// else (the `--detach` path's tests) depends on the argument.
+pub async fn start(
+    sessions: &Path,
+    id: &str,
+    args: &[String],
+    prompt: Option<&str>,
+) -> Result<(), String> {
+    let file = match prompt {
+        Some(text) if text.len() > ARGV_PROMPT_MAX => Some(write_prompt(sessions, id, text)?),
+        _ => None,
+    };
+    let result = start_worker(
+        sessions,
+        id,
+        args,
+        prompt.filter(|_| file.is_none()),
+        file.as_deref(),
+    )
+    .await;
+    // The worker deletes it once read; if it never got that far, nobody will.
+    if let (Err(_), Some(path)) = (&result, &file) {
+        let _ = fs::remove_file(path);
+    }
+    result
+}
+
+/// Longest prompt passed on the command line, in bytes.
+const ARGV_PROMPT_MAX: usize = 16 * 1024;
+
+fn write_prompt(sessions: &Path, id: &str, text: &str) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
+    create_private_dir(sessions)
+        .map_err(|e| format!("cannot create the sessions directory: {e}"))?;
+    let path = sessions.join(format!("{id}.prompt"));
+    private_file(OpenOptions::new().create_new(true).write(true))
+        .open(&path)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .map_err(|e| format!("cannot write the prompt to {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+async fn start_worker(
+    sessions: &Path,
+    id: &str,
+    args: &[String],
+    prompt: Option<&str>,
+    prompt_file: Option<&Path>,
+) -> Result<(), String> {
     let fail = |what: &str, e: std::io::Error| format!("{what}: {e}");
     create_private_dir(sessions).map_err(|e| fail("cannot create the sessions directory", e))?;
     let err_path = sessions.join(format!("{id}.err"));
@@ -53,6 +109,15 @@ pub async fn start(sessions: &Path, id: &str, args: &[String]) -> Result<(), Str
         .arg("--worker")
         .arg(id)
         .args(args)
+        .args(
+            prompt_file
+                .map(|p| ["--prompt-file".as_ref(), p.as_os_str()])
+                .into_iter()
+                .flatten(),
+        )
+        // After `--`, so a task that starts with a dash ("--no-color is ...")
+        // is the task, not a flag forge does not know.
+        .args(prompt.into_iter().flat_map(|p| ["--", p]))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(err);

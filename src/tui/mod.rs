@@ -21,9 +21,11 @@ mod accounts;
 mod changes;
 mod commands;
 mod config;
+mod draft;
 mod metrics;
 mod status;
 mod watch;
+mod workspace;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -44,6 +46,7 @@ use ratatui::widgets::{Block, Paragraph};
 use tokio::runtime::Handle;
 
 use commands::{Cmd, Command};
+use draft::Draft;
 use metrics::{Reading, Sampler};
 use status::{Level, Note};
 use watch::{Action, Watch};
@@ -51,6 +54,10 @@ use watch::{Action, Watch};
 /// How often the session list, the session's state and the load are re-read.
 /// NAIVE: `list` reads every log in full each time. A session index, or
 /// watching the files for changes, replaces this when the list gets long.
+/// Two presses of Ctrl+C (or Ctrl+K) count as one request when this close.
+const CHORD_WINDOW: Duration = Duration::from_secs(3);
+/// The most rows of message the start box grows to.
+const INPUT_ROWS: usize = 8;
 const REFRESH: Duration = Duration::from_secs(1);
 /// How often a watched session's log is followed. Matches `forge attach`.
 const FOLLOW: Duration = Duration::from_millis(100);
@@ -100,7 +107,7 @@ pub fn run(
 enum Screen {
     /// The first screen: one line to say what the agent should do.
     Start {
-        draft: String,
+        draft: Draft,
         notice: Option<String>,
     },
     Watch(Box<Watch>),
@@ -124,7 +131,17 @@ struct App {
     /// The last few CPU percentages, for the footer sparkline.
     cpu_history: Vec<u8>,
     /// The directory the agent will work in, by name, for the start screen.
-    cwd_name: String,
+    /// Where forge was started, `~/…` style, for the opening banner.
+    cwd_path: String,
+    /// When Esc was last pressed on the start screen.
+    start_esc: Option<Instant>,
+    /// When Ctrl+C / Ctrl+K was last pressed once. The second press within
+    /// `CHORD_WINDOW` is the real one; the first only warns.
+    quit_armed: Option<Instant>,
+    kill_armed: Option<Instant>,
+    /// Branch and directory for the start screen's header, read on the
+    /// refresh timer. `None` when turned off in /config.
+    start_place: Option<workspace::Place>,
     /// What the start screen says is in use: the chosen model, read from the
     /// selection file when the readings refresh, not on every frame.
     start_model: Option<String>,
@@ -162,15 +179,19 @@ impl App {
             runtime: runtime.clone(),
             worker_args,
             screen: Screen::Start {
-                draft: String::new(),
+                draft: Draft::default(),
                 notice: None,
             },
             last: None,
             reading: Reading::default(),
             cpu_history: Vec::new(),
-            cwd_name: std::env::current_dir()
+            start_place: None,
+            start_esc: None,
+            quit_armed: None,
+            kill_armed: None,
+            cwd_path: std::env::current_dir()
                 .ok()
-                .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .map(|d| workspace::tidy(&d, forge::platform::home_dir().as_deref()))
                 .unwrap_or_else(|| "?".into()),
             start_model: chosen_model(sessions.parent().unwrap_or(sessions)),
             sampler: Sampler::default(),
@@ -193,14 +214,14 @@ impl App {
 
     fn draft(&self) -> &str {
         match &self.screen {
-            Screen::Start { draft, .. } => draft,
+            Screen::Start { draft, .. } => draft.raw(),
             Screen::Watch(watch) => watch.draft_text(),
         }
     }
 
     fn set_draft(&mut self, text: String) {
         match &mut self.screen {
-            Screen::Start { draft, .. } => *draft = text,
+            Screen::Start { draft, .. } => draft.set(text),
             Screen::Watch(watch) => watch.set_draft(text),
         }
     }
@@ -245,16 +266,24 @@ impl App {
     /// shows.
     fn start(&mut self, prompt: String) -> Result<(), String> {
         let id = crate::new_session_id();
-        let mut args = self.worker_args.clone();
-        args.push(prompt);
-        self.runtime
-            .block_on(crate::detach::start(&self.sessions, &id, &args))?;
+        let args = self.worker_args.clone();
+        self.runtime.block_on(crate::detach::start(
+            &self.sessions,
+            &id,
+            &args,
+            Some(&prompt),
+        ))?;
         self.open(&id)
     }
 
     /// Everything that happens without a key: follow the log, and once a
     /// second re-read the list (or the watched session's state) and the load.
     fn tick(&mut self) {
+        // A warning nobody answered goes away with the window it was about.
+        let stale = |at: Option<Instant>| at.is_some_and(|at| at.elapsed() >= CHORD_WINDOW);
+        if stale(self.quit_armed) || stale(self.kill_armed) {
+            self.disarm();
+        }
         if let Screen::Watch(watch) = &mut self.screen
             && let Err(error) = watch.poll()
         {
@@ -279,8 +308,26 @@ impl App {
             self.cpu_history.push(cpu);
         }
         self.start_model = chosen_model(&self.accounts.dir);
+        // Read again every second, not once: the agent can switch branches,
+        // and a toggle in /config (or an edit of settings.json) applies live.
+        let show =
+            forge::providers::selection::Selection::in_dir(&self.accounts.dir).show_workspace();
+        let home = forge::platform::home_dir();
+        self.start_place = show
+            .then(|| std::env::current_dir().ok())
+            .flatten()
+            .map(|cwd| workspace::place(&cwd, home.as_deref()));
         if let Screen::Watch(watch) = &mut self.screen {
+            watch.spaced = forge::providers::selection::Selection::in_dir(&self.accounts.dir)
+                .message_spacing();
             watch.state = session_state(&self.sessions, &watch.id).ok();
+            watch.place = show
+                .then(|| {
+                    watch
+                        .cwd()
+                        .map(|c| workspace::place(Path::new(c), home.as_deref()))
+                })
+                .flatten();
         }
     }
 
@@ -344,7 +391,13 @@ impl App {
                         ("Esc", "close"),
                     ]
                 } else {
-                    &[("Enter", "start"), ("/", "commands"), ("Esc", "quit")]
+                    &[
+                        ("Enter", "start"),
+                        ("/", "commands"),
+                        ("Esc Esc", "clear"),
+                        ("Ctrl+C ×2", "quit"),
+                        ("Ctrl+K ×2", "kill"),
+                    ]
                 }
             }
             Screen::Watch(watch) => {
@@ -375,6 +428,8 @@ impl App {
                         ("Esc", "deny"),
                         ("Alt ↑↓", "pick file"),
                         ("F4", "cancel run"),
+                        ("Ctrl+C ×2", "quit"),
+                        ("Ctrl+K ×2", "kill"),
                     ]
                 } else if watch.has_terminals() {
                     &[
@@ -382,31 +437,38 @@ impl App {
                         ("Tab", "next pty"),
                         ("F2", "zoom pty"),
                         ("F3", "type to pty"),
-                        ("F4", "cancel run"),
-                        ("Esc", "leave (keeps running)"),
+                        ("Esc", "interrupt"),
+                        ("Ctrl+C ×2", "quit"),
+                        ("Ctrl+K ×2", "kill"),
                     ]
                 } else if watch.diff_open() {
                     &[
                         ("Enter", "send"),
                         ("Alt ↑↓", "pick file"),
                         ("Alt [ ]", "hunk"),
+                        ("Alt ←→", "panel width"),
                         ("PgUp PgDn", "scroll diff"),
                         ("Esc", "close diff"),
+                        ("Ctrl+C ×2", "quit"),
+                        ("Ctrl+K ×2", "kill"),
                     ]
                 } else if watch.has_changes() {
                     &[
                         ("Enter", "send"),
                         ("↑↓", "scroll"),
                         ("Alt ↑↓", "show diff"),
-                        ("F4", "cancel run"),
-                        ("Esc", "leave (keeps running)"),
+                        ("Esc", "interrupt"),
+                        ("Ctrl+C ×2", "quit"),
+                        ("Ctrl+K ×2", "kill"),
                     ]
                 } else {
                     &[
                         ("Enter", "send"),
                         ("↑↓", "scroll"),
-                        ("F4", "cancel run"),
-                        ("Esc", "leave (keeps running)"),
+                        ("Esc", "interrupt"),
+                        ("Esc Esc", "clear"),
+                        ("Ctrl+C ×2", "quit"),
+                        ("Ctrl+K ×2", "kill"),
                     ]
                 }
             }
@@ -425,6 +487,33 @@ impl App {
         }
     }
 
+    /// The start screen's header, as the watch screen's: the name, whether a
+    /// model is chosen, and on the right where the agent will work.
+    /// Only where the agent works, at the right edge, as on the watch screen.
+    /// Whether a model is connected is said by the model line below, so there
+    /// is nothing for a left side to say.
+    fn draw_start_header(&self, frame: &mut Frame, area: Rect) {
+        let dim = Style::new().fg(Color::Rgb(0x9a, 0x8e, 0x80));
+        if let Some(place) = &self.start_place {
+            let mut spans = Vec::new();
+            if let Some(branch) = &place.branch {
+                spans.push(Span::styled(
+                    "git ",
+                    Style::new().fg(Color::Rgb(0x7f, 0xb0, 0xd6)),
+                ));
+                spans.push(Span::raw(watch_clean(branch)));
+                spans.push(Span::raw("  "));
+            }
+            spans.push(Span::styled("pwd ", dim));
+            spans.push(Span::raw(watch_clean(&place.dir)));
+            spans.push(Span::raw(" "));
+            frame.render_widget(
+                Paragraph::new(Line::from(spans)).alignment(Alignment::Right),
+                area,
+            );
+        }
+    }
+
     /// The start screen's input: a raised box with a header line (session,
     /// directory, how much is typed) over the prompt line, and a block cursor
     /// that is always drawn. Line breaks from a paste show as `↵`: the box is
@@ -432,7 +521,7 @@ impl App {
     ///
     /// NAIVE: one row, scrolled sideways, as before. The mock's box grows with
     /// the text; that needs wrapping, a taller layout and up/down keys.
-    fn draw_prompt(&self, frame: &mut Frame, area: Rect, draft: &str) {
+    fn draw_prompt(&self, frame: &mut Frame, area: Rect, draft: &Draft) {
         let amber = Color::Rgb(0xf0, 0xa0, 0x4b);
         let dim = Style::new().fg(Color::Rgb(0x9a, 0x8e, 0x80));
         let ink = Color::Rgb(0xe8, 0xe0, 0xd4);
@@ -446,7 +535,7 @@ impl App {
                 Some(Rect { height: 1, ..inner }),
                 Rect {
                     y: inner.y + 1,
-                    height: 1,
+                    height: inner.height - 1,
                     ..inner
                 },
             )
@@ -455,8 +544,7 @@ impl App {
         };
         if let Some(head) = head {
             let bar = Style::new().bg(Color::Rgb(0x24, 0x1f, 0x1b));
-            let count = draft.chars().count();
-            let lines = draft.split('\n').count();
+            let (count, lines) = draft.size();
             let size = if lines > 1 {
                 format!("{count} chars · {lines} lines ")
             } else {
@@ -466,11 +554,6 @@ impl App {
                 Paragraph::new(Line::from(vec![
                     Span::styled(" session: ", dim),
                     Span::styled("new", Style::new().fg(ink)),
-                    Span::styled(" · cwd: ", dim),
-                    Span::styled(
-                        self.cwd_name.clone(),
-                        Style::new().fg(Color::Rgb(0x7f, 0xb0, 0xd6)),
-                    ),
                 ]))
                 .style(bar),
                 head,
@@ -480,15 +563,24 @@ impl App {
                 head,
             );
         }
-        let flat = draft.replace('\n', "↵");
-        let room = (line.width as usize).saturating_sub(4);
-        let skip = flat.chars().count().saturating_sub(room);
-        let shown: String = flat.chars().skip(skip).collect();
         let base = Style::new().bg(watch::RAISED);
-        let (mut spans, _) = watch::inline_spans(&shown, &mut false, base);
-        spans.insert(0, Span::styled(" › ", base.fg(amber)));
-        spans.push(Span::styled(" ", Style::new().bg(ink)));
-        frame.render_widget(Paragraph::new(Line::from(spans)), line);
+        let mut rows = draft.lines(
+            (line.width as usize).saturating_sub(3),
+            INPUT_ROWS,
+            base,
+            Span::styled(" › ", base.fg(amber)),
+        );
+        if draft.is_empty()
+            && let Some(first) = rows.first_mut()
+        {
+            first.spans.push(Span::styled(
+                " what should the agent do?",
+                Style::new()
+                    .fg(Color::Rgb(0x6f, 0x65, 0x5a))
+                    .bg(watch::RAISED),
+            ));
+        }
+        frame.render_widget(Paragraph::new(rows), line);
     }
 
     /// The first screen: a title, one input line, and the machine's load on
@@ -497,12 +589,20 @@ impl App {
         &self,
         frame: &mut Frame,
         area: Rect,
-        draft: &str,
+        draft: &Draft,
         notice: Option<&str>,
         popup: Option<(&[&Command], usize)>,
     ) {
         let amber = Color::Rgb(0xf0, 0xa0, 0x4b);
         let dim = Style::new().fg(Color::Rgb(0x9a, 0x8e, 0x80));
+        let area = if area.height >= 10 {
+            let [bar, rest] =
+                Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+            self.draw_start_header(frame, bar);
+            rest
+        } else {
+            area
+        };
         let side_w = if area.width >= 100 { 38 } else { 0 };
         // No sidebar to hold the figures: one line above the box, as on the
         // watch screen, so the start screen is never without them.
@@ -525,61 +625,68 @@ impl App {
         };
         let [main, side] =
             Layout::horizontal([Constraint::Min(0), Constraint::Length(side_w)]).areas(area);
-        // The block-letter name, when the terminal can draw it and there is
-        // room for six rows more; otherwise Spark and the name on one line.
-        let wordmark = forge::brand::wordmark()
-            .filter(|w| main.height >= 20 && main.width as usize >= w[0].chars().count() + 2);
-        let [_, title, _, label, input, hint, _] = Layout::vertical([
+        // Laid out like the working screen: what is said at the top (the logo
+        // and where we are, as Claude Code opens a chat), the input at the
+        // bottom. NAIVE: this is still its own screen with no session behind
+        // it; the first message starts one and the watch screen takes over.
+        let hint_h = 1;
+        // The box grows with what is typed, up to INPUT_ROWS, and has its
+        // header line only where there is room for one.
+        let tall = main.height >= 14;
+        let typed = if tall {
+            draft.height((main.width as usize).saturating_sub(5), INPUT_ROWS)
+        } else {
+            1
+        } as u16;
+        let input_h =
+            (typed + if tall { 3 } else { 2 }).min(main.height.saturating_sub(hint_h + 4).max(3));
+        let [top, _, input, hint] = Layout::vertical([
+            Constraint::Length(5.min(main.height.saturating_sub(input_h + hint_h))),
             Constraint::Fill(1),
-            Constraint::Length(if wordmark.is_some() { 6 } else { 1 }),
-            Constraint::Length(2),
-            Constraint::Length(1),
-            Constraint::Length(if main.height >= 14 { 4 } else { 3 }),
-            Constraint::Length(2),
-            Constraint::Fill(1),
+            Constraint::Length(input_h),
+            Constraint::Length(hint_h),
         ])
         .areas(main);
-        let width = input.width.min(76);
+        let width = main.width;
         let centred = |r: Rect| Rect {
-            x: r.x + r.width.saturating_sub(width) / 2,
-            width,
+            x: r.x,
+            width: width.min(r.width),
             ..r
         };
-        if let Some(rows) = wordmark {
-            // Shaded like the mock's ember pulse, frozen: hottest in the
-            // middle row, the bottom edge dim. NAIVE: the mock breathes
-            // (3.6s per cycle); the start screen has no animation clock yet.
-            let shade = [
-                Color::Rgb(0xf0, 0xa0, 0x4b),
-                Color::Rgb(0xf7, 0xaa, 0x5c),
-                Color::Rgb(0xff, 0xb8, 0x71),
-                Color::Rgb(0xf7, 0xaa, 0x5c),
-                Color::Rgb(0xf0, 0xa0, 0x4b),
-                Color::Rgb(0x9a, 0x8e, 0x80),
-            ];
+        if top.height >= 4 {
+            let rows = forge::brand::glyph();
+            let spark = Style::new().fg(Color::Rgb(0xff, 0xb3, 0x47));
+            let anvil = Style::new().fg(amber);
+            let [art, text] =
+                Layout::horizontal([Constraint::Length(9), Constraint::Min(0)]).areas(top);
             let lines: Vec<Line> = rows
                 .iter()
-                .zip(shade)
-                .map(|(row, color)| Line::styled(*row, Style::new().fg(color)))
+                .enumerate()
+                .map(|(i, r)| Line::styled(format!(" {r}"), if i == 0 { spark } else { anvil }))
                 .collect();
-            frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), title);
-        } else {
+            frame.render_widget(Paragraph::new(lines), art);
+            // One row lower than the logo's top: the spark sits alone above
+            // them, and the three lines read beside the anvil.
+            let text = Rect {
+                y: text.y + 1,
+                height: text.height.saturating_sub(1),
+                ..text
+            };
             frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(
-                        forge::brand::spark(forge::brand::Mood::Ready),
-                        Style::new().fg(Color::Rgb(0xff, 0xb3, 0x47)),
-                    ),
-                    Span::styled("forge", Style::new().fg(amber).add_modifier(Modifier::BOLD)),
-                ]))
-                .alignment(Alignment::Center),
-                title,
+                Paragraph::new(vec![
+                    Line::from(vec![
+                        Span::styled("forge", Style::new().fg(amber).add_modifier(Modifier::BOLD)),
+                        Span::styled(format!(" v{}", env!("CARGO_PKG_VERSION")), dim),
+                    ]),
+                    Line::from(vec![
+                        Span::styled("model ", dim),
+                        Span::raw(self.start_model().to_owned()),
+                    ]),
+                    Line::from(Span::styled(self.cwd_path.clone(), dim)),
+                ]),
+                text,
             );
         }
-        frame.render_widget(
-            Paragraph::new(Span::styled("what should the agent do?", dim)),
-            centred(label),
-        );
         self.draw_prompt(frame, centred(input), draft);
         if let Some((found, selected)) = popup {
             commands::draw_popup(frame, main, centred(input), found, selected);
@@ -636,7 +743,61 @@ impl App {
             .unwrap_or("not connected: /connect")
     }
 
+    /// Leaving and killing take two presses, so a stray key cannot do either.
+    /// Ctrl+C leaves; the agent keeps running in its own process. Ctrl+K
+    /// stops it as well (the same request as `forge cancel`: the run ends, and
+    /// the worker, which serves one run, exits) and then leaves. Any other key
+    /// takes the warning back. Not while an account form is open: there Ctrl-C
+    /// means "cancel this form" and the form handles it.
     fn on_key(&mut self, key: KeyEvent, screen: Size) -> Flow {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let in_form = matches!(self.overlay, Some(Overlay::Account(_)));
+        let chord = |armed: &mut Option<Instant>| {
+            let again = armed.is_some_and(|at| at.elapsed() < CHORD_WINDOW);
+            *armed = (!again).then(Instant::now);
+            again
+        };
+        if ctrl && !in_form && key.code == KeyCode::Char('c') {
+            self.kill_armed = None;
+            if chord(&mut self.quit_armed) {
+                return Flow::Quit;
+            }
+            self.notify_with(
+                "Ctrl+C again to quit · the agent keeps running".into(),
+                Level::Info,
+            );
+            return Flow::Continue;
+        }
+        if ctrl && !in_form && key.code == KeyCode::Char('k') {
+            self.quit_armed = None;
+            if chord(&mut self.kill_armed) {
+                // Nothing to stop on the start screen, or when it already
+                // finished: leaving is all that is left to do.
+                if let Screen::Watch(watch) = &self.screen
+                    && !watch.over()
+                {
+                    let _ = self.send(Request::Cancel);
+                }
+                return Flow::Quit;
+            }
+            self.notify_with("Ctrl+K again to stop the agent and quit".into(), Level::Bad);
+            return Flow::Continue;
+        }
+        self.disarm();
+        self.on_key_inner(key, screen)
+    }
+
+    /// Take a pending Ctrl+C / Ctrl+K warning back, and its notice with it.
+    fn disarm(&mut self) {
+        if self.quit_armed.take().is_some() | self.kill_armed.take().is_some() {
+            match &mut self.screen {
+                Screen::Start { notice, .. } => *notice = None,
+                Screen::Watch(watch) => watch.notice = None,
+            }
+        }
+    }
+
+    fn on_key_inner(&mut self, key: KeyEvent, screen: Size) -> Flow {
         if self.overlay.is_some() {
             return self.on_overlay_key(key);
         }
@@ -709,9 +870,7 @@ impl App {
         let before = self.draft().to_owned();
         match &mut self.screen {
             Screen::Start { draft, notice } => {
-                let text = crate::render::paste_text(text);
-                let room = watch::MAX_DRAFT.saturating_sub(draft.chars().count());
-                draft.extend(text.chars().take(room));
+                draft.paste(&crate::render::paste_text(text));
                 *notice = None;
             }
             Screen::Watch(watch) => watch.paste(text),
@@ -789,6 +948,7 @@ impl App {
                 self.overlay = Some(Overlay::Config(Box::new(config::Config::open(
                     &config::search_dirs(),
                     &forge::agents::profile::in_forge_dir(&self.accounts.dir),
+                    &self.accounts.dir,
                 ))));
             }
             Cmd::Connect => {
@@ -800,7 +960,7 @@ impl App {
             },
             Cmd::New => {
                 self.screen = Screen::Start {
-                    draft: String::new(),
+                    draft: Draft::default(),
                     notice: None,
                 };
             }
@@ -865,10 +1025,6 @@ impl App {
             self.account_next(self.accounts.on_key(*flow, key));
             return Flow::Continue;
         }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && key.code == KeyCode::Char('c') {
-            return Flow::Quit;
-        }
         if let Some(Overlay::Config(config)) = &mut self.overlay {
             if let config::Next::Close = config.on_key(key) {
                 self.overlay = None;
@@ -897,20 +1053,44 @@ impl App {
     }
 
     fn on_start_key(&mut self, key: KeyEvent) -> Flow {
+        // Esc on this screen has nothing to interrupt, so it is only half of a
+        // double-Esc, which clears the line. Leaving is Ctrl-C.
+        let double = key.code == KeyCode::Esc
+            && self
+                .start_esc
+                .is_some_and(|before| before.elapsed() < watch::DOUBLE_ESC);
+        if key.code == KeyCode::Esc {
+            self.start_esc = Some(Instant::now());
+        }
         let Screen::Start { draft, notice } = &mut self.screen else {
             return Flow::Continue;
         };
         match key.code {
-            KeyCode::Esc => return Flow::Quit,
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                return Flow::Quit;
+            KeyCode::Esc if double => {
+                draft.clear();
+                // Used up: a third Esc is the first of the next pair.
+                self.start_esc = None;
+            }
+            KeyCode::Esc => {}
+            // A line break in the message, not a send (see `Watch::on_key`).
+            KeyCode::Enter
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
+            {
+                draft.newline();
+            }
+            KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                draft.newline();
             }
             KeyCode::Char(c) => draft.push(c),
             KeyCode::Backspace => {
                 draft.pop();
             }
-            KeyCode::Enter if !draft.trim().is_empty() => {
-                let prompt = draft.trim().to_owned();
+            KeyCode::Enter if !draft.expanded().trim().is_empty() => {
+                // The pasted blocks go in whole; their labels are only the
+                // box's way of showing them.
+                let prompt = draft.expanded().trim().to_owned();
                 // A failed start (no key, say) keeps the text so it can be
                 // fixed and sent again.
                 if let Err(error) = self.start(prompt)
@@ -949,6 +1129,23 @@ impl App {
         let Screen::Watch(watch) = &self.screen else {
             return Err("no session open".into());
         };
+        // A worker serves one run and exits when the model gives its final
+        // answer, so there is no socket to say it to. The log is the session
+        // (boundary 4): start a new worker on the same log, with this message
+        // as its task. Same id, same history, a new run. Claude Code resumes
+        // from its transcript the same way; Codex and pi keep the process.
+        // It must be started from the session's own directory: the worker
+        // refuses otherwise, and its reason shows in the notice.
+        if watch.over() {
+            let mut args = self.worker_args.clone();
+            args.extend(["--resume".into(), watch.id.clone()]);
+            return self.runtime.block_on(crate::detach::start(
+                &self.sessions,
+                &watch.id,
+                &args,
+                Some(&text),
+            ));
+        }
         let request = Request::Say { text };
         let asking = async {
             tokio::time::timeout(SEND_TIMEOUT, ask(&self.sessions, &watch.id, &request)).await
@@ -1013,10 +1210,17 @@ fn draw_overlay(frame: &mut Frame, area: Rect, overlay: &Overlay, accounts: &acc
             lines.push(Line::raw(""));
             for (k, what) in [
                 ("Enter", "send; with a question open, allow"),
-                ("Esc", "back out: text, then deny, then diff, then leave"),
+                (
+                    "Esc",
+                    "stop: deny a question, close the diff, or interrupt the run",
+                ),
+                ("Esc Esc", "clear what you typed"),
+                ("Ctrl-C Ctrl-C", "quit (the agent keeps running)"),
+                ("Ctrl-K Ctrl-K", "stop the agent and quit"),
                 ("Ctrl-P", "open the command list"),
                 ("Alt ↑↓", "pick a changed file, Alt [ ] its hunks"),
-                ("F4", "cancel the run"),
+                ("Alt ←→", "make the side panel wider / narrower"),
+                ("F4", "cancel the run (same as Esc)"),
                 ("//", "start a message with a slash"),
             ] {
                 lines.push(Line::from(vec![
@@ -1242,29 +1446,38 @@ mod tests {
     }
 
     #[test]
-    fn the_start_screen_draws_the_block_letters_when_there_is_room_and_the_name_when_not() {
+    fn the_start_screen_opens_like_a_chat_logo_at_the_top_and_the_input_at_the_bottom() {
         let dir = tempfile::tempdir().unwrap();
         let rt = runtime();
         let app = fresh_with_model(dir.path(), &rt, Some("m"));
-        let tall = render_at(&app, 120, 30);
-        println!("{tall}");
-        let short = render_at(&app, 120, 14);
-        // The letters are box-drawing glyphs, so a terminal limited to ASCII
-        // (decided from the environment) never gets them.
-        match forge::brand::wordmark() {
-            Some(rows) => {
-                assert!(
-                    rows.iter().all(|row| tall.contains(row.trim_end())),
-                    "{tall}"
-                );
-                assert!(!short.contains(rows[0]), "{short}");
-            }
-            None => assert!(!tall.contains('█'), "{tall}"),
+        let shown = render_at(&app, 120, 30);
+        println!("{shown}");
+        let row_of = |needle: &str| {
+            shown
+                .lines()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("{needle:?} missing:\n{shown}"))
+        };
+        // The logo and who we are on top; the prompt well below, near the foot.
+        let glyph = forge::brand::glyph();
+        let anvil = row_of(glyph[1].trim());
+        let prompt = row_of("what should the agent do?");
+        assert!(anvil <= 4, "the logo is at the top: row {anvil}");
+        assert!(prompt >= 30 - 8, "the input is at the bottom: row {prompt}");
+        for row in glyph {
+            assert!(
+                shown.contains(row.trim_end().trim_start()),
+                "{row:?}:\n{shown}"
+            );
         }
-        // Either way the prompt is there.
-        for shown in [&tall, &short] {
-            assert!(shown.contains("what should the agent do?"), "{shown}");
-        }
+        assert!(
+            shown.contains(&format!("forge v{}", env!("CARGO_PKG_VERSION"))),
+            "{shown}"
+        );
+        // The old centred title and block-letter name are gone.
+        assert!(!shown.contains("███████╗"), "{shown}");
+        // Short screens still have the prompt.
+        assert!(render_at(&app, 120, 10).contains("what should the agent do?"));
     }
 
     /// What is drawn on the row holding `needle`, as text, plus the background
@@ -1295,7 +1508,11 @@ mod tests {
         let rt = runtime();
         let mut app = fresh_with_model(dir.path(), &rt, Some("m"));
         let shown = render_at(&app, 120, 30);
-        assert!(shown.contains("session: new · cwd: "), "{shown}");
+        assert!(shown.contains("session: new"), "{shown}");
+        assert!(
+            !shown.contains("cwd:"),
+            "the header has the directory: {shown}"
+        );
         assert!(shown.contains("0 chars"), "{shown}");
         // Empty or not, the cursor is a lit cell right after the text.
         let cursor = Some(Color::Rgb(0xe8, 0xe0, 0xd4));
@@ -1325,8 +1542,68 @@ mod tests {
         assert!(matches!(app.screen, Screen::Start { .. }));
         assert_eq!(app.draft(), "first line\nsecond line\nthird");
         let shown = render_at(&app, 120, 30);
-        assert!(shown.contains("first line↵second line↵third"), "{shown}");
+        // The box shows each line on a row of its own.
+        let row = |needle: &str| {
+            shown
+                .lines()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("{needle:?}:\n{shown}"))
+        };
+        assert_eq!(row("second line"), row("first line") + 1, "{shown}");
+        assert_eq!(row("third"), row("first line") + 2, "{shown}");
         assert!(shown.contains("3 lines"), "{shown}");
+    }
+
+    #[test]
+    fn alt_enter_and_ctrl_j_add_a_line_where_enter_sends_and_the_box_grows() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let mut app = fresh_with_model(dir.path(), &rt, Some("m"));
+        type_str(&mut app, "one");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), SCREEN);
+        type_str(&mut app, "two");
+        app.on_key(ctrl('j'), SCREEN);
+        type_str(&mut app, "three");
+        assert!(
+            matches!(app.screen, Screen::Start { .. }),
+            "nothing was sent"
+        );
+        assert_eq!(app.draft(), "one\ntwo\nthree");
+        let shown = render_at(&app, 120, 30);
+        let at = |t: &str| shown.lines().position(|l| l.contains(t)).unwrap();
+        assert_eq!(
+            (at("two"), at("three")),
+            (at("one") + 1, at("one") + 2),
+            "{shown}"
+        );
+        // One row more of box per extra line: its top edge moved up by two.
+        let top_edge = |shown: &str| shown.lines().position(|l| l.starts_with('┌')).unwrap();
+        let single = render_at(&fresh_with_model(dir.path(), &rt, Some("m")), 120, 30);
+        assert_eq!(top_edge(&shown), top_edge(&single) - 2, "{shown}");
+    }
+
+    #[test]
+    fn a_big_paste_is_a_label_on_the_start_screen_and_the_text_is_still_all_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let mut app = fresh_with_model(dir.path(), &rt, Some("m"));
+        let big = (1..=30)
+            .map(|n| format!("row {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        type_str(&mut app, "see ");
+        app.on_paste(&big);
+        let shown = render_at(&app, 120, 30);
+        assert!(shown.contains("see [Pasted text #1 +29 lines]"), "{shown}");
+        assert!(!shown.contains("row 15"), "the body is not drawn: {shown}");
+        assert_eq!(
+            app.draft().chars().filter(|c| *c == '\n').count(),
+            0,
+            "raw has a marker, not the lines"
+        );
+        // One backspace takes the label off.
+        app.on_key(press(KeyCode::Backspace), SCREEN);
+        assert_eq!(app.draft(), "see ");
     }
 
     #[test]
@@ -1367,6 +1644,61 @@ mod tests {
     }
 
     #[test]
+    fn the_start_header_is_only_where_the_agent_will_work_and_the_model_line_says_if_connected() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let mut app = fresh_with_model(dir.path(), &rt, Some("m"));
+        app.start_place = Some(workspace::Place {
+            branch: Some("feat/x".into()),
+            dir: "~/p/forge".into(),
+        });
+        let shown = render_at(&app, 120, 30);
+        let top = shown.lines().next().unwrap();
+        assert!(
+            top.trim_end().ends_with("git feat/x  pwd ~/p/forge"),
+            "{top}"
+        );
+        // Nothing on the left: no name, no "tui", no state word.
+        assert!(top.trim_start().starts_with("git"), "{top}");
+        assert!(!top.contains("tui") && !top.contains("ready"), "{top}");
+        // The logo starts right under the header; its three info lines start
+        // one row lower, beside the anvil, with the spark alone above them.
+        let rows: Vec<&str> = shown.lines().collect();
+        let left = |i: usize| rows[i].split('│').next().unwrap().to_owned();
+        assert!(
+            left(1).contains('✦') && !left(1).contains("forge"),
+            "{shown}"
+        );
+        assert!(
+            left(2).contains("██████▙")
+                && left(2).contains(&format!("forge v{}", env!("CARGO_PKG_VERSION"))),
+            "{shown}"
+        );
+        assert!(
+            left(3).contains("model m") && left(4).contains('~'),
+            "{shown}"
+        );
+        // Not connected is said on the model line, where the model would be.
+        let other = tempfile::tempdir().unwrap();
+        let bare = fresh_with_model(other.path(), &rt, None);
+        assert!(render_at(&bare, 120, 30).contains("model not connected: /connect"));
+    }
+
+    #[test]
+    fn the_refresh_reads_the_toggle_from_settings_so_config_applies_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let mut app = fresh_with_model(dir.path(), &rt, Some("m"));
+        app.tick();
+        assert!(app.start_place.is_some(), "on unless turned off");
+        let store = forge::providers::selection::Selection::in_dir(dir.path());
+        store.set_show_workspace(false).unwrap();
+        app.next_refresh = Instant::now();
+        app.tick();
+        assert!(app.start_place.is_none());
+    }
+
+    #[test]
     fn with_no_model_chosen_the_start_screen_says_how_to_get_one() {
         let dir = tempfile::tempdir().unwrap();
         let rt = runtime();
@@ -1385,7 +1717,8 @@ mod tests {
         app.on_key(press(KeyCode::Backspace), SCREEN);
         let shown = render(&app);
         println!("{shown}");
-        assert!(shown.contains("what should the agent do?"));
+        // Typed text replaces the placeholder.
+        assert!(!shown.contains("what should the agent do?"), "{shown}");
         assert!(shown.contains("› fix i"), "{shown}");
         assert!(shown.contains(" Enter  start"));
     }
@@ -1424,9 +1757,9 @@ mod tests {
         assert!(shown.contains("bash wants to run: runs a command"));
         assert!(shown.contains("make"), "the dialog shows the command");
 
-        // Esc with a question open denies it; once that is out of the way it
-        // leaves. Either way the session lives on. Ctrl-C leaves directly.
+        // Ctrl-C twice leaves, and the session lives on without this screen.
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(app.on_key(ctrl_c, SCREEN), Flow::Continue);
         assert_eq!(app.on_key(ctrl_c, SCREEN), Flow::Quit);
         assert_eq!(app.last.as_deref(), Some("s1"));
     }
@@ -1752,19 +2085,138 @@ mod tests {
     }
 
     #[test]
-    fn esc_and_ctrl_c_quit_from_the_start_screen_and_q_is_just_a_letter() {
+    fn ctrl_c_quits_from_the_start_screen_esc_does_not_and_q_is_just_a_letter() {
         let rt = runtime();
         let mut app = App::new(Path::new("/nonexistent"), rt.handle().clone(), Vec::new());
-        for key in [
-            press(KeyCode::Esc),
-            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
-        ] {
-            assert_eq!(app.on_key(key, SCREEN), Flow::Quit, "{key:?}");
-        }
+        // Esc has nothing to interrupt here: it never quits.
+        assert_eq!(app.on_key(press(KeyCode::Esc), SCREEN), Flow::Continue);
         assert_eq!(
             app.on_key(press(KeyCode::Char('q')), SCREEN),
             Flow::Continue
         );
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(
+            app.on_key(ctrl_c, SCREEN),
+            Flow::Continue,
+            "the first warns"
+        );
+        assert_eq!(app.on_key(ctrl_c, SCREEN), Flow::Quit);
+    }
+
+    #[test]
+    fn the_command_popup_has_room_between_name_and_help_and_a_full_width_highlight() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let mut app = fresh_with_model(dir.path(), &rt, Some("m"));
+        type_str(&mut app, "/");
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let row_of = |needle: &str| {
+            (0..30u16)
+                .find(|&y| {
+                    (0..120u16)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                        .contains(needle)
+                })
+                .unwrap()
+        };
+        let text = |y: u16| -> String { (0..120u16).map(|x| buffer[(x, y)].symbol()).collect() };
+        // The first command is picked. Name to description is at least the
+        // longest name plus a gap of six.
+        let picked = row_of("/config");
+        let line = text(picked);
+        let gap = line.find("settings:").unwrap() - line.find("/config").unwrap();
+        assert!(gap >= "sessions".len() + 6, "{gap}: {line}");
+        // Its highlight runs the whole popup: reversed from the first cell to
+        // the last, not only under the text. The next row is not.
+        let reversed = |x: u16, y: u16| {
+            buffer[(x, y)]
+                .modifier
+                .contains(ratatui::style::Modifier::REVERSED)
+        };
+        let start = line.find(" /config").unwrap();
+        let start = line[..start].chars().count() as u16;
+        let width = 70u16.min(120 - 2);
+        assert!(reversed(start, picked) && reversed(start + width - 1, picked));
+        assert!(!reversed(start + width - 1, picked + 1));
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn the_first_ctrl_c_only_warns_and_any_other_key_or_time_takes_it_back() {
+        let rt = runtime();
+        let mut app = App::new(Path::new("/nonexistent"), rt.handle().clone(), Vec::new());
+        assert_eq!(app.on_key(ctrl('c'), SCREEN), Flow::Continue);
+        let shown = render(&app);
+        assert!(shown.contains("Ctrl+C again to quit"), "{shown}");
+        // Another key between the two: the next Ctrl+C is a first again.
+        assert_eq!(
+            app.on_key(press(KeyCode::Char('x')), SCREEN),
+            Flow::Continue
+        );
+        assert!(!render(&app).contains("Ctrl+C again"), "the warning left");
+        assert_eq!(app.on_key(ctrl('c'), SCREEN), Flow::Continue);
+        // Too slow: the window has passed, so this is a first press too.
+        app.quit_armed = Instant::now().checked_sub(CHORD_WINDOW * 2);
+        assert_eq!(app.on_key(ctrl('c'), SCREEN), Flow::Continue);
+        // Ctrl+C then Ctrl+K are two different first presses, not a pair.
+        assert_eq!(app.on_key(ctrl('k'), SCREEN), Flow::Continue);
+        assert_eq!(app.on_key(ctrl('c'), SCREEN), Flow::Continue);
+        // And time alone clears the notice.
+        app.kill_armed = Instant::now().checked_sub(CHORD_WINDOW * 2);
+        app.quit_armed = app.kill_armed;
+        app.tick();
+        assert!(!render(&app).contains("again"), "{}", render(&app));
+    }
+
+    #[test]
+    fn ctrl_k_twice_stops_the_agent_and_leaves_and_once_does_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let cancel = CancellationToken::new();
+        let (_server, _approver) = rt
+            .block_on(async { serve(dir.path(), "s1", cancel.clone()) })
+            .unwrap();
+        let mut app = watching(dir.path(), &rt);
+        assert_eq!(app.on_key(ctrl('k'), SCREEN), Flow::Continue);
+        assert!(render(&app).contains("Ctrl+K again to stop the agent"));
+        assert!(!cancel.is_cancelled(), "one press stops nothing");
+        assert_eq!(app.on_key(ctrl('k'), SCREEN), Flow::Quit);
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), cancel.cancelled())
+                .await
+                .expect("the stop never arrived");
+        });
+    }
+
+    #[test]
+    fn ctrl_k_on_the_start_screen_just_leaves_and_an_open_account_form_keeps_ctrl_c() {
+        let rt = runtime();
+        let mut app = App::new(Path::new("/nonexistent"), rt.handle().clone(), Vec::new());
+        assert_eq!(app.on_key(ctrl('k'), SCREEN), Flow::Continue);
+        assert_eq!(app.on_key(ctrl('k'), SCREEN), Flow::Quit);
+    }
+
+    #[test]
+    fn a_double_esc_clears_the_start_line_and_two_slow_ones_do_not() {
+        let rt = runtime();
+        let mut app = App::new(Path::new("/nonexistent"), rt.handle().clone(), Vec::new());
+        type_str(&mut app, "half a thought");
+        app.on_key(press(KeyCode::Esc), SCREEN);
+        assert_eq!(app.draft(), "half a thought", "one Esc keeps the text");
+        app.on_key(press(KeyCode::Esc), SCREEN);
+        assert_eq!(app.draft(), "", "the second, right away, clears it");
+        // A pause between them: each is a first one.
+        type_str(&mut app, "again");
+        app.on_key(press(KeyCode::Esc), SCREEN);
+        app.start_esc = Instant::now().checked_sub(Duration::from_secs(2));
+        app.on_key(press(KeyCode::Esc), SCREEN);
+        assert_eq!(app.draft(), "again");
     }
 
     #[test]

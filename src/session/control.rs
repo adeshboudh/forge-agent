@@ -31,8 +31,12 @@ use crate::agent::inbox::Inbox;
 use crate::security::permissions::{ApprovalFuture, ApprovalRequest, Approver};
 
 /// A client sends one request and hangs up, so this bounds what a confused
-/// client can make us buffer.
-const MAX_REQUEST_BYTES: u64 = 64 * 1024;
+/// client can make us buffer. It is also the longest message a person can send
+/// a session: a prompt of 100,000 words is about 600 KB, and a full
+/// million-token context about 4 MB, so 16 MiB leaves room for both several
+/// times over. (It was 64 KiB, which silently dropped a long paste: the
+/// server read a cut-off line and skipped it as "not a request".)
+pub const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -303,6 +307,17 @@ async fn connect(dir: &Path, id: &str) -> Result<(Stream, PathBuf), SessionError
 
 async fn write_request(stream: &mut Stream, request: &Request) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(request).map_err(std::io::Error::other)?;
+    // Said here, loudly: the server would cut the line short and skip it.
+    if line.len() as u64 >= MAX_REQUEST_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "the message is {:.1} MB; a session takes at most {} MB at once",
+                line.len() as f64 / 1_000_000.0,
+                MAX_REQUEST_BYTES / (1024 * 1024)
+            ),
+        ));
+    }
     line.push(b'\n');
     stream.write_all(&line).await?;
     // Half-close: the server reads to the end of the line and answers.

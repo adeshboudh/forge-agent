@@ -156,6 +156,7 @@ fn a_usage_reading_from_before_a_prune_is_not_trusted() {
         error: None,
         duration_ms: 1,
         truncated: false,
+        site: None,
     };
     let call = |id: &str| EventPayload::ToolCall {
         id: id.into(),

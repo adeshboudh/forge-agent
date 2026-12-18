@@ -11,7 +11,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cmd {
@@ -138,8 +138,9 @@ pub fn draw_popup(
     selected: usize,
 ) {
     let rows = found.len().clamp(1, 8) as u16;
-    let height = (rows + 2).min(input.y.saturating_sub(within.y));
-    if height < 3 {
+    // Only the list: no frame and no title. The keys are in the footer.
+    let height = rows.min(input.y.saturating_sub(within.y));
+    if height < 1 {
         return;
     }
     let width = within.width.saturating_sub(2).min(70);
@@ -149,7 +150,8 @@ pub fn draw_popup(
         width,
         height,
     };
-    let pad = found.iter().map(|c| c.name.len()).max().unwrap_or(0) + 2;
+    // Room between the name and what it does: the longest name plus a gap.
+    let pad = found.iter().map(|c| c.name.len()).max().unwrap_or(0) + 6;
     let lines: Vec<Line> = if found.is_empty() {
         vec![Line::styled("no such command", Style::new().fg(DIM))]
     } else {
@@ -172,23 +174,23 @@ pub fn draw_popup(
                 } else {
                     (name, help)
                 };
+                let name_cell = format!(" /{:<w$}", c.name, w = pad - 1);
+                let help_cell = format!("{} ", c.help);
+                // The highlight is a band across the whole popup, not just
+                // under the text.
+                let fill = (area.width as usize)
+                    .saturating_sub(name_cell.chars().count() + help_cell.chars().count());
+                let fill = Span::styled(" ".repeat(fill), help);
                 Line::from(vec![
-                    Span::styled(format!(" /{:<w$}", c.name, w = pad - 1), name),
-                    Span::styled(format!(" {} ", c.help), help),
+                    Span::styled(name_cell, name),
+                    Span::styled(help_cell, help),
+                    fill,
                 ])
             })
             .collect()
     };
     frame.render_widget(Clear, area);
-    frame.render_widget(
-        Paragraph::new(lines).block(
-            Block::new()
-                .borders(Borders::ALL)
-                .border_style(Style::new().fg(AMBER))
-                .title(" commands · Tab complete · Enter run · Esc close "),
-        ),
-        area,
-    );
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 #[cfg(test)]

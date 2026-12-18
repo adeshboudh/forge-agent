@@ -110,6 +110,8 @@ async fn enter_reaches_the_session_that_is_waiting_as_an_allow() {
     assert_eq!(within(waiting).await.unwrap(), ApprovalChoice::Allow);
 
     // Ctrl-C leaves (there is no list to go back to), and the exit is clean.
+    // Twice: the first Ctrl-C only warns.
+    tty.send(&[0x03]);
     tty.send(&[0x03]);
     assert_eq!(tty.exit_code().await, 0);
 }
@@ -172,6 +174,8 @@ async fn a_message_typed_in_the_watch_pane_reaches_the_running_session() {
     assert_eq!(got, ["yes quit"]);
     tty.wait_for("queued").await;
 
+    // Twice: the first Ctrl-C only warns.
+    tty.send(&[0x03]);
     tty.send(&[0x03]);
     assert_eq!(tty.exit_code().await, 0);
 }
@@ -208,6 +212,8 @@ async fn the_watch_pane_shows_a_terminal_the_session_is_running() {
     tty.wait_for("Compiling").await;
     tty.wait_for("pty").await;
 
+    // Twice: the first Ctrl-C only warns.
+    tty.send(&[0x03]);
     tty.send(&[0x03]);
     assert_eq!(tty.exit_code().await, 0);
 }
@@ -267,6 +273,8 @@ async fn a_line_typed_in_the_pane_arrives_at_the_terminal() {
     // from the next key, or it reads as Alt+key), then Ctrl-C leaves.
     tty.send(b"\x1b");
     tokio::time::sleep(Duration::from_millis(300)).await;
+    // Twice: the first Ctrl-C only warns.
+    tty.send(&[0x03]);
     tty.send(&[0x03]);
     assert_eq!(tty.exit_code().await, 0);
 }
@@ -293,6 +301,8 @@ async fn a_typed_task_starts_the_agent_and_its_answer_shows() {
     tty.send(b"say the word\r");
     tty.wait_for("pineapple").await;
     // Ctrl-C leaves; the session already finished, and forge says how to get back.
+    // Twice: the first Ctrl-C only warns.
+    tty.send(&[0x03]);
     tty.send(&[0x03]);
     assert_eq!(tty.exit_code().await, 0);
 }
@@ -323,12 +333,64 @@ async fn a_pasted_line_break_stays_in_the_prompt_and_does_not_start_a_task() {
     // A paste as a terminal sends it: wrapped in the bracketed-paste markers,
     // which forge asks for. Without them the \r would be an Enter keypress.
     tty.send(b"\x1b[200~first\r\nsecond\x1b[201~");
-    tty.wait_for("first↵second").await;
+    tty.wait_for("2 lines").await;
     // Still the start screen, still asking, nothing started.
     let screen = tty.screen();
     assert!(screen.contains("what should the agent do?"), "{screen}");
+    // Twice: the first Ctrl-C only warns.
+    tty.send(&[0x03]);
     tty.send(&[0x03]);
     assert_eq!(tty.exit_code().await, 0);
     // And off again on the way out, so the shell is not left in that mode.
     assert!(tty.screen().contains("\x1b[?2004l"));
+}
+
+/// A task of about 100,000 words, pasted whole: past the old 8,000-character
+/// cap, past the socket's old 64 KiB, and past what one command-line argument
+/// can hold. It must reach the model unchanged.
+#[tokio::test]
+async fn a_pasted_task_of_a_hundred_thousand_words_reaches_the_agent_whole() {
+    let home = tempfile::tempdir().unwrap();
+    let body = json!({"choices": [{"finish_reason": "stop", "message": {
+        "role": "assistant", "content": "pineapple done"}}]});
+    let mock = support::serve(vec![(200, body.to_string())]).await;
+    let long = "alpha beta gamma delta\n".repeat(25_000);
+    assert!(long.split_whitespace().count() >= 100_000);
+
+    let mut tty = Tty::forge(
+        home.path(),
+        &[
+            ("FORGE_BASE_URL", mock.url.as_str()),
+            ("MODEL_API_KEY", "k"),
+        ],
+        &["tui"],
+    );
+    tty.wait_for("agent").await;
+    let mut paste = b"\x1b[200~".to_vec();
+    paste.extend(long.replace('\n', "\r").as_bytes());
+    paste.extend(b"\x1b[201~");
+    tty.send(&paste);
+    tty.wait_for("25001").await; // the header line counts the lines pasted
+    tty.send(b"\r");
+    tty.wait_for("pineapple").await;
+
+    let sessions = home.path().join(".forge-agent/sessions");
+    let log = std::fs::read_dir(&sessions)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "jsonl"))
+        .expect("a session log");
+    let first = std::fs::read_to_string(log).unwrap();
+    let start: serde_json::Value = first
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|e| e["type"] == "run.start")
+        .unwrap();
+    // Trimmed at the ends, as a typed task is; nothing in the middle is lost.
+    assert_eq!(start["input"].as_str().unwrap(), long.trim());
+    // Twice: the first Ctrl-C only warns.
+    tty.send(&[0x03]);
+    tty.send(&[0x03]);
+    assert_eq!(tty.exit_code().await, 0);
 }

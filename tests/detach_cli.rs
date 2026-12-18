@@ -307,3 +307,94 @@ async fn a_session_that_fails_instantly_was_still_started() {
     eventually("the run to end", || has(home.path(), &id, "run.end")).await;
     assert!(ps(home.path()).await.contains("failed"));
 }
+
+/// What the session was asked, as its log recorded it.
+fn asked(home: &Path, id: &str) -> String {
+    log(home, id)
+        .iter()
+        .find(|e| e["type"] == "run.start")
+        .and_then(|e| e["input"].as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn a_prompt_too_long_for_a_command_line_comes_from_a_file_and_the_file_is_deleted() {
+    let home = tempfile::tempdir().unwrap();
+    let mock = support::serve(vec![answer("read it all")]).await;
+    // Over Linux's 128 KiB limit for one argument: this could not be an argument.
+    let long = "word ".repeat(60_000);
+    assert!(long.len() > 128 * 1024);
+    let file = home.path().join("p.txt");
+    std::fs::write(&file, &long).unwrap();
+
+    let mut command = forge(home.path(), &mock.url, true);
+    command.args(["--worker", "w1", "--prompt-file"]).arg(&file);
+    let done = output(command).await;
+    assert!(done.status.success(), "{}", text(&done.stderr));
+
+    assert_eq!(
+        asked(home.path(), "w1"),
+        long,
+        "the whole prompt, unchanged"
+    );
+    assert!(!file.exists(), "a private prompt is not left lying about");
+}
+
+#[tokio::test]
+async fn a_missing_prompt_file_is_an_error_naming_it() {
+    let home = tempfile::tempdir().unwrap();
+    let mut command = forge(home.path(), "http://127.0.0.1:1/v1", true);
+    command.args(["--worker", "w2", "--prompt-file", "/nonexistent/p.txt"]);
+    let done = output(command).await;
+    assert!(!done.status.success());
+    assert!(
+        text(&done.stderr).contains("/nonexistent/p.txt"),
+        "{}",
+        text(&done.stderr)
+    );
+}
+
+#[tokio::test]
+async fn a_task_that_starts_with_a_dash_is_the_task_not_a_flag() {
+    let home = tempfile::tempdir().unwrap();
+    let mock = support::serve(vec![answer("ok")]).await;
+    let mut command = forge(home.path(), &mock.url, true);
+    command.args(["--detach", "--", "--no-color is the flag to add"]);
+    let done = output(command).await;
+    assert!(done.status.success(), "{}", text(&done.stderr));
+    let id = text(&done.stdout).trim().to_owned();
+    eventually("the run to start", || has(home.path(), &id, "run.start")).await;
+    assert_eq!(asked(home.path(), &id), "--no-color is the flag to add");
+}
+
+/// What the TUI does when you answer a session whose run has ended: start a
+/// worker on the same log with `--resume <id>` and the message as its task.
+#[tokio::test]
+async fn a_finished_session_takes_a_second_message_as_a_new_run_in_the_same_log() {
+    let home = tempfile::tempdir().unwrap();
+    let mock = support::serve(vec![answer("first answer"), answer("second answer")]).await;
+    let id = detach(home.path(), &mock.url, "one").await;
+    eventually("the first run to end", || has(home.path(), &id, "run.end")).await;
+
+    let mut command = forge(home.path(), &mock.url, true);
+    command.args(["--detach", "--resume", &id, "two"]);
+    let done = output(command).await;
+    assert!(done.status.success(), "{}", text(&done.stderr));
+    assert_eq!(text(&done.stdout).trim(), id, "the same session");
+
+    eventually("the second run to end", || {
+        log(home.path(), &id)
+            .iter()
+            .filter(|e| e["type"] == "run.end")
+            .count()
+            == 2
+    })
+    .await;
+    let said: Vec<String> = log(home.path(), &id)
+        .iter()
+        .filter(|e| e["type"] == "user.message")
+        .map(|e| e["text"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(said, ["one", "two"]);
+}

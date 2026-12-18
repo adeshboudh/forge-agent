@@ -70,6 +70,22 @@ async fn edit_replaces_a_unique_match() {
 }
 
 #[tokio::test]
+async fn an_edit_reports_where_it_landed_for_the_log() {
+    let dir = fixture();
+    let outcome = edit(&dir, "a.txt", "three", "3").await;
+    let site = &outcome.metadata.as_ref().unwrap()["site"];
+    assert_eq!(site["line"], 4);
+    assert_eq!(site["before"], json!(["one", "two", "two"]));
+    // Nothing below it, so the key is absent from the log, not an empty list.
+    let typed: forge::agent::events::EditSite = serde_json::from_value(site.clone()).unwrap();
+    assert!(typed.after.is_empty());
+    assert!(!serde_json::to_string(&typed).unwrap().contains("after"));
+    // A refused edit has no site.
+    let refused = edit(&dir, "a.txt", "nowhere", "x").await;
+    assert!(!refused.ok && refused.metadata.is_none());
+}
+
+#[tokio::test]
 async fn edit_refuses_anything_ambiguous_and_leaves_the_file_alone() {
     let dir = fixture();
     for (old, new, needle) in [
@@ -161,4 +177,47 @@ async fn a_cancelled_call_changes_nothing() {
     let outcome = call(Arc::new(WriteFile), &dir, args, true).await;
     assert!(!outcome.ok);
     assert_eq!(read(&dir, "a.txt"), "one\ntwo\ntwo\nthree\n");
+}
+
+/// The whole path: the model asks for an edit, the tool runs, and the logged
+/// `tool.result` says where it landed. That is what the viewer reads.
+#[tokio::test]
+async fn the_logged_result_of_an_edit_says_where_it_landed() {
+    use forge::agent::events::EventPayload;
+    use forge::agent::runtime::{RunConfig, Runtime};
+    use forge::providers::fake::{FakeProvider, calls_tool, says};
+    use forge::security::permissions::PermissionMode;
+    use forge::session::{EventLog, MemoryLog};
+    use forge::tools::registry::ToolRegistry;
+
+    let dir = fixture();
+    let provider = Arc::new(FakeProvider::new(vec![
+        calls_tool(
+            "edit_file",
+            json!({"path": "a.txt", "old_text": "three", "new_text": "3"}),
+        ),
+        says("done"),
+    ]));
+    let mut registry = ToolRegistry::default();
+    registry.register(Arc::new(EditFile)).unwrap();
+    let mut config = RunConfig::new("fake-1", dir.path().into());
+    config.mode = PermissionMode::Full;
+    let runtime = Runtime::new(provider, Arc::new(registry), config);
+    let mut log = MemoryLog::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    runtime
+        .run("edit it", &mut log, tx, CancellationToken::new())
+        .await
+        .unwrap();
+    let site = log
+        .events()
+        .iter()
+        .find_map(|e| match &e.payload {
+            EventPayload::ToolResult { site, .. } => site.clone(),
+            _ => None,
+        })
+        .expect("the result carries a site");
+    assert_eq!(site.line, 4);
+    assert_eq!(site.before, ["one", "two", "two"]);
 }

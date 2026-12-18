@@ -71,6 +71,11 @@ pub struct PriceBook {
     /// either way: it reads as stale so the next refresh fills it in.
     #[serde(default)]
     deprecated: Option<BTreeSet<String>>,
+    /// `"provider/model"` -> context window in tokens (models.dev's
+    /// `limit.context`). Empty in a cache written before we kept it, which
+    /// reads as stale so the next refresh fills it in.
+    #[serde(default)]
+    windows: BTreeMap<String, u64>,
 }
 
 fn key(provider: &str, model: &str) -> String {
@@ -91,6 +96,7 @@ impl PriceBook {
         let all = all.as_object().ok_or("not a provider map")?;
         let mut prices = BTreeMap::new();
         let mut deprecated = BTreeSet::new();
+        let mut windows = BTreeMap::new();
         for provider in CATALOG {
             let Some(models) = all
                 .get(provider.id)
@@ -104,6 +110,15 @@ impl PriceBook {
                 // price left, and that is exactly when it must still be flagged.
                 if model.get("status").and_then(Value::as_str) == Some("deprecated") {
                     deprecated.insert(key(provider.id, id));
+                }
+                // Also before the price checks: a window is useful with no price.
+                if let Some(window) = model
+                    .get("limit")
+                    .and_then(|l| l.get("context"))
+                    .and_then(Value::as_u64)
+                    .filter(|w| *w > 0)
+                {
+                    windows.insert(key(provider.id, id), window);
                 }
                 let Some(cost) = model.get("cost") else {
                     continue;
@@ -131,6 +146,7 @@ impl PriceBook {
             fetched_at: now,
             prices,
             deprecated: Some(deprecated),
+            windows,
         })
     }
 
@@ -143,8 +159,16 @@ impl PriceBook {
         self.prices.get(&key(provider, model)).copied()
     }
 
+    /// The model's context window in tokens, if models.dev lists one. `None`
+    /// is "not listed", which is not a guess at any size.
+    pub fn window(&self, provider: &str, model: &str) -> Option<u64> {
+        self.windows.get(&key(provider, model)).copied()
+    }
+
     pub fn is_stale(&self, now: u64) -> bool {
-        self.deprecated.is_none() || now.saturating_sub(self.fetched_at) > MAX_AGE_SECS
+        self.deprecated.is_none()
+            || self.windows.is_empty()
+            || now.saturating_sub(self.fetched_at) > MAX_AGE_SECS
     }
 
     /// True only when models.dev says so. A model it does not list at all is
@@ -160,6 +184,11 @@ impl PriceBook {
     /// not (and for tests).
     pub fn insert(&mut self, provider: &str, model: &str, price: Price) {
         self.prices.insert(key(provider, model), price);
+    }
+
+    /// Add or replace one window, like `insert` for prices.
+    pub fn insert_window(&mut self, provider: &str, model: &str, tokens: u64) {
+        self.windows.insert(key(provider, model), tokens);
     }
 
     pub fn len(&self) -> usize {
@@ -226,6 +255,8 @@ mod tests {
         "half": {"cost": {"input": 1.0}},
         "old-no-price": {"status": "deprecated"},
         "old-priced": {"status": "deprecated", "cost": {"input": 1, "output": 2}},
+        "big": {"limit": {"context": 1000000, "output": 8000}},
+        "zero": {"limit": {"context": 0}},
         "new-beta": {"status": "beta"}
       }},
       "openai": {"models": {"gpt-x": {"cost": {"input": 2, "output": 10}}}},
@@ -247,6 +278,20 @@ mod tests {
         );
         assert!(b.get("somebody-else", "m").is_none());
         assert_eq!(b.get("openai", "gpt-x").unwrap().output, 10.0);
+    }
+
+    #[test]
+    fn a_context_window_is_what_models_dev_lists_even_with_no_price() {
+        let b = book();
+        assert_eq!(b.window("meta", "big"), Some(1_000_000));
+        assert_eq!(b.window("meta", "zero"), None, "zero is not a window");
+        assert_eq!(b.window("meta", "no-price"), None, "not listed: no guess");
+        assert_eq!(b.window("openai", "big"), None, "keyed per provider");
+        // A cache from before windows were kept is stale, so it gets refilled.
+        let old: PriceBook =
+            serde_json::from_str(r#"{"fetched_at": 1000, "prices": {}, "deprecated": []}"#)
+                .unwrap();
+        assert!(old.is_stale(1001));
     }
 
     #[test]

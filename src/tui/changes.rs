@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 
+use forge::agent::events::EditSite;
 use serde_json::Value;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -25,15 +26,17 @@ pub struct Line {
     pub text: String,
 }
 
-/// One edit. NAIVE: a hunk is a whole `edit_file` call, not a git-style hunk
-/// with line numbers and file context. The log does not say where in the file
-/// the text was, and reading the file now would show a later state. Real hunks
-/// need the file as it was when the edit ran (a checkpoint taken by the tool),
-/// which is a change to the tool layer and is not built.
+/// One edit: a whole `edit_file` call, not a git-style hunk (an edit that
+/// changes two far-apart lines is one hunk with the lines between them as
+/// unchanged). Where it landed comes from the log (`site`), recorded by the
+/// tool as it ran, because reading the file now would show a later state. An
+/// edit with no site (a log from before it was recorded, a `write_file`, an
+/// edit still waiting on approval) is shown without line numbers.
 #[derive(Clone, Debug)]
 pub struct Hunk {
     pub title: String,
     pub lines: Vec<Line>,
+    pub site: Option<EditSite>,
 }
 
 impl Hunk {
@@ -87,6 +90,7 @@ impl Changes {
                 Hunk {
                     title: "edit".into(),
                     lines: diff_lines(old, new),
+                    site: None,
                 }
             }
             ("write_file", Some(_)) => {
@@ -104,6 +108,7 @@ impl Changes {
                             text: t.to_owned(),
                         })
                         .collect(),
+                    site: None,
                 }
             }
             _ => return,
@@ -114,8 +119,14 @@ impl Changes {
 
     /// A `tool.result`. Only a call that succeeded changed anything; returns
     /// its (added, removed) line counts when it did.
-    pub fn finished(&mut self, id: &str, ok: bool) -> Option<(usize, usize)> {
-        let (path, hunk) = self.inflight.remove(id)?;
+    pub fn finished(
+        &mut self,
+        id: &str,
+        ok: bool,
+        site: Option<&EditSite>,
+    ) -> Option<(usize, usize)> {
+        let (path, mut hunk) = self.inflight.remove(id)?;
+        hunk.site = site.cloned();
         if !ok {
             return None;
         }
@@ -238,12 +249,12 @@ mod tests {
         c.called("1", "edit_file", &args);
         assert!(c.files().is_empty(), "asked for is not done");
         assert!(c.pending("1").is_some());
-        c.finished("1", false);
+        c.finished("1", false, None);
         assert!(c.files().is_empty(), "a failed edit changed nothing");
         assert!(c.pending("1").is_none());
 
         c.called("2", "edit_file", &args);
-        c.finished("2", true);
+        c.finished("2", true, None);
         assert_eq!(c.files().len(), 1);
         assert_eq!(c.files()[0].counts(), (1, 1));
     }
@@ -257,7 +268,7 @@ mod tests {
                 "edit_file",
                 &json!({"path": "a.rs", "old_text": "x", "new_text": new}),
             );
-            c.finished(id, true);
+            c.finished(id, true, None);
         }
         assert_eq!(c.files().len(), 1);
         assert_eq!(c.files()[0].hunks.len(), 2);
@@ -272,10 +283,10 @@ mod tests {
             "write_file",
             &json!({"path": "n.rs", "content": "a\nb\nc\n"}),
         );
-        c.finished("1", true);
+        c.finished("1", true, None);
         assert_eq!(c.files()[0].counts(), (3, 0));
         c.called("2", "bash", &json!({"command": "ls"}));
-        c.finished("2", true);
+        c.finished("2", true, None);
         assert_eq!(c.files().len(), 1);
     }
 

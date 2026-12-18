@@ -64,6 +64,20 @@ pub enum ApprovalChoice {
     Deny,
 }
 
+/// Where an edit landed, as the file was just before it ran. Numbers in a
+/// later edit of the same file are relative to the file as it was then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditSite {
+    /// The line (counting from 1) the replaced text starts on.
+    pub line: u64,
+    /// Up to three whole lines just above it, nearest last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<String>,
+    /// Up to three whole lines just below the replaced text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum EventPayload {
@@ -160,6 +174,12 @@ pub enum EventPayload {
         duration_ms: u64,
         /// Output hit the size limit and was cut.
         truncated: bool,
+        /// For a successful `edit_file`: where in the file it landed, so a
+        /// viewer can show real line numbers and context without reading the
+        /// file (which by then may have changed again). Absent for every other
+        /// tool, and in logs written before it existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        site: Option<EditSite>,
     },
 
     #[serde(rename = "approval.required")]
