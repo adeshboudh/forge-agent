@@ -28,10 +28,11 @@ use forge::agent::events::StopReason;
 use forge::agent::instructions;
 use forge::agent::runtime::{RunConfig, Runtime};
 use forge::providers::catalog::{ProviderInfo, find};
-use forge::providers::credentials::{Credentials, Resolved, resolve_key};
+use forge::providers::credentials::{Resolved, resolve_key};
 use forge::providers::openai_compatible::OpenAiCompatible;
 use forge::providers::selection::Selection;
 use forge::providers::switchboard::Switchboard;
+use forge::providers::vault::Vault;
 use forge::security::permissions::{Approver, PermissionMode};
 use forge::session::control::{self, Request};
 use forge::session::list::list;
@@ -253,6 +254,24 @@ async fn main() -> ExitCode {
     }
 }
 
+/// First run after keys moved to the OS secret store: carry the old plaintext
+/// file's keys over and delete it. Says what it did; on failure the file is
+/// left whole and the person is told how to keep using it.
+fn move_old_keys(vault: &Vault) {
+    use forge::providers::vault::Migration;
+    match vault.migrate_legacy_file() {
+        Ok(Migration::Nothing) => {}
+        Ok(Migration::Moved(names)) => eprintln!(
+            "forge: moved your stored keys ({}) into the secret store and deleted credentials.json",
+            names.join(", ")
+        ),
+        Err(why) => eprintln!(
+            "forge: could not move credentials.json into the secret store: {why}. \
+             It is untouched; to keep using the file, set FORGE_SECRET_STORE=file"
+        ),
+    }
+}
+
 /// Which provider, key and model this process starts with.
 struct Startup {
     provider: &'static ProviderInfo,
@@ -279,12 +298,15 @@ fn startup() -> Result<Startup, String> {
     let provider = find(id).ok_or_else(|| {
         format!("the selected provider {id:?} is not one this forge knows; run /connect again")
     })?;
-    let resolved = resolve_key(
-        provider,
-        |name| env::var(name).ok(),
-        &Credentials::in_dir(&dir),
-    )
-    .map_err(|e| e.to_string())?;
+    let env_var = |name: &str| env::var(name).ok();
+    let vault = Vault::open(&dir, &env_var);
+    move_old_keys(&vault);
+    // A secret store that cannot be reached is a warning, not the end: the
+    // chat still opens, and the environment variable or /connect can supply a key.
+    let resolved = resolve_key(provider, env_var, &vault).unwrap_or_else(|why| {
+        eprintln!("forge: cannot read the stored key: {why}");
+        Resolved::Missing
+    });
     let needs_key = matches!(resolved, Resolved::Missing);
     let key = match resolved {
         Resolved::Key(key, _) => Some(key.expose().to_owned()),
@@ -541,6 +563,8 @@ async fn tui(worker: Vec<String>, prompt: Option<String>, session: Option<String
     // about the user. `FORGE_PRICES_URL` points it elsewhere, or "off".
     if let Some(home) = forge::platform::home_dir() {
         let dir = home.join(".forge-agent");
+        // `forge tui` is often the first thing run after an update.
+        move_old_keys(&Vault::open(&dir, &|name| env::var(name).ok()));
         let url = env::var("FORGE_PRICES_URL")
             .unwrap_or_else(|_| forge::providers::pricing::SOURCE.to_owned());
         tokio::spawn(async move {

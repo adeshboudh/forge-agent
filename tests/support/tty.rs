@@ -33,6 +33,7 @@ impl Tty {
         command.cwd(home);
         command.env_clear();
         command.env("HOME", home);
+        command.env("FORGE_SECRET_STORE", "file");
         command.env("PATH", std::env::var_os("PATH").unwrap_or_default());
         command.env("TERM", "xterm");
         // Tests must not reach the network for the price list.

@@ -32,6 +32,11 @@ const VERSION: u32 = 1;
 pub struct Secret(String);
 
 impl Secret {
+    /// For the store implementations only; a key arrives here already cleaned.
+    pub(crate) fn new(key: String) -> Self {
+        Self(key)
+    }
+
     pub fn expose(&self) -> &str {
         &self.0
     }
@@ -190,7 +195,7 @@ pub enum Resolved {
 pub fn resolve_key(
     provider: &ProviderInfo,
     env: impl Fn(&str) -> Option<String>,
-    store: &Credentials,
+    store: &dyn super::secret_store::SecretStore,
 ) -> Result<Resolved, CredentialError> {
     let Some(var) = provider.key_env else {
         return Ok(Resolved::NoKeyNeeded);

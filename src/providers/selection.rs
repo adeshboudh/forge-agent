@@ -229,6 +229,17 @@ impl Selection {
         self.write(STATE, &state)
     }
 
+    /// Forget these models for one provider: they stopped being offered.
+    /// The selected model is left alone, so a running setup is not changed
+    /// behind the user's back.
+    pub fn unverify(&self, provider: &str, models: &[String]) -> Result<(), SelectionError> {
+        let mut state = self.state()?;
+        if let Some(list) = state.verified.get_mut(provider) {
+            list.retain(|m| !models.contains(m));
+        }
+        self.write(STATE, &state)
+    }
+
     /// A provider was disconnected: forget what was proven about it, and stop
     /// selecting it. Whatever was selected for another provider stays.
     pub fn forget(&self, provider: &str) -> Result<(), SelectionError> {

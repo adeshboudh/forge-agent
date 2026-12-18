@@ -85,6 +85,23 @@ struct Row {
     tail: String,
     /// When `mark` last changed, so a fresh result can fade into its colour.
     since: Instant,
+    /// For a tool call: its parts, so the line can lay them out in columns.
+    call: Option<Call>,
+    /// The person allowed this call when asked. Shown beside the result.
+    allowed: bool,
+    /// The last lines a command printed, drawn as a block under its row.
+    out: Vec<String>,
+    /// How many earlier lines were left out of `out`.
+    out_more: usize,
+}
+
+/// A tool call split into what the line draws separately.
+#[derive(Debug)]
+struct Call {
+    tool: String,
+    target: String,
+    /// A file path is drawn in the link colour, a command or pattern is not.
+    is_path: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,10 +372,16 @@ impl Watch {
                     &format!("▸ {} {}", one_line(tool, 40), target(args)),
                 );
                 let last = self.rows.len() - 1;
+                let (shown, is_path) = target_kind(args);
+                self.rows[last].call = Some(Call {
+                    tool: one_line(tool, 40),
+                    target: shown,
+                    is_path,
+                });
                 self.rows[last].mark = Mark::Running;
                 self.call_rows.insert(id.clone(), last);
             }
-            EventPayload::ToolResult { id, ok, .. } => {
+            EventPayload::ToolResult { id, ok, output, .. } => {
                 if let Some((call, items)) = self.todo_call.take() {
                     if &call == id {
                         if *ok {
@@ -382,9 +405,30 @@ impl Watch {
                     let row = &mut self.rows[i];
                     row.mark = Mark::Done(*ok);
                     row.since = Instant::now();
-                    if let (true, Some((a, d))) = (ok, counts) {
-                        row.tail = format!("+{a} −{d}");
+                    // What came back, in a few words: an edit's own counts if
+                    // it made a change, else a count read from the output.
+                    let found = match (ok, counts) {
+                        (true, Some((a, d))) => Some(format!("+{a} −{d}")),
+                        (true, None) => row
+                            .call
+                            .as_ref()
+                            .and_then(|c| summary(&c.tool, output.as_deref())),
+                        (false, _) => None,
+                    };
+                    if let (true, Some(call), Some(text)) = (*ok, &row.call, output.as_deref())
+                        && call.tool == "bash"
+                    {
+                        (row.out, row.out_more) = command_tail(text);
                     }
+                    let said = ok
+                        .then_some(row.allowed)
+                        .filter(|a| *a)
+                        .map(|_| "allowed by you");
+                    row.tail = [said.map(str::to_owned), found]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" · ");
                 }
                 // A failure still says why, below its line.
                 if !ok {
@@ -415,6 +459,11 @@ impl Watch {
             }
             EventPayload::ApprovalDecision { id, decision, .. } => {
                 self.asking.retain(|q| &q.id != id);
+                if *decision == ApprovalChoice::Allow
+                    && let Some(&i) = self.call_rows.get(id)
+                {
+                    self.rows[i].allowed = true;
+                }
                 if *decision == ApprovalChoice::Deny {
                     self.denied += 1;
                     if let Some(&i) = self.call_rows.get(id) {
@@ -457,6 +506,10 @@ impl Watch {
                 mark: Mark::None,
                 tail: String::new(),
                 since: Instant::now(),
+                call: None,
+                allowed: false,
+                out: Vec::new(),
+                out_more: 0,
             });
             // Someone reading old rows must not have them move as new ones arrive.
             if self.back > 0 {
@@ -898,9 +951,99 @@ fn shimmer(text: &str, tick: u64) -> Vec<Span<'static>> {
         .collect()
 }
 
-/// A tool call as one dim line: `▸ tool target`, then a spinner while it
-/// runs, then a mark that starts bright and settles into green or red.
-fn tool_line(row: &Row, width: usize, tick: u64) -> Line<'static> {
+/// How many of a command's last lines are kept for its block.
+const OUT_LINES: usize = 6;
+
+/// The raised ground of a command's output block (the design's surface-container).
+const OUT_BG: Color = Color::Rgb(0x1c, 0x18, 0x15);
+
+/// A command's output without the `exit code N` line the tool puts first, cut
+/// to its last `OUT_LINES` lines, and how many came before them. Blank edges
+/// are dropped: a command that prints nothing has no block.
+/// NAIVE: only a finished command, whole. A running one shows no output until
+/// it ends; streaming it needs the deltas the log does not carry yet.
+fn command_tail(output: &str) -> (Vec<String>, usize) {
+    let body = output.split_once('\n').map_or("", |(_, rest)| rest);
+    let lines: Vec<&str> = body.lines().map(str::trim_end).collect();
+    let first = lines.iter().position(|l| !l.is_empty());
+    let last = lines.iter().rposition(|l| !l.is_empty());
+    let (Some(first), Some(last)) = (first, last) else {
+        return (Vec::new(), 0);
+    };
+    let lines = &lines[first..=last];
+    let skip = lines.len().saturating_sub(OUT_LINES);
+    (
+        lines[skip..].iter().map(|l| one_line(l, 400)).collect(),
+        skip,
+    )
+}
+
+/// One line of the block. A trailing `ok` is green and a `FAILED` red, as in
+/// `cargo test`'s output in the design; everything else is plain.
+fn output_line(prefix: &str, text: &str, width: usize) -> Line<'static> {
+    let room = width.saturating_sub(prefix.chars().count()).max(1);
+    let shown: String = text.chars().take(room).collect();
+    let pad = " ".repeat(room.saturating_sub(shown.chars().count()));
+    let base = Style::new().bg(OUT_BG).fg(DIM);
+    let mut spans = vec![Span::styled(prefix.to_owned(), Style::new().fg(FAINT))];
+    let tint = |word: &str| match word {
+        "ok" => Some(GREEN),
+        "FAILED" | "failed" => Some(RED),
+        _ => None,
+    };
+    match shown.rsplit_once(' ').or(Some(("", shown.as_str()))) {
+        Some((head, word)) if tint(word).is_some() => {
+            let head = if head.is_empty() {
+                String::new()
+            } else {
+                format!("{head} ")
+            };
+            spans.push(Span::styled(head, base));
+            spans.push(Span::styled(
+                word.to_owned(),
+                base.fg(tint(word).unwrap_or(DIM))
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        _ => spans.push(Span::styled(shown, base)),
+    }
+    spans.push(Span::styled(pad, base));
+    Line::from(spans)
+}
+
+/// The block under a command's row, top to bottom. Under a call that is not
+/// last in its tree the tree's line carries on beside it.
+fn output_block(row: &Row, last: bool, width: usize) -> Vec<Line<'static>> {
+    if row.out.is_empty() {
+        return Vec::new();
+    }
+    let prefix = if last { "   " } else { "│  " };
+    let mut lines = Vec::new();
+    if row.out_more > 0 {
+        lines.push(output_line(
+            prefix,
+            &format!("… {} earlier lines", row.out_more),
+            width,
+        ));
+    }
+    lines.extend(row.out.iter().map(|l| output_line(prefix, l, width)));
+    lines
+}
+
+/// The tool-name column. `list_directory` is 14, so it runs past; the rest line up.
+const NAME_WIDTH: usize = 12;
+
+/// A tool call as one line of columns, after the design (watching session):
+///
+/// ```text
+/// ├─ ▸ grep        session_table                      ✓ 4 matches
+/// ╰─ ▸ read_file   src/render.rs                     ✓ 212 lines
+/// ```
+///
+/// The tree glyph shows which calls came from one message. A spinner stands in
+/// for the mark while it runs; the mark then starts bright and settles into
+/// green or red. What came back is right-aligned, so results line up in a column.
+fn tool_line(row: &Row, last: bool, width: usize, tick: u64) -> Line<'static> {
     let (mark, color) = match row.mark {
         Mark::Running => (spinner(tick).to_owned(), AMBER),
         Mark::Done(true) => ("✓".to_owned(), GREEN),
@@ -913,32 +1056,50 @@ fn tool_line(row: &Row, width: usize, tick: u64) -> Line<'static> {
         Mark::Done(_) => lerp(flash, color, settled),
         _ => color,
     };
-    // Leave room for the mark and what came back.
-    let tail = if row.tail.is_empty() {
-        String::new()
+    let failed = row.mark == Mark::Done(false);
+    let (tool, target, is_path) = match &row.call {
+        Some(c) => (c.tool.as_str(), c.target.as_str(), c.is_path),
+        None => (row.text.as_str(), "", false),
+    };
+    let glyph = if last { "╰─ ▸ " } else { "├─ ▸ " };
+    let name = format!("{tool:<NAME_WIDTH$} ");
+    let right = if row.tail.is_empty() {
+        mark.clone()
     } else {
-        format!(" {}", row.tail)
+        format!("{mark} {}", row.tail)
     };
-    let room = width.saturating_sub(mark.chars().count() + 1 + tail.chars().count());
-    let text: String = row.text.chars().take(room).collect();
-    // A failed step's whole line warms toward red; a good one stays dim.
-    let text_color = match row.mark {
-        Mark::Done(false) => lerp(DIM, RED, 0.45),
-        _ => DIM,
+    let left_used = glyph.chars().count() + name.chars().count();
+    // Never let the target crowd out the result.
+    let room = width
+        .saturating_sub(left_used + right.chars().count() + 1)
+        .max(1);
+    let shown: String = target.chars().take(room).collect();
+    let gap = width
+        .saturating_sub(left_used + shown.chars().count() + right.chars().count())
+        .max(1);
+    let name_color = if failed { lerp(DIM, RED, 0.45) } else { DIM };
+    let target_color = if failed {
+        lerp(DIM, RED, 0.45)
+    } else if is_path {
+        BLUE
+    } else {
+        Color::Reset
     };
-    Line::from(vec![
-        Span::styled(text, Style::new().fg(text_color)),
-        Span::raw(" "),
+    let tail_color = if failed { RED } else { GREEN };
+    let mut spans = vec![
+        Span::styled(glyph, Style::new().fg(FAINT)),
+        Span::styled(name, Style::new().fg(name_color)),
+        Span::styled(shown, Style::new().fg(target_color)),
+        Span::raw(" ".repeat(gap)),
         Span::styled(mark, Style::new().fg(color)),
-        Span::styled(
-            tail,
-            Style::new().fg(if row.mark == Mark::Done(false) {
-                RED
-            } else {
-                FAINT
-            }),
-        ),
-    ])
+    ];
+    if !row.tail.is_empty() {
+        spans.push(Span::styled(
+            format!(" {}", row.tail),
+            Style::new().fg(tail_color),
+        ));
+    }
+    Line::from(spans)
 }
 
 /// A page is half the screen's rows: a row is often more than one line, so
@@ -982,12 +1143,81 @@ fn tone_style(tone: Tone) -> Style {
 
 /// One line of what a tool call is aimed at, from its arguments.
 fn target(args: &Value) -> String {
+    target_kind(args).0
+}
+
+/// The call's main argument, and whether it is a file path (drawn as a link).
+fn target_kind(args: &Value) -> (String, bool) {
     for key in ["path", "command", "pattern", "query", "name"] {
         if let Some(text) = args.get(key).and_then(Value::as_str) {
-            return one_line(text, 80);
+            return (one_line(text, 80), key == "path");
         }
     }
-    String::new()
+    (String::new(), false)
+}
+
+/// What a finished call found, in a few words (`4 matches`, `212 lines`).
+/// NAIVE: read from the text each tool writes for the model, so a change to a
+/// tool's wording changes this; a result with no recognisable shape says
+/// nothing rather than guess. The structured way is for the tool to return the
+/// count itself, which waits until a second screen needs it.
+fn summary(tool: &str, output: Option<&str>) -> Option<String> {
+    let text = output?;
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    match tool {
+        "grep" => {
+            if text.starts_with("No matches") {
+                return Some("no matches".into());
+            }
+            // "[showing 50 of 212 matches]" is the real total when cut.
+            if let Some(total) = text
+                .rsplit("[showing ")
+                .next()
+                .and_then(|t| t.split(" of ").nth(1))
+                .and_then(|t| t.split(' ').next())
+                .and_then(|t| t.parse::<usize>().ok())
+                && text.contains("[showing ")
+            {
+                return Some(plural(total, "match", "matches"));
+            }
+            let n = text
+                .lines()
+                .filter(|l| l.contains(": ") && l.contains(':'))
+                .count();
+            Some(plural(n, "match", "matches"))
+        }
+        "read_file" => {
+            // Rows are `<number>\t<text>`.
+            let n = text
+                .lines()
+                .filter(|l| {
+                    l.split('\t').next().is_some_and(|n| {
+                        !n.trim().is_empty() && n.trim().chars().all(|c| c.is_ascii_digit())
+                    }) && l.contains('\t')
+                })
+                .count();
+            (n > 0).then(|| plural(n, "line", "lines"))
+        }
+        "find_files" => {
+            if text.starts_with("No files") {
+                return Some("no files".into());
+            }
+            let n = text
+                .lines()
+                .filter(|l| !l.trim().is_empty() && !l.starts_with('['))
+                .count();
+            Some(plural(n, "file", "files"))
+        }
+        "list_directory" => {
+            let n = text
+                .lines()
+                .filter(|l| !l.trim().is_empty() && !l.starts_with('['))
+                .count();
+            Some(plural(n, "entry", "entries"))
+        }
+        _ => None,
+    }
 }
 
 /// The last `height` screen rows of the transcript, built from the end so a
@@ -996,9 +1226,13 @@ fn target(args: &Value) -> String {
 /// dim one-liners.
 fn tail(rows: &[Row], width: usize, height: usize, tick: u64) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
-    for row in rows.iter().rev() {
+    for (i, row) in rows.iter().enumerate().rev() {
         if row.mark != Mark::None {
-            out.push(tool_line(row, width, tick));
+            // The last call of a run of calls closes the tree.
+            let last = rows.get(i + 1).is_none_or(|next| next.mark == Mark::None);
+            // Built bottom-up like everything here, so the block goes first.
+            out.extend(output_block(row, last, width).into_iter().rev());
+            out.push(tool_line(row, last, width, tick));
             if out.len() >= height {
                 break;
             }
@@ -2631,6 +2865,220 @@ mod tests {
             }
         }
         None
+    }
+
+    fn run_tool(w: &mut Watch, id: &str, tool: &str, args: serde_json::Value, output: &str) {
+        w.apply(&EventPayload::ToolCall {
+            id: id.into(),
+            tool: tool.into(),
+            args,
+        });
+        w.apply(&EventPayload::ToolResult {
+            id: id.into(),
+            ok: true,
+            output: Some(output.into()),
+            error: None,
+            duration_ms: 1,
+            truncated: false,
+        });
+    }
+
+    #[test]
+    fn what_a_tool_found_is_said_in_a_few_words() {
+        assert_eq!(
+            summary("grep", Some("a.rs:3: x\nb.rs:9: y")).as_deref(),
+            Some("2 matches")
+        );
+        assert_eq!(
+            summary("grep", Some("a.rs:3: x")).as_deref(),
+            Some("1 match")
+        );
+        assert_eq!(
+            summary("grep", Some("No matches for \"zz\"")).as_deref(),
+            Some("no matches")
+        );
+        assert_eq!(
+            summary("grep", Some("a.rs:1: x\n\n[showing 1 of 212 matches]")).as_deref(),
+            Some("212 matches"),
+            "the real total, not what was shown"
+        );
+        assert_eq!(
+            summary("read_file", Some("  1\tfn a() {}\n  2\t}")).as_deref(),
+            Some("2 lines")
+        );
+        assert_eq!(
+            summary("find_files", Some("a\nb\nc")).as_deref(),
+            Some("3 files")
+        );
+        // Nothing recognisable is nothing said, not a guess.
+        assert_eq!(summary("bash", Some("whatever")), None);
+        assert_eq!(summary("grep", None), None);
+    }
+
+    #[test]
+    fn calls_from_one_message_form_a_tree_with_results_in_a_right_column() {
+        let mut w = watch();
+        run_tool(
+            &mut w,
+            "a",
+            "grep",
+            json!({"pattern": "session_table"}),
+            "r.rs:4: x\nr.rs:9: y",
+        );
+        run_tool(
+            &mut w,
+            "b",
+            "read_file",
+            json!({"path": "src/render.rs"}),
+            "  1\ta\n  2\tb\n  3\tc",
+        );
+        let shown = screen_tick(&w, 0);
+        let rows: Vec<&str> = shown
+            .lines()
+            .filter(|l| l.contains("▸"))
+            .map(str::trim_end)
+            .collect();
+        assert_eq!(rows.len(), 2, "{shown}");
+        assert!(
+            rows[0].contains("├─ ▸ grep") && rows[0].contains("session_table"),
+            "{shown}"
+        );
+        assert!(
+            rows[1].contains("╰─ ▸ read_file") && rows[1].contains("src/render.rs"),
+            "{shown}"
+        );
+        assert!(
+            rows[0].contains("✓ 2 matches") && rows[1].contains("✓ 3 lines"),
+            "{shown}"
+        );
+        // Names start in one column, results end in one column.
+        let col = |row: &str, needle: &str| {
+            row.chars().take_while(|_| true).count().min(0) + row.find(needle).unwrap()
+        };
+        assert_eq!(
+            col(rows[0], "session_table"),
+            col(rows[1], "src/render.rs"),
+            "targets align: {shown}"
+        );
+        assert_eq!(
+            rows[0].chars().count(),
+            rows[1].chars().count(),
+            "results end together: {shown}"
+        );
+    }
+
+    #[test]
+    fn an_allowed_call_says_so_beside_its_result() {
+        let mut w = watch();
+        w.apply(&EventPayload::ToolCall {
+            id: "c1".into(),
+            tool: "bash".into(),
+            args: json!({"command": "cargo test"}),
+        });
+        w.apply(&EventPayload::ApprovalDecision {
+            id: "c1".into(),
+            decision: ApprovalChoice::Allow,
+            remembered: false,
+        });
+        result(&mut w, "c1", true);
+        assert!(screen_tick(&w, 0).contains("✓ allowed by you"));
+    }
+
+    #[test]
+    fn a_commands_output_is_its_last_lines_without_the_exit_line_or_blank_edges() {
+        let (lines, more) = command_tail("exit code 0\n\nrunning 2 tests\ntest a ... ok\n\n");
+        assert_eq!(lines, ["running 2 tests", "test a ... ok"]);
+        assert_eq!(more, 0);
+        let long = format!(
+            "exit code 0\n{}",
+            (1..=10)
+                .map(|n| format!("l{n}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        let (lines, more) = command_tail(&long);
+        assert_eq!(
+            (lines.first().map(String::as_str), lines.len(), more),
+            (Some("l5"), 6, 4)
+        );
+        assert_eq!(
+            command_tail("exit code 0\n"),
+            (Vec::new(), 0),
+            "silence is no block"
+        );
+        assert_eq!(command_tail("exit code 0"), (Vec::new(), 0));
+    }
+
+    #[test]
+    fn a_finished_command_shows_its_output_in_a_block_under_its_row() {
+        let mut w = watch();
+        run_tool(
+            &mut w,
+            "a",
+            "bash",
+            json!({"command": "cargo test"}),
+            "exit code 0\nrunning 14 tests\ntest result: ok. 14 passed; 0 failed",
+        );
+        let shown = screen_tick(&w, 0);
+        let lines: Vec<&str> = shown.lines().collect();
+        let at = lines.iter().position(|l| l.contains("cargo test")).unwrap();
+        assert!(lines[at + 1].contains("running 14 tests"), "{shown}");
+        assert!(
+            lines[at + 2].contains("test result: ok. 14 passed"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("exit code 0"),
+            "the exit line is not output: {shown}"
+        );
+    }
+
+    #[test]
+    fn under_a_call_that_is_not_last_the_tree_carries_on_beside_the_block() {
+        let mut w = watch();
+        run_tool(
+            &mut w,
+            "a",
+            "bash",
+            json!({"command": "make"}),
+            "exit code 0\nbuilt",
+        );
+        run_tool(&mut w, "b", "grep", json!({"pattern": "x"}), "a:1: y");
+        let shown = screen_tick(&w, 0);
+        assert!(shown.lines().any(|l| l.contains("│  built")), "{shown}");
+        // The last call has none: nothing runs beside it.
+        run_tool(
+            &mut w,
+            "c",
+            "bash",
+            json!({"command": "ls"}),
+            "exit code 0\nfiles",
+        );
+        let shown = screen_tick(&w, 0);
+        assert!(
+            shown.lines().any(|l| l.trim_start().starts_with("files")),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_failed_command_keeps_its_error_lines_and_gets_no_second_copy_in_a_block() {
+        let mut w = watch();
+        w.apply(&EventPayload::ToolCall {
+            id: "a".into(),
+            tool: "bash".into(),
+            args: json!({"command": "false"}),
+        });
+        w.apply(&EventPayload::ToolResult {
+            id: "a".into(),
+            ok: false,
+            output: None,
+            error: Some("exit code 1\nboom".into()),
+            duration_ms: 1,
+            truncated: false,
+        });
+        let shown = screen_tick(&w, 0);
+        assert_eq!(shown.matches("boom").count(), 1, "{shown}");
     }
 
     fn call(w: &mut Watch, id: &str) {

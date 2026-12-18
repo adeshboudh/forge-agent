@@ -29,11 +29,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use forge::providers::catalog::{CATALOG, ProviderInfo, find};
-use forge::providers::credentials::{Credentials, Resolved, clean_key, resolve_key};
+use forge::providers::credentials::{Resolved, clean_key, resolve_key};
 use forge::providers::pricing::PriceBook;
 use forge::providers::provider::ProviderError;
 use forge::providers::qualify::{Status, Verdict};
 use forge::providers::selection::Selection;
+use forge::providers::vault::Vault;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -179,7 +180,7 @@ impl Accounts {
             .ok_or("no provider connected yet: /connect first")?;
         let provider = find(&selected.provider)
             .ok_or("the selected provider is not one this forge knows: /connect again")?;
-        let auth = match resolve_key(provider, &*self.env, &Credentials::in_dir(&self.dir))
+        let auth = match resolve_key(provider, &*self.env, &Vault::open(&self.dir, &*self.env))
             .map_err(|e| e.to_string())?
         {
             Resolved::Key(key, _) => Auth {
@@ -451,8 +452,12 @@ impl Accounts {
                 }
             }
             (Job::Listing, Done::Models(result)) => {
-                let (all, listed, notice) = match result {
+                let (all, listed, notice, returned) = match result {
                     Ok(models) => {
+                        // What the provider returned, before the kind filter
+                        // below hides anything: "gone" must mean absent from
+                        // the provider's answer, not merely not offered.
+                        let returned = models.clone();
                         // Image, speech and embedding models cannot run the
                         // agent. Not offered; an exact id typed is still used.
                         let (shown, hidden) = forge::providers::kinds::split(models);
@@ -462,7 +467,7 @@ impl Accounts {
                                 hidden.len()
                             )
                         });
-                        (shown, true, note)
+                        (shown, true, note, returned)
                     }
                     // A server with no model list still works: type the id.
                     Err(why) => (
@@ -471,16 +476,33 @@ impl Accounts {
                         Some(format!(
                             "could not list models ({why:?}); type the model id"
                         )),
+                        Vec::new(),
                     ),
                 };
-                let verified = Selection::in_dir(&self.dir)
-                    .verified(provider.id)
-                    .unwrap_or_default();
-                let pool: Vec<String> = verified
-                    .iter()
-                    .cloned()
-                    .chain(all.into_iter().filter(|m| !verified.contains(m)))
-                    .collect();
+                let selection = Selection::in_dir(&self.dir);
+                let mut verified = selection.verified(provider.id).unwrap_or_default();
+                let prices = PriceBook::load(&self.dir);
+                // Only a list we actually got can say a model is missing; a
+                // failed fetch must not wipe what was proven.
+                let mut notice = notice;
+                if listed {
+                    let gone = vanished(&verified, &returned);
+                    if !gone.is_empty() {
+                        // Not offered, and forgotten: it would fail anyway.
+                        // Said once here, since the row is about to disappear.
+                        let _ = selection.unverify(provider.id, &gone);
+                        verified.retain(|m| !gone.contains(m));
+                        notice = Some(format!(
+                            "no longer offered by the provider, removed: {}",
+                            gone.join(", ")
+                        ));
+                    }
+                }
+                let pool = arrange(&verified, all, |m| {
+                    prices
+                        .as_ref()
+                        .is_some_and(|b| b.is_deprecated(provider.id, m))
+                });
                 let sel = provider
                     .default_model
                     .and_then(|d| pool.iter().position(|m| m == d))
@@ -494,7 +516,7 @@ impl Accounts {
                     filter: String::new(),
                     sel,
                     notice,
-                    prices: PriceBook::load(&self.dir),
+                    prices,
                 })
             }
             (Job::Testing(model), Done::Verdict(verdict)) => {
@@ -533,7 +555,7 @@ impl Accounts {
             if auth.store
                 && let Some(key) = &auth.key
             {
-                Credentials::in_dir(&self.dir)
+                Vault::open(&self.dir, &*self.env)
                     .set(provider.id, key)
                     .map_err(|e| e.to_string())?;
             }
@@ -581,6 +603,31 @@ fn trim(n: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
+/// Models proven on this machine that the provider's list no longer returns.
+/// The second deprecation signal: models.dev can lag or never list a model
+/// (docs/notes/pricing.md), the provider's own answer cannot.
+fn vanished(verified: &[String], returned: &[String]) -> Vec<String> {
+    verified
+        .iter()
+        .filter(|m| !returned.contains(m))
+        .cloned()
+        .collect()
+}
+
+/// The picker's order: models proven here first (the order they were proven),
+/// then the rest A to Z ignoring case, with models.dev's deprecated ones last.
+/// The provider's own order is arbitrary (often by creation date), which
+/// made a long list impossible to scan.
+fn arrange(
+    verified: &[String],
+    mut rest: Vec<String>,
+    deprecated: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    rest.retain(|m| !verified.contains(m));
+    rest.sort_by_key(|m| (deprecated(m), m.to_lowercase()));
+    verified.iter().cloned().chain(rest).collect()
+}
+
 /// The pool narrowed by a typed fragment, in order.
 fn narrow<'a>(pool: &'a [String], filter: &str) -> Vec<&'a String> {
     let needle = filter.trim().to_lowercase();
@@ -607,7 +654,7 @@ pub fn view(flow: &Flow, accounts: &Accounts) -> (String, Vec<Line<'static>>, Op
     };
     match flow {
         Flow::Providers { sel } => {
-            let stored = Credentials::in_dir(&accounts.dir)
+            let stored = Vault::open(&accounts.dir, &*accounts.env)
                 .providers()
                 .unwrap_or_default();
             let lines = CATALOG
@@ -723,6 +770,17 @@ pub fn view(flow: &Flow, accounts: &Accounts) -> (String, Vec<Line<'static>>, Op
                         },
                         Style::new().fg(GREEN),
                     ),
+                    Span::styled(
+                        if prices
+                            .as_ref()
+                            .is_some_and(|b| b.is_deprecated(provider.id, m))
+                        {
+                            "  deprecated"
+                        } else {
+                            ""
+                        },
+                        Style::new().fg(AMBER),
+                    ),
                     Span::styled(price_text(prices.as_ref(), provider.id, m), dim),
                 ]));
             }
@@ -752,5 +810,36 @@ pub fn view(flow: &Flow, accounts: &Accounts) -> (String, Vec<Line<'static>>, Op
             ));
             (" unfit model ".into(), out, None)
         }
+    }
+}
+
+#[cfg(test)]
+mod vanished_tests {
+    use super::{arrange, vanished};
+
+    fn v(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_verified_model_the_provider_stopped_returning_is_gone() {
+        let gone = vanished(&v(&["old-1.3", "kept"]), &v(&["kept", "new"]));
+        assert_eq!(gone, v(&["old-1.3"]));
+    }
+
+    #[test]
+    fn nothing_verified_or_everything_still_listed_means_nothing_gone() {
+        assert!(vanished(&[], &v(&["a"])).is_empty());
+        assert!(vanished(&v(&["a"]), &v(&["a", "b"])).is_empty());
+    }
+
+    #[test]
+    fn proven_first_then_a_to_z_ignoring_case_with_deprecated_last() {
+        let out = arrange(
+            &v(&["zeta"]),
+            v(&["beta", "Alpha", "zeta", "old-a", "Charlie"]),
+            |m| m.starts_with("old"),
+        );
+        assert_eq!(out, v(&["zeta", "Alpha", "beta", "Charlie", "old-a"]));
     }
 }

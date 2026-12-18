@@ -54,6 +54,27 @@ fn proven_models_are_remembered_once_each_in_order() {
 }
 
 #[test]
+fn unverifying_drops_only_those_models_for_that_provider_and_keeps_the_selection() {
+    let (_home, store) = store();
+    for m in ["m1", "m2", "m3"] {
+        store.record_verified("openai", m).unwrap();
+    }
+    store.record_verified("groq", "m2").unwrap();
+    store.select("openai", "m2").unwrap();
+    store
+        .unverify("openai", &["m2".into(), "m3".into()])
+        .unwrap();
+    assert_eq!(store.verified("openai").unwrap(), ["m1"]);
+    assert_eq!(
+        store.verified("groq").unwrap(),
+        ["m2"],
+        "other providers keep theirs"
+    );
+    assert_eq!(store.selected().unwrap().unwrap().model, "m2");
+    store.unverify("nobody", &["x".into()]).unwrap();
+}
+
+#[test]
 fn forgetting_a_provider_drops_its_proof_and_its_selection_but_not_others() {
     let (_home, store) = store();
     store.record_verified("openai", "m1").unwrap();

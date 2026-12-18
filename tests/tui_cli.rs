@@ -138,6 +138,7 @@ async fn into_a_pipe_it_refuses_with_a_usage_error() {
         .arg("tui")
         .env_clear()
         .env("HOME", home.path())
+        .env("FORGE_SECRET_STORE", "file")
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();

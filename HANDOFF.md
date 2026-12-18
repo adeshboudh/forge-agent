@@ -7,6 +7,51 @@ transcripts live under `~/.claude` on the old machine), so this file and `docs/n
 **Read first, in order:** `AGENTS.md` (what this is, the rules), `CLAUDE.md` (how the assistant must behave: this is a
 teaching project, the user's understanding is the deliverable), then this file.
 
+## Latest session (2026-12-17 to 18): read this first
+
+Branch `feat/rust-core`. Remote is called `github` here (`git push github feat/rust-core`).
+
+**Done and committed**
+- Model picker (`src/tui/accounts.rs`): models.dev `status: "deprecated"` is kept in the price cache and marked; a model
+  verified earlier that the provider's `/models` no longer returns is removed from `selection.json` and the picker (with a
+  notice; never when the list failed to load); order is verified-here, then A to Z, deprecated last.
+- Chat `/help` lists commands A to Z (the TUI popup already did).
+- **Keys are no longer in a plaintext file by default.** `src/providers/secret_store.rs` (`SecretStore`, OS keychain via the
+  `keyring` crate, in-memory, and the old file as an opt-in) and `src/providers/vault.rs` (one entry per provider +
+  `connected.json` of names, and `migrate_legacy_file`, which deletes `credentials.json` only after every key reads back
+  equal). `FORGE_SECRET_STORE=file|memory` overrides; anything else is the OS store. Notes: `docs/notes/keyring.md`.
+- `src/detach.rs`: if the running binary was replaced (cargo rebuild, `forge update`), starting a session says
+  "forge was updated or rebuilt while it was running... Quit and start forge again" instead of `No such file or directory`.
+
+**In progress: TUI refactor from the Stitch mocks.** Mocks are in `docs/design/stitch_modern_terminal_dashboard_ui.zip`
+(design system + 7 HTML screens; read them as data). Gap analysis and order: `docs/notes/tui-refactor.md`. The palette
+already matches `src/tui/watch.rs`; the work is layout and information.
+- Slice 1 done (watching-session screen): tool calls drawn as a tree (`├─`/`╰─`), tool-name column, right-aligned result
+  summary (`✓ 4 matches`, `✓ 212 lines`, `+a −d`, `allowed by you`). Code: `tool_line`, `summary`, `target_kind` in
+  `src/tui/watch.rs`.
+- Next, in order: slice 2 the command-output block (bash output in a raised block under its row); slice 3 header (turn,
+  tokens, `model · mode`, status pill); slice 4 prompt bubble with inline highlighting and the `send` chip. Then approval + diff,
+  start screen, animations. The subagents screen waits for the launcher (only profile loading exists, `docs/notes/subagents.md`).
+- `summary()` parses the text each tool writes for the model: NAIVE, labelled in the code. The structured fix is for the tool
+  to return the count.
+
+**Not done / not checked (be honest about these)**
+- Never run on Windows: the keychain store (Credential Manager), the migration, the new TUI rows.
+- The first-run migration was only tested with temp dirs and fakes. The author's real `~/.forge-agent/credentials.json` has
+  not been migrated; it happens on the next `forge` or `forge tui` start (a message says so). If the keychain is
+  unreachable, it warns and leaves the file; `FORGE_SECRET_STORE=file` keeps using the file.
+- Unchecked: whether the bash tool strips provider key variables from child environments (a model running `env` might see an
+  exported key).
+- Next planned step for keys: step 3, a single `settings.json` (selected model + connected providers) replacing
+  `selection.json` and `connected.json`; `verified` stays a cache. Then the sub-agent launcher on top of it.
+- No warning at session start when the model in use is deprecated or gone; only the picker shows it.
+- `tests/pty.rs::the_model_and_a_person_can_both_type_and_neither_line_is_torn` failed once under full parallel load and
+  passes alone (3 of 3). A timing flake, not caused by these changes.
+- SWE-bench / Terminal-Bench: not started here; the user runs it on the Windows PC (roadmap section 1 recommends a small fixture
+  repo first). Linux box had 85 GB free; the full Terminal-Bench 2 image set is about 71 GB compressed.
+
+**Working agreement reminder:** `CLAUDE.md` applies: explain, then write; one component at a time; label NAIVE versions.
+
 ## 0. Brand
 
 The identity is in `docs/brand/` (read `BRAND.md`): a prompt chevron, a spark and an ingot cursor; the mascot is **Spark**.

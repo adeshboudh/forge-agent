@@ -20,11 +20,12 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 use forge::providers::catalog::{CATALOG, ProviderInfo, find, valid_id};
-use forge::providers::credentials::{Credentials, clean_key};
+use forge::providers::credentials::clean_key;
 use forge::providers::openai_compatible::OpenAiCompatible;
 use forge::providers::provider::ProviderError;
 use forge::providers::qualify::{Check, Status, Verdict, qualify};
 use forge::providers::selection::Selection;
+use forge::providers::vault::Vault;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -106,8 +107,8 @@ impl<B: Backend, E: Fn(&str) -> Option<String>> Connections<B, E> {
         Self { dir, env, backend }
     }
 
-    fn credentials(&self) -> Credentials {
-        Credentials::in_dir(&self.dir)
+    fn credentials(&self) -> Vault {
+        Vault::open(&self.dir, &self.env)
     }
 
     fn selection(&self) -> Selection {
@@ -638,8 +639,9 @@ mod tests {
 
     type Env = fn(&str) -> Option<String>;
 
-    fn no_env(_: &str) -> Option<String> {
-        None
+    /// Tests keep keys in memory: never the real keychain.
+    fn no_env(name: &str) -> Option<String> {
+        (name == "FORGE_SECRET_STORE").then(|| "memory".into())
     }
 
     fn setup(fake: Fake) -> (tempfile::TempDir, Connections<Fake, Env>) {
@@ -905,7 +907,10 @@ mod tests {
     #[tokio::test]
     async fn the_endpoint_comes_from_the_environment_override_when_set() {
         let home = tempfile::tempdir().unwrap();
-        let env: Env = |name| (name == "FORGE_BASE_URL").then(|| "http://localhost:9/v1".into());
+        let env: Env = |name| match name {
+            "FORGE_BASE_URL" => Some("http://localhost:9/v1".into()),
+            _ => no_env(name),
+        };
         let mut c = Connections::new(home.path().to_path_buf(), env, Fake::new(&["m"], &["m"]));
         let mut input = Typed::new(&["1"], &[KEY]);
         connect(&mut c, "openai", &mut input).await;
@@ -961,7 +966,10 @@ mod tests {
     #[tokio::test]
     async fn logout_says_when_the_environment_still_provides_a_key() {
         let home = tempfile::tempdir().unwrap();
-        let env: Env = |name| (name == "OPENAI_API_KEY").then(|| "from-env".into());
+        let env: Env = |name| match name {
+            "OPENAI_API_KEY" => Some("from-env".into()),
+            _ => no_env(name),
+        };
         let mut c = Connections::new(home.path().to_path_buf(), env, Fake::new(&[], &[]));
         c.credentials().set("openai", KEY).unwrap();
         let out = logout(&mut c, "openai").await;
