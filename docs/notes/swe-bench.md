@@ -26,6 +26,11 @@ compared with leaderboard numbers (which use a fixed dataset, usually Verified's
 [swe-bench-failures.md](swe-bench-failures.md): three different causes, none of
 them the harness.
 
+## Latest score (20 Lite tasks, network closed)
+
+**11 of 20 (old build) and 12 of 20 (new build)**, about 55-60%, Muse Ember 1.1, one run each.
+Details, the internet leak that voided the first A/B, and caveats: `swe-bench-ab.md`.
+
 ## How it runs
 
 - **Runner is outside forge** (boundary 1). It starts forge as a program, once

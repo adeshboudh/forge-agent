@@ -104,6 +104,44 @@ def read_log(home: Path) -> dict:
     return out
 
 
+NETWORK = "forge-swe-internal"
+PROXY = "forge-swe-proxy"
+PROXY_PORT = 3128
+
+
+def start_egress(args, image: str) -> list[str]:
+    """Cut task containers off from the internet except `--allow-host`.
+
+    A task must not be able to read the upstream fix (the first A/B did: see
+    docs/notes/swe-bench-ab.md). Docker gives containers internet by default,
+    so tasks go on an `--internal` network with no route out, and a proxy
+    container on both networks is their only way to the model API. Returns the
+    extra `docker run` arguments for a task container. Only what this creates
+    is removed again by `stop_egress`.
+    """
+    quiet = dict(check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["docker", "network", "create", "--internal", NETWORK], **quiet)
+    subprocess.run(["docker", "rm", "-f", PROXY], **quiet)
+    allow = [a for h in args.allow_host for a in ("--allow", h)]
+    started = subprocess.run(
+        ["docker", "run", "-d", "--name", PROXY,
+         "-v", f"{Path(__file__).resolve().parent}/egress_proxy.py:/egress_proxy.py:ro",
+         image, f"{ENV_BIN}/python", "/egress_proxy.py", *allow, "--port", str(PROXY_PORT)],
+        capture_output=True, text=True)
+    if started.returncode != 0:
+        sys.exit(f"could not start the egress proxy: {started.stderr.strip()[:300]}")
+    subprocess.run(["docker", "network", "connect", NETWORK, PROXY], check=True)
+    url = f"http://{PROXY}:{PROXY_PORT}"
+    return ["--network", NETWORK, "-e", f"HTTPS_PROXY={url}", "-e", f"HTTP_PROXY={url}",
+            "-e", f"https_proxy={url}", "-e", f"http_proxy={url}"]
+
+
+def stop_egress() -> None:
+    quiet = dict(check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["docker", "rm", "-f", PROXY], **quiet)
+    subprocess.run(["docker", "network", "rm", NETWORK], **quiet)
+
+
 def run_task(task: dict, args, run_dir: Path) -> dict:
     iid = task["instance_id"]
     work = run_dir / iid
@@ -129,6 +167,7 @@ def run_task(task: dict, args, run_dir: Path) -> dict:
     command = [
         "docker", "run", "--rm", "--name", name,
         "--env-file", str(args.key_file),
+        *args.net_args,
         "--memory", args.memory, "--cpus", str(args.cpus),
         "-v", f"{args.forge}:/usr/local/bin/forge:ro",
         "-v", f"{home.resolve()}:/root/.forge-agent",
@@ -166,6 +205,10 @@ def main() -> None:
     p.add_argument("--max-cost", type=float, default=5.0, help="stop starting tasks past this many dollars")
     p.add_argument("--disk-check", default="/mnt/c", help="a path on the disk the images fill")
     p.add_argument("--min-free-gb", type=float, default=15, help="stop starting tasks below this")
+    p.add_argument("--allow-host", action="append", default=None,
+                   help="the only host tasks may reach (repeatable); default api.meta.ai")
+    p.add_argument("--open-network", action="store_true",
+                   help="let tasks reach the whole internet (they can read the upstream fix)")
     p.add_argument("--max-turns", type=int, default=100)
     p.add_argument("--max-tool-calls", type=int, default=300)
     p.add_argument("--timeout", type=int, default=1200, help="seconds per task")
@@ -183,6 +226,19 @@ def main() -> None:
     tasks = load_tasks(args.ids, args.first)
     predictions = run_dir / "predictions.jsonl"
     summary = run_dir / "summary.jsonl"
+    args.net_args = []
+    if not args.open_network:
+        args.allow_host = args.allow_host or ["api.meta.ai"]
+        args.net_args = start_egress(args, image_for(tasks[0]["instance_id"]))
+    try:
+        spent = run_all(tasks, args, run_dir, predictions, summary)
+    finally:
+        if not args.open_network:
+            stop_egress()
+    print(f"total ${spent:.4f}; predictions: {predictions}")
+
+
+def run_all(tasks, args, run_dir, predictions, summary) -> float:
     spent = 0.0
     for task in tasks:
         if spent >= args.max_cost:
@@ -207,7 +263,7 @@ def main() -> None:
         priced = "" if r["priced"] else " (some replies unpriced)"
         print(f"  stop={r['stop']} forge_exit={r['forge_exit']} replies={r['model_replies']} "
               f"patch={r['patch_bytes']}B cost=${r['cost_usd']:.4f}{priced} {r['seconds']}s", flush=True)
-    print(f"total ${spent:.4f}; predictions: {predictions}")
+    return spent
 
 
 if __name__ == "__main__":
