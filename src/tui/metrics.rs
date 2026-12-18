@@ -91,6 +91,18 @@ pub fn format_ram(ram: Ram) -> String {
     format!("{:.1}/{:.1}G", gb(ram.used_kb), gb(ram.total_kb))
 }
 
+/// How many CPU readings the footer's sparkline remembers.
+pub const HISTORY: usize = 8;
+
+/// One block per reading, eight heights for 0 to 100%. Oldest on the left.
+pub fn sparkline(history: &[u8]) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    history
+        .iter()
+        .map(|&p| BARS[(usize::from(p.min(100)) * 7 + 50) / 100])
+        .collect()
+}
+
 /// Remembers the previous CPU reading, because a percentage needs two.
 #[derive(Default)]
 pub struct Sampler {
@@ -177,6 +189,13 @@ fn read_ram() -> Option<Ram> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_sparkline_scales_zero_to_one_hundred_onto_eight_heights() {
+        assert_eq!(sparkline(&[0, 50, 100]), "▁▅█");
+        assert_eq!(sparkline(&[250]), "█", "over 100 is clamped");
+        assert_eq!(sparkline(&[]), "");
+    }
+
     use super::*;
 
     const STAT: &str = "cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 1 2 3 4 5 6 7 8 9 10\n";

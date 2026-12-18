@@ -113,6 +113,8 @@ struct App {
     /// The session most recently on screen, for the hint printed on exit.
     last: Option<String>,
     reading: Reading,
+    /// The last few CPU percentages, for the footer sparkline.
+    cpu_history: Vec<u8>,
     /// What the start screen says is in use: the chosen model, read from the
     /// selection file when the readings refresh, not on every frame.
     start_model: Option<String>,
@@ -155,6 +157,7 @@ impl App {
             },
             last: None,
             reading: Reading::default(),
+            cpu_history: Vec::new(),
             start_model: chosen_model(sessions.parent().unwrap_or(sessions)),
             sampler: Sampler::default(),
             next_refresh: Instant::now(),
@@ -255,6 +258,12 @@ impl App {
         }
         self.next_refresh = Instant::now() + REFRESH;
         self.reading = self.sampler.sample();
+        if let Some(cpu) = self.reading.cpu_percent {
+            if self.cpu_history.len() == metrics::HISTORY {
+                self.cpu_history.remove(0);
+            }
+            self.cpu_history.push(cpu);
+        }
         self.start_model = chosen_model(&self.accounts.dir);
         if let Screen::Watch(watch) = &mut self.screen {
             watch.state = session_state(&self.sessions, &watch.id).ok();
@@ -388,7 +397,15 @@ impl App {
                 }
             }
         };
-        status::draw(frame, bar, keys);
+        status::draw(
+            frame,
+            bar,
+            keys,
+            Some(status::Telemetry {
+                reading: &self.reading,
+                history: &self.cpu_history,
+            }),
+        );
         if let Some(overlay) = &self.overlay {
             draw_overlay(frame, body, overlay, &self.accounts);
         }
