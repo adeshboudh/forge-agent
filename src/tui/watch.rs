@@ -2008,10 +2008,29 @@ fn draw_header(frame: &mut Frame, area: Rect, watch: &Watch, level: Level, tick:
         left.push(Span::raw(turn));
     }
     let left = Line::from(left);
+    // The pill already says "forging", so the state word would say it twice.
+    let pill = watch.working() && area.width >= 90;
     let (text, color) = status(watch);
-    let mut right = vec![Span::styled(text, Style::new().fg(color))];
+    let mut right = Vec::new();
+    if !pill {
+        right.push(Span::styled(text, Style::new().fg(color)));
+    }
+    // What the session has spent, from the log's own usage events. Not the
+    // sidebar's `ctx` (the latest request, how full the window is): this only
+    // grows. Hidden below 100 columns, where it would run into the left side.
+    let spent = watch.total_in + watch.total_out;
+    if spent > 0 && area.width >= 100 {
+        if !right.is_empty() {
+            right.push(Span::styled(" · ", dim));
+        }
+        right.push(Span::styled("◈ ", Style::new().fg(BLUE)));
+        right.push(Span::raw(format!("{} tokens", kmg(spent))));
+    }
     if let Some(model) = &watch.model {
-        right.push(Span::styled(" · ", dim));
+        if !right.is_empty() {
+            right.push(Span::styled(" · ", dim));
+        }
+        right.push(Span::styled("◆ ", Style::new().fg(AMBER)));
         right.push(Span::styled(model.clone(), dim));
     }
     if !watch.queued.is_empty() {
@@ -3430,6 +3449,32 @@ mod tests {
         let mut w = watch();
         w.ended = Some(StopReason::Error);
         assert!(spark_shown(&w, Mood::Failed), "{}", screen_tick(&w, 0));
+    }
+
+    #[test]
+    fn the_header_shows_tokens_spent_and_the_model_and_drops_tokens_when_narrow() {
+        let mut w = watch();
+        w.state = Some(SessionState::Running);
+        w.model = Some("glm-5".into());
+        w.total_in = 11_000;
+        w.total_out = 1_400;
+        let wide = screen_sized(&w, 0, 120, 20);
+        let head = wide.lines().next().unwrap();
+        assert!(head.contains("◈ 12.4k tokens"), "{head}");
+        assert!(head.contains("◆ glm-5"), "{head}");
+        // The pill says "forging", so the state word is not repeated.
+        assert!(!head.contains("running"), "{head}");
+        // Narrow: the model stays, the token count goes.
+        let narrow = screen_sized(&w, 0, 80, 20);
+        let head = narrow.lines().next().unwrap();
+        assert!(
+            head.contains("◆ glm-5") && !head.contains("tokens"),
+            "{head}"
+        );
+        // Nothing spent yet: no "0 tokens".
+        w.total_in = 0;
+        w.total_out = 0;
+        assert!(!screen_sized(&w, 0, 120, 20).contains("tokens"));
     }
 
     #[test]
