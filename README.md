@@ -1,11 +1,44 @@
 <p align="center"><img src="docs/brand/lockup.svg" alt="forge" width="360"></p>
 
+<p align="center"><b>A coding agent for your terminal, written in Rust.</b><br>
+It explores your code, edits it, runs commands and tests, and asks before anything that changes your machine.</p>
 
-A coding agent for your terminal, written in Rust. It explores your code, edits it, runs commands and tests, and asks before anything that changes your machine.
+<p align="center">
+<a href="https://github.com/adeshboudh/forge-agent/releases/latest">Releases</a> ·
+<a href="#install">Install</a> ·
+<a href="#benchmark">Benchmark</a> ·
+<a href="docs/ARCHITECTURE.md">Architecture</a> ·
+<a href="CONTRIBUTING.md">Contributing</a>
+</p>
+
+```text
+$ forge "the tests in tests/parser fail after the last merge; find out why and fix it"
+```
+
+forge runs the loop you would run yourself: read the code, make a change, run the tests, read the
+failure, try again. Every tool call goes through validation and a permission check before it runs.
+Every run is a log you can read, resume and replay.
+
+## Why forge
+
+- **One small binary.** No Node or Python runtime. Linux, macOS and Windows.
+- **Bring your own model.** Meta Model API, OpenAI, OpenRouter, DeepSeek, Groq, or a local model
+  through Ollama. Any OpenAI-compatible server works. forge checks that a model can drive the agent
+  before it saves it.
+- **Permissions in code, not in the prompt.** Changes and commands ask first. `plan` mode is read
+  only. A system prompt is not a security boundary, so the check is not in the prompt.
+- **Runs you can leave.** `--detach` runs a session in the background. `forge tui` shows every
+  session, lets you watch one, answer its approvals and steer it. Closing the screen never stops it.
+- **Sessions are event logs.** One JSON event per line, so a run can be resumed, replayed, costed
+  and audited with `grep`.
+- **A finish gate.** If the model says "done" while its own to-do list has open items, or the last
+  test run failed, forge sends it back once and records what was left open.
+- **Keys in your OS secret store**, not in a file.
 
 ## Install
 
-Linux or macOS. This downloads a prebuilt binary from the latest GitHub release, checks its sha256, and puts `forge` in `~/.local/bin`:
+Linux or macOS. This downloads a prebuilt binary from the latest GitHub release, checks its sha256,
+and puts `forge` in `~/.local/bin`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/adeshboudh/forge-agent/main/scripts/install.sh | sh
@@ -17,51 +50,130 @@ Windows (PowerShell). The same, into `%LOCALAPPDATA%\Programs\forge`, which it a
 irm https://raw.githubusercontent.com/adeshboudh/forge-agent/main/scripts/install.ps1 | iex
 ```
 
-On Windows the agent's shell commands run in Git Bash if Git for Windows is installed, and in PowerShell otherwise, and the model is told which.
+Or build it: `cargo install --git https://github.com/adeshboudh/forge-agent` (Rust 1.91 or newer).
 
-To update later, run `forge update`. It checks for a newer release and replaces the installed binary (it leaves a cargo-installed or development build alone and says so).
+Read a script before piping it to a shell. The checksum catches a corrupted download, not a
+compromised release. To update later, run `forge update`. It leaves a cargo-installed or
+development build alone and says so.
 
-Read the script before piping it to a shell. The checksum catches a corrupted download, not a compromised release. Or build it yourself: `cargo install --git https://github.com/adeshboudh/forge-agent`.
-
-## Use
+## Quick start
 
 ```bash
-forge                               # start a chat
+forge                      # start a chat; the first time, type /connect
 forge "read Cargo.toml and explain what this project does"
+forge tui                  # the full-screen view: type a task, watch the agent, answer its questions
 ```
 
-The first time, run `forge` with no prompt and type `/connect`. Pick a provider, paste its key (it is not shown), and choose a model. forge checks that the model can drive the agent before saving anything. `/logout` forgets a stored key.
+`/connect` asks for a provider, a key (not shown) and a model. A key set in the provider's
+environment variable is used in preference to a stored one.
 
-Chat commands: `/help`, `/connect` (alias `/login`), `/logout`, `/exit`. Ctrl-C stops the current run; Ctrl-D leaves.
+| Command | What it does |
+|---|---|
+| `forge [PROMPT]` | One run for a prompt, or a chat without one |
+| `forge tui` | Type a task and watch the agent; `--session <id>` reopens one |
+| `forge ps` | List sessions and what each is doing |
+| `forge attach <id>` | Watch a running session and answer its approvals |
+| `forge cancel <id>` | Stop a running session |
+| `forge agents` | List other agent programs installed here. Nothing on your PATH is run to find them |
+| `forge update` | Replace this forge with the latest release |
 
-A key set in the provider's environment variable is used in preference to a stored one. Stored keys live in your operating system's secret store (Windows Credential Manager, or GNOME Keyring / KWallet on Linux), not in a file; the first run after updating moves any keys from the old `~/.forge-agent/credentials.json` and deletes it. On a machine with no secret store, `FORGE_SECRET_STORE=file` keeps keys in that file instead (readable by you only). Sessions are logged to `~/.forge-agent/sessions/`.
+Chat commands: `/help`, `/connect`, `/model`, `/config`, `/sessions`, `/new`, `/logout`, `/exit`.
+Ctrl-C stops the current run; Ctrl-D leaves.
 
-`--model` or `FORGE_MODEL` override the chosen model for one run. `FORGE_BASE_URL` points forge at a different server.
+### Modes
+
+| `--mode` | What forge may do without asking |
+|---|---|
+| `plan` | Read only |
+| `work` (default) | Ask before every change |
+| `full` | Edit files without asking |
+| `sandbox` | Edit files and run commands without asking. Only for a disposable machine or container |
+
+Other flags: `--model` (or `FORGE_MODEL`), `--max-turns`, `--max-tool-calls`, `--context-window`
+(prunes old tool results at 75% of the window), `--detach`. `FORGE_BASE_URL` points forge at a
+different server.
 
 ## What it can do
 
-Tools: `list_directory`, `find_files`, `grep`, `read_file`, `edit_file`, `write_file`, `bash`, long-running terminals, and a TODO list. It loads `AGENTS.md` from the current directory and offers skills from `.forge-agent/skills/` (in the project or your home directory). Replies stream when the output is a terminal.
+**Tools:** `list_directory`, `find_files`, `grep`, `read_file`, `edit_file`, `write_file`, `bash`,
+long-running terminals you can type into, `todo_write`, and `load_skill`.
 
-Permissions: changes and commands ask first. `--mode plan` forbids changes; `--mode full` skips the question. `--detach` runs a session in the background; `forge tui` asks what to do, runs the agent and lets you watch and steer it (`forge tui --session <id>` reopens one; `forge ps` lists sessions).
+**Context:** it loads `AGENTS.md` from the current directory and offers skills from
+`.forge-agent/skills/` (in the project or your home directory). Long sessions are compacted in two
+tiers so a run does not fall over when the window fills.
+
+**A task list with checks.** The model keeps a to-do list. A step can carry a check command, and
+marking it done needs that command to have passed since the last edit. The list shows in the
+right-hand panel of `forge tui`, with each step's check result.
+
+## Benchmark
+
+SWE-bench Lite, 20 tasks (every 15th of the 300), model Muse Ember 1.1, up to 100 turns and 20
+minutes per task, in each task's own Docker image **with no internet**. Graded by SWE-bench's own
+`swebench eval`.
+
+| Build | Resolved | Cost for all 20 |
+|---|---|---|
+| forge before the finish gate (`1772e1e`) | **11 / 20 (55%)** | $1.20 |
+| forge with the finish gate and checks (`8552788`) | **12 / 20 (60%)** | $1.36 |
+
+How to read this:
+
+- **It is a small sample.** On 20 tasks the uncertainty is roughly plus or minus 20 points, and each
+  build ran once. A one-task gap is inside run-to-run variation. The finish gate and checks show no
+  effect in either direction yet.
+- **Most of the score is the model's.** The comparison between the two builds is the part that
+  isolates the harness.
+- **The first attempt was thrown away.** Its containers had internet, and some runs fetched the
+  upstream fix. That run scored 15 and 14 of 20. The runner now cuts tasks off from everything but
+  the model API; see [`docs/notes/swe-bench-ab.md`](docs/notes/swe-bench-ab.md).
+
+Setup, how to rerun it, and what was learned the hard way: [`docs/notes/swe-bench.md`](docs/notes/swe-bench.md).
+The runner is outside forge on purpose: `bench/swe/run.py` starts forge as a program, once per task.
+
+## How it works
+
+One loop: **build context, call the model, run the approved tools, append the results, repeat.**
+Four boundaries keep it clean, and breaking one is the main thing review looks for:
+
+1. **The CLI is not the agent.** The runtime emits events; the screens only render them.
+2. **The runtime is provider-agnostic.** Provider code lives only in adapters.
+3. **The model never executes anything directly.** Every call goes through registry lookup,
+   validation, permission, execution, truncation and recording.
+4. **Sessions are events, not messages.** JSONL, one event per line.
+
+The full spec is [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). The reasoning behind each piece, and
+what real agents do instead, is in [`docs/notes/`](docs/notes/).
 
 ## Know before you run it
 
-- There is no sandbox yet. An approved command can do anything you can.
-- `read_file` contents are sent to the model. Files that look like secrets by name (`.env`, `*.pem`, `*.key`, SSH keys and similar) are refused, but a secret inside any other file is not detected.
-- Check your provider's terms for how it uses your prompts and files. Some discounted models are offered in exchange for training on them; forge tells you when it knows a model is one.
+- **There is no sandbox yet.** An approved command can do anything you can. Use `--mode sandbox`
+  only in a container or a throwaway machine.
+- `read_file` contents are sent to the model. Files that look like secrets by name (`.env`,
+  `*.pem`, `*.key`, SSH keys and similar) are refused, but a secret inside any other file is not
+  detected.
+- Check your provider's terms for how it uses your prompts and files. Some discounted models are
+  offered in exchange for training on them; forge tells you when it knows a model is one.
+- Stored keys live in Windows Credential Manager, or GNOME Keyring or KWallet on Linux. On a
+  machine with no secret store, `FORGE_SECRET_STORE=file` keeps them in a file only you can read.
+  Sessions are logged to `~/.forge-agent/sessions/`.
 
-## Develop
+## Status
 
-Linux or macOS. Rust is pinned in `mise.toml`.
+Checkpoints 1 to 4 of the plan are done: the read-only core, mutations and permissions, execution
+control with a terminal tool, and compaction with background sessions. Next is subagents and
+isolation (an OS sandbox among them). The roadmap is in
+[`docs/notes/roadmap.md`](docs/notes/roadmap.md).
+
+## Contributing
+
+Issues and pull requests are welcome. Start with [`CONTRIBUTING.md`](CONTRIBUTING.md): how to build
+and test, the four boundaries, and how a change gets reviewed. To run the project from source:
 
 ```bash
-mise install
-cargo test
-cargo clippy --all-targets -- -D warnings
-cargo fmt --check
+git clone https://github.com/adeshboudh/forge-agent && cd forge-agent
+cargo run -- "list the files in this repo"
 ```
-
-Design: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Contributor rules: [`AGENTS.md`](AGENTS.md). Design notes: [`docs/notes/`](docs/notes/). Releases are built by `.github/workflows/release.yml` when a `v*` tag is pushed.
 
 ## License
 
