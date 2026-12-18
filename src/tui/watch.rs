@@ -1225,6 +1225,62 @@ fn summary(tool: &str, output: Option<&str>) -> Option<String> {
     }
 }
 
+/// What you typed, with the two things worth a colour picked out: a `--flag`
+/// in amber and a `code span` in blue (the backticks themselves are not shown).
+/// Returns the spans and how many cells they take. `in_code` carries across
+/// the lines a long message wraps into.
+///
+/// NAIVE: two textual rules, nothing parsed. The mock also colours `forge ps`
+/// with no backticks round it; that would need a guess at what is a command,
+/// and a wrong guess colours ordinary words. Markdown rendering for the
+/// agent's own text is a separate, larger piece (not started).
+fn inline_spans(piece: &str, in_code: &mut bool, base: Style) -> (Vec<Span<'static>>, usize) {
+    let mut spans = Vec::new();
+    let mut shown = 0;
+    let mut flush = |text: &mut String, color: Option<Color>, spans: &mut Vec<Span<'static>>| {
+        if !text.is_empty() {
+            shown += text.chars().count();
+            let style = color.map_or(base, |c| base.fg(c));
+            spans.push(Span::styled(std::mem::take(text), style));
+        }
+    };
+    for (i, part) in piece.split('`').enumerate() {
+        if i > 0 {
+            *in_code = !*in_code;
+        }
+        if *in_code {
+            flush(&mut part.to_owned(), Some(BLUE), &mut spans);
+            continue;
+        }
+        // Outside code: words, keeping the spaces between them as they were.
+        let (mut word, mut gap) = (String::new(), String::new());
+        for c in part.chars() {
+            if c.is_whitespace() {
+                if !word.is_empty() {
+                    let flag = word.starts_with('-')
+                        && word
+                            .chars()
+                            .nth(1)
+                            .is_some_and(|n| n == '-' || n.is_alphabetic());
+                    flush(&mut word, flag.then_some(AMBER), &mut spans);
+                }
+                gap.push(c);
+            } else {
+                flush(&mut gap, None, &mut spans);
+                word.push(c);
+            }
+        }
+        let flag = word.starts_with('-')
+            && word
+                .chars()
+                .nth(1)
+                .is_some_and(|n| n == '-' || n.is_alphabetic());
+        flush(&mut word, flag.then_some(AMBER), &mut spans);
+        flush(&mut gap, None, &mut spans);
+    }
+    (spans, shown)
+}
+
 /// The last `height` screen rows of the transcript, built from the end so a
 /// long log costs the same as a short one. Nobody's name is printed: what you
 /// said is a filled block, what the agent did is plain text, tool calls are
@@ -1245,19 +1301,28 @@ fn tail(rows: &[Row], width: usize, height: usize, tick: u64) -> Vec<Line<'stati
         }
         let you = row.tone == Tone::You;
         let room = if you { width.saturating_sub(2) } else { width }.max(1);
-        for (i, piece) in wrap(&row.text, room).into_iter().enumerate().rev() {
-            out.push(if you {
-                // Padded to the full width so the block reads as a block.
-                let pad = room.saturating_sub(piece.chars().count());
+        let pieces = wrap(&row.text, room);
+        // Styled front to back, because whether a piece starts inside a
+        // `code` span depends on the pieces before it; pushed back to front.
+        let mut in_code = false;
+        let mut lines = Vec::with_capacity(pieces.len());
+        for (i, piece) in pieces.into_iter().enumerate() {
+            lines.push(if you {
                 let fill = Style::new().bg(ME_BG);
-                Line::from(vec![
+                let (mut spans, shown) = inline_spans(&piece, &mut in_code, fill);
+                // Padded to the full width so the block reads as a block.
+                let pad = room.saturating_sub(shown);
+                spans.insert(
+                    0,
                     Span::styled(if i == 0 { "› " } else { "  " }, fill.fg(BLUE)),
-                    Span::styled(format!("{piece}{}", " ".repeat(pad)), fill),
-                ])
+                );
+                spans.push(Span::styled(" ".repeat(pad), fill));
+                Line::from(spans)
             } else {
                 Line::from(Span::styled(piece, tone_style(row.tone)))
             });
         }
+        out.extend(lines.into_iter().rev());
         if out.len() >= height {
             break;
         }
@@ -2878,6 +2943,34 @@ mod tests {
         assert!(shown.contains("bash wants to run: can run anything"));
         assert!(shown.contains("rm -rf build && make"));
         assert!(shown.contains("deny"));
+    }
+
+    #[test]
+    fn your_prompt_colours_flags_and_code_spans_and_hides_the_backticks() {
+        let mut w = watch();
+        w.apply(&EventPayload::UserMessage {
+            text: "jjj --qx and `forge zz` after".into(),
+        });
+        let at = |c| styled_at(&w, 0, 100, 20, c);
+        assert_eq!(at("q"), Some(AMBER), "a flag is amber");
+        assert_eq!(at("z"), Some(BLUE), "a code span is blue");
+        assert_eq!(at("j"), Some(Color::Reset), "plain words are not coloured");
+        let shown = screen(&w, 100, 20);
+        assert!(shown.contains("› jjj --qx and forge zz after"), "{shown}");
+        assert!(!shown.contains('`'), "{shown}");
+    }
+
+    #[test]
+    fn a_code_span_that_wraps_stays_blue_on_the_next_line() {
+        let mut w = watch();
+        w.apply(&EventPayload::UserMessage {
+            text: "aaaa aaaa aaaa `bbbb yyyy` wwww".into(),
+        });
+        // Narrow enough that the span breaks across two lines.
+        let shown = screen(&w, 60, 20);
+        println!("{shown}");
+        assert_eq!(styled_at(&w, 0, 60, 20, "y"), Some(BLUE), "{shown}");
+        assert_eq!(styled_at(&w, 0, 60, 20, "w"), Some(Color::Reset), "{shown}");
     }
 
     fn styled_at(w: &Watch, tick: u64, width: u16, height: u16, needle: &str) -> Option<Color> {
