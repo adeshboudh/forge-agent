@@ -445,9 +445,13 @@ impl App {
         };
         let [main, side] =
             Layout::horizontal([Constraint::Min(0), Constraint::Length(side_w)]).areas(area);
+        // The block-letter name, when the terminal can draw it and there is
+        // room for six rows more; otherwise Spark and the name on one line.
+        let wordmark = forge::brand::wordmark()
+            .filter(|w| main.height >= 20 && main.width as usize >= w[0].chars().count() + 2);
         let [_, title, _, label, input, hint, _] = Layout::vertical([
             Constraint::Fill(1),
-            Constraint::Length(1),
+            Constraint::Length(if wordmark.is_some() { 6 } else { 1 }),
             Constraint::Length(2),
             Constraint::Length(1),
             Constraint::Length(3),
@@ -461,17 +465,37 @@ impl App {
             width,
             ..r
         };
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(
-                    forge::brand::spark(forge::brand::Mood::Ready),
-                    Style::new().fg(Color::Rgb(0xff, 0xb3, 0x47)),
-                ),
-                Span::styled("forge", Style::new().fg(amber).add_modifier(Modifier::BOLD)),
-            ]))
-            .alignment(Alignment::Center),
-            title,
-        );
+        if let Some(rows) = wordmark {
+            // Shaded like the mock's ember pulse, frozen: hottest in the
+            // middle row, the bottom edge dim. NAIVE: the mock breathes
+            // (3.6s per cycle); the start screen has no animation clock yet.
+            let shade = [
+                Color::Rgb(0xf0, 0xa0, 0x4b),
+                Color::Rgb(0xf7, 0xaa, 0x5c),
+                Color::Rgb(0xff, 0xb8, 0x71),
+                Color::Rgb(0xf7, 0xaa, 0x5c),
+                Color::Rgb(0xf0, 0xa0, 0x4b),
+                Color::Rgb(0x9a, 0x8e, 0x80),
+            ];
+            let lines: Vec<Line> = rows
+                .iter()
+                .zip(shade)
+                .map(|(row, color)| Line::styled(*row, Style::new().fg(color)))
+                .collect();
+            frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), title);
+        } else {
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        forge::brand::spark(forge::brand::Mood::Ready),
+                        Style::new().fg(Color::Rgb(0xff, 0xb3, 0x47)),
+                    ),
+                    Span::styled("forge", Style::new().fg(amber).add_modifier(Modifier::BOLD)),
+                ]))
+                .alignment(Alignment::Center),
+                title,
+            );
+        }
         frame.render_widget(
             Paragraph::new(Span::styled("what should the agent do?", dim)),
             centred(label),
@@ -1111,6 +1135,32 @@ mod tests {
                     "{want:?} missing at {w}x{h}:\n{shown}"
                 );
             }
+            assert!(shown.contains("what should the agent do?"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn the_start_screen_draws_the_block_letters_when_there_is_room_and_the_name_when_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let app = fresh_with_model(dir.path(), &rt, Some("m"));
+        let tall = render_at(&app, 120, 30);
+        println!("{tall}");
+        let short = render_at(&app, 120, 14);
+        // The letters are box-drawing glyphs, so a terminal limited to ASCII
+        // (decided from the environment) never gets them.
+        match forge::brand::wordmark() {
+            Some(rows) => {
+                assert!(
+                    rows.iter().all(|row| tall.contains(row.trim_end())),
+                    "{tall}"
+                );
+                assert!(!short.contains(rows[0]), "{short}");
+            }
+            None => assert!(!tall.contains('█'), "{tall}"),
+        }
+        // Either way the prompt is there.
+        for shown in [&tall, &short] {
             assert!(shown.contains("what should the agent do?"), "{shown}");
         }
     }

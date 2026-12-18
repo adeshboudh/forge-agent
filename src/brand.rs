@@ -110,6 +110,25 @@ fn banner_in(ascii: bool) -> &'static str {
     }
 }
 
+/// The block-letter FORGE of the start screen, six rows, 43 cells wide, or
+/// `None` where only ASCII may be drawn: the letters are box-drawing glyphs
+/// and a flattened ASCII copy would not read as the word. The caller falls
+/// back to Spark and the name on one line.
+pub fn wordmark() -> Option<[&'static str; 6]> {
+    wordmark_in(ascii())
+}
+
+fn wordmark_in(ascii: bool) -> Option<[&'static str; 6]> {
+    (!ascii).then_some([
+        "███████╗ ██████╗ ██████╗  ██████╗ ███████╗",
+        "██╔════╝██╔═══██╗██╔══██╗██╔════╝ ██╔════╝",
+        "█████╗  ██║   ██║██████╔╝██║  ███╗█████╗  ",
+        "██╔══╝  ██║   ██║██╔══██╗██║   ██║██╔══╝  ",
+        "██║     ╚██████╔╝██║  ██║╚██████╔╝███████╗",
+        "╚═╝      ╚═════╝ ╚═╝  ╚═╝ ╚═════╝ ╚══════╝",
+    ])
+}
+
 /// Whether to draw only ASCII. Chosen once.
 ///
 /// `FORGE_ASCII=1` forces it and `FORGE_ASCII=0` forbids it. Otherwise it is
