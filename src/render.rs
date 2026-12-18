@@ -213,6 +213,19 @@ pub fn one_line(text: &str, max: usize) -> String {
     format!("{cut}…")
 }
 
+/// Text pasted into the prompt: keeps the line breaks (they are part of what
+/// was pasted), turns tabs into spaces, and drops what `one_line` drops: control
+/// characters and the ones that reorder or hide. A terminal sends `\r\n` or
+/// `\r` for a break, so those become `\n`.
+pub fn paste_text(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "    ")
+        .chars()
+        .filter(|c| (!c.is_control() || *c == '\n') && !reorders_or_hides(*c))
+        .collect()
+}
+
 /// The `forge ps` table. One unreadable log is a row saying so, not an error.
 pub fn session_table(sessions: &[Listed], now: SystemTime) -> String {
     if sessions.is_empty() {
@@ -266,9 +279,17 @@ pub fn session_table(sessions: &[Listed], now: SystemTime) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pasted_text_keeps_its_breaks_and_loses_what_could_rewrite_the_screen() {
+        assert_eq!(paste_text("a\r\nb\rc\nd"), "a\nb\nc\nd");
+        assert_eq!(paste_text("a\tb"), "a    b");
+        // An escape sequence and a direction override are dropped.
+        assert_eq!(paste_text("x\u{1b}[2Jy\u{202e}z"), "x[2Jyz");
+    }
+
     use std::time::{Duration, SystemTime};
 
-    use super::{Renderer, age, preview, session_table};
+    use super::{Renderer, age, paste_text, preview, session_table};
     use forge::agent::events::{Event, EventPayload};
     use forge::session::SessionError;
     use forge::session::list::Listed;

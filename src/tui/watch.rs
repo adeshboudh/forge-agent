@@ -62,7 +62,7 @@ const RED: Color = Color::Rgb(0xe0, 0x6c, 0x5a);
 const DIM: Color = Color::Rgb(0x9a, 0x8e, 0x80);
 const FAINT: Color = Color::Rgb(0x6f, 0x65, 0x5a);
 /// The mock's raised surface, for the input box.
-const RAISED: Color = Color::Rgb(0x1c, 0x18, 0x15);
+pub(super) const RAISED: Color = Color::Rgb(0x1c, 0x18, 0x15);
 const ME_BG: Color = Color::Rgb(0x2a, 0x24, 0x1f);
 const ADD_BG: Color = Color::Rgb(0x1f, 0x33, 0x20);
 const DEL_BG: Color = Color::Rgb(0x3a, 0x20, 0x1d);
@@ -172,7 +172,7 @@ struct TermView {
 }
 
 /// A message longer than this cannot be typed. The socket takes 64 KiB a request.
-const MAX_DRAFT: usize = 8000;
+pub(super) const MAX_DRAFT: usize = 8000;
 
 pub struct Watch {
     pub id: String,
@@ -532,6 +532,20 @@ impl Watch {
             self.back.saturating_sub(rows)
         };
         Action::None
+    }
+
+    /// Text pasted as one piece (bracketed paste), not typed. It goes into
+    /// whatever is being typed, line breaks and all, and never acts: a break
+    /// in a paste is text, where a typed Enter would send. Into a terminal's
+    /// line the breaks become spaces, since that line is sent whole on Enter.
+    pub fn paste(&mut self, text: &str) {
+        let text = crate::render::paste_text(text);
+        let (line, joined) = match self.typing_to {
+            Some(_) => (&mut self.term_line, text.replace('\n', " ")),
+            None => (&mut self.draft, text),
+        };
+        let room = MAX_DRAFT.saturating_sub(line.chars().count());
+        line.extend(joined.chars().take(room));
     }
 
     /// The loop calls this once the session has accepted the message.
@@ -1236,7 +1250,11 @@ fn summary(tool: &str, output: Option<&str>) -> Option<String> {
 /// with no backticks round it; that would need a guess at what is a command,
 /// and a wrong guess colours ordinary words. Markdown rendering for the
 /// agent's own text is a separate, larger piece (not started).
-fn inline_spans(piece: &str, in_code: &mut bool, base: Style) -> (Vec<Span<'static>>, usize) {
+pub(super) fn inline_spans(
+    piece: &str,
+    in_code: &mut bool,
+    base: Style,
+) -> (Vec<Span<'static>>, usize) {
     let mut spans = Vec::new();
     let mut shown = 0;
     let mut flush = |text: &mut String, color: Option<Color>, spans: &mut Vec<Span<'static>>| {
@@ -2042,11 +2060,17 @@ fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch) {
     let inner = block.inner(area);
     let room = (inner.width as usize).saturating_sub(3);
     // The end of the draft, which is where the cursor is.
-    let clean = one_line(text, MAX_DRAFT);
+    // A paste can hold line breaks; this box is one row, so they show as ↵.
+    let clean = one_line(&text.replace('\n', "↵"), MAX_DRAFT);
     let skip = clean.chars().count().saturating_sub(room);
     let shown: String = clean.chars().skip(skip).collect();
     let mut spans = vec![Span::styled("› ", Style::new().fg(AMBER)), Span::raw(shown)];
-    spans.push(Span::styled("▏", Style::new().fg(AMBER)));
+    // A block, always drawn (the mock's cursor), in the box's own surface so
+    // it reads as a cell and not a stray character.
+    spans.push(Span::styled(
+        " ",
+        Style::new().bg(Color::Rgb(0xe8, 0xe0, 0xd4)),
+    ));
     if text.is_empty() && !hint.is_empty() {
         spans.push(Span::styled(format!(" {hint}"), Style::new().fg(FAINT)));
     }

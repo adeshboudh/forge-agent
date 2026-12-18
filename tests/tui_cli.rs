@@ -308,3 +308,27 @@ async fn a_slash_lists_the_commands_and_exit_leaves() {
     tty.send(b"exit\r");
     assert_eq!(tty.exit_code().await, 0);
 }
+
+#[tokio::test]
+async fn a_pasted_line_break_stays_in_the_prompt_and_does_not_start_a_task() {
+    let home = tempfile::tempdir().unwrap();
+    let mut tty = Tty::forge(home.path(), &[], &["tui"]);
+    tty.wait_for("agent").await;
+    // The real check that forge asked the terminal to mark pastes: the escape
+    // that turns it on (the markers below parse either way).
+    assert!(
+        tty.screen().contains("\x1b[?2004h"),
+        "bracketed paste not enabled"
+    );
+    // A paste as a terminal sends it: wrapped in the bracketed-paste markers,
+    // which forge asks for. Without them the \r would be an Enter keypress.
+    tty.send(b"\x1b[200~first\r\nsecond\x1b[201~");
+    tty.wait_for("first↵second").await;
+    // Still the start screen, still asking, nothing started.
+    let screen = tty.screen();
+    assert!(screen.contains("what should the agent do?"), "{screen}");
+    tty.send(&[0x03]);
+    assert_eq!(tty.exit_code().await, 0);
+    // And off again on the way out, so the shell is not left in that mode.
+    assert!(tty.screen().contains("\x1b[?2004l"));
+}

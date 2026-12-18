@@ -33,7 +33,10 @@ use forge::session::control::{Reply, Request, ask, send};
 use forge::session::state::session_state;
 use ratatui::DefaultTerminal;
 use ratatui::Frame;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
+};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -84,7 +87,12 @@ pub fn run(
         app.start(prompt).map_err(io::Error::other)?;
     }
     let mut terminal = ratatui::init();
+    // Without this a pasted line break arrives as an Enter keypress and sends
+    // the message half-pasted. With it the terminal wraps a paste in markers
+    // and it comes as one `Event::Paste`.
+    let _ = ratatui::crossterm::execute!(io::stdout(), EnableBracketedPaste);
     let result = event_loop(&mut terminal, &mut app);
+    let _ = ratatui::crossterm::execute!(io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     result.map(|()| app.last)
 }
@@ -115,6 +123,8 @@ struct App {
     reading: Reading,
     /// The last few CPU percentages, for the footer sparkline.
     cpu_history: Vec<u8>,
+    /// The directory the agent will work in, by name, for the start screen.
+    cwd_name: String,
     /// What the start screen says is in use: the chosen model, read from the
     /// selection file when the readings refresh, not on every frame.
     start_model: Option<String>,
@@ -158,6 +168,10 @@ impl App {
             last: None,
             reading: Reading::default(),
             cpu_history: Vec::new(),
+            cwd_name: std::env::current_dir()
+                .ok()
+                .and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| "?".into()),
             start_model: chosen_model(sessions.parent().unwrap_or(sessions)),
             sampler: Sampler::default(),
             next_refresh: Instant::now(),
@@ -411,6 +425,72 @@ impl App {
         }
     }
 
+    /// The start screen's input: a raised box with a header line (session,
+    /// directory, how much is typed) over the prompt line, and a block cursor
+    /// that is always drawn. Line breaks from a paste show as `↵`: the box is
+    /// one row, so a long or multi-line prompt shows its end.
+    ///
+    /// NAIVE: one row, scrolled sideways, as before. The mock's box grows with
+    /// the text; that needs wrapping, a taller layout and up/down keys.
+    fn draw_prompt(&self, frame: &mut Frame, area: Rect, draft: &str) {
+        let amber = Color::Rgb(0xf0, 0xa0, 0x4b);
+        let dim = Style::new().fg(Color::Rgb(0x9a, 0x8e, 0x80));
+        let ink = Color::Rgb(0xe8, 0xe0, 0xd4);
+        let block = Block::bordered()
+            .style(Style::new().bg(watch::RAISED))
+            .border_style(Style::new().fg(amber));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let (head, line) = if inner.height >= 2 {
+            (
+                Some(Rect { height: 1, ..inner }),
+                Rect {
+                    y: inner.y + 1,
+                    height: 1,
+                    ..inner
+                },
+            )
+        } else {
+            (None, inner)
+        };
+        if let Some(head) = head {
+            let bar = Style::new().bg(Color::Rgb(0x24, 0x1f, 0x1b));
+            let count = draft.chars().count();
+            let lines = draft.split('\n').count();
+            let size = if lines > 1 {
+                format!("{count} chars · {lines} lines ")
+            } else {
+                format!("{count} chars ")
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(" session: ", dim),
+                    Span::styled("new", Style::new().fg(ink)),
+                    Span::styled(" · cwd: ", dim),
+                    Span::styled(
+                        self.cwd_name.clone(),
+                        Style::new().fg(Color::Rgb(0x7f, 0xb0, 0xd6)),
+                    ),
+                ]))
+                .style(bar),
+                head,
+            );
+            frame.render_widget(
+                Paragraph::new(Span::styled(size, dim)).alignment(Alignment::Right),
+                head,
+            );
+        }
+        let flat = draft.replace('\n', "↵");
+        let room = (line.width as usize).saturating_sub(4);
+        let skip = flat.chars().count().saturating_sub(room);
+        let shown: String = flat.chars().skip(skip).collect();
+        let base = Style::new().bg(watch::RAISED);
+        let (mut spans, _) = watch::inline_spans(&shown, &mut false, base);
+        spans.insert(0, Span::styled(" › ", base.fg(amber)));
+        spans.push(Span::styled(" ", Style::new().bg(ink)));
+        frame.render_widget(Paragraph::new(Line::from(spans)), line);
+    }
+
     /// The first screen: a title, one input line, and the machine's load on
     /// the right like every other screen.
     fn draw_start(
@@ -454,7 +534,7 @@ impl App {
             Constraint::Length(if wordmark.is_some() { 6 } else { 1 }),
             Constraint::Length(2),
             Constraint::Length(1),
-            Constraint::Length(3),
+            Constraint::Length(if main.height >= 14 { 4 } else { 3 }),
             Constraint::Length(2),
             Constraint::Fill(1),
         ])
@@ -500,23 +580,7 @@ impl App {
             Paragraph::new(Span::styled("what should the agent do?", dim)),
             centred(label),
         );
-        let text: String = draft
-            .chars()
-            .rev()
-            .take(width.saturating_sub(6) as usize)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("› ", Style::new().fg(amber)),
-                Span::raw(text),
-                Span::styled("▏", Style::new().fg(amber)),
-            ]))
-            .block(Block::bordered().border_style(Style::new().fg(amber))),
-            centred(input),
-        );
+        self.draw_prompt(frame, centred(input), draft);
         if let Some((found, selected)) = popup {
             commands::draw_popup(frame, main, centred(input), found, selected);
         }
@@ -622,6 +686,39 @@ impl App {
             return flow;
         }
         self.on_screen_key(key, screen)
+    }
+
+    /// A paste, delivered whole. Never a command and never an Enter: a line
+    /// break inside it is part of the text.
+    fn on_paste(&mut self, text: &str) {
+        match &mut self.overlay {
+            // A key being pasted at the connect prompt: typed in one character
+            // at a time, as before pasting was told apart from typing.
+            Some(Overlay::Account(_)) => {
+                for c in text.chars().filter(|c| !c.is_control()) {
+                    self.on_key(
+                        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                        Size::default(),
+                    );
+                }
+                return;
+            }
+            Some(_) => return,
+            None => {}
+        }
+        let before = self.draft().to_owned();
+        match &mut self.screen {
+            Screen::Start { draft, notice } => {
+                let text = crate::render::paste_text(text);
+                let room = watch::MAX_DRAFT.saturating_sub(draft.chars().count());
+                draft.extend(text.chars().take(room));
+                *notice = None;
+            }
+            Screen::Watch(watch) => watch.paste(text),
+        }
+        if self.draft() != before {
+            self.cmd_sel = 0;
+        }
     }
 
     fn on_screen_key(&mut self, key: KeyEvent, screen: Size) -> Flow {
@@ -978,12 +1075,17 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         app.tick();
         terminal.draw(|frame| app.draw(frame))?;
         // Wakes on a key, a resize, or when something is due.
-        if event::poll(app.wait())?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-            && app.on_key(key, terminal.size()?) == Flow::Quit
-        {
-            return Ok(());
+        if event::poll(app.wait())? {
+            match event::read()? {
+                Event::Key(key)
+                    if key.kind == KeyEventKind::Press
+                        && app.on_key(key, terminal.size()?) == Flow::Quit =>
+                {
+                    return Ok(());
+                }
+                Event::Paste(text) => app.on_paste(&text),
+                _ => {}
+            }
         }
     }
 }
@@ -1165,6 +1267,105 @@ mod tests {
         }
     }
 
+    /// What is drawn on the row holding `needle`, as text, plus the background
+    /// of the cell right after the text there (the block cursor).
+    fn cell_after(app: &App, width: u16, height: u16, needle: &str) -> Option<Color> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..height).find_map(|y| {
+            let row: Vec<&str> = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
+            let text = row.concat();
+            let at = text.find(needle)? + needle.len();
+            let x = row
+                .iter()
+                .scan(0, |n, s| {
+                    let b = *n;
+                    *n += s.len();
+                    Some(b)
+                })
+                .position(|b| b == at)?;
+            Some(buffer[(x as u16, y)].bg)
+        })
+    }
+
+    #[test]
+    fn the_start_input_is_a_raised_box_with_a_header_line_and_an_always_drawn_block_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let mut app = fresh_with_model(dir.path(), &rt, Some("m"));
+        let shown = render_at(&app, 120, 30);
+        assert!(shown.contains("session: new · cwd: "), "{shown}");
+        assert!(shown.contains("0 chars"), "{shown}");
+        // Empty or not, the cursor is a lit cell right after the text.
+        let cursor = Some(Color::Rgb(0xe8, 0xe0, 0xd4));
+        assert_eq!(cell_after(&app, 120, 30, "› "), cursor);
+        type_str(&mut app, "fix --qx now");
+        let shown = render_at(&app, 120, 30);
+        assert!(
+            shown.contains("12 chars") && shown.contains("› fix --qx now"),
+            "{shown}"
+        );
+        assert_eq!(cell_after(&app, 120, 30, "› fix --qx now"), cursor);
+        // Too short for the header line: the box shrinks, the prompt stays.
+        let tiny = render_at(&app, 120, 12);
+        assert!(
+            !tiny.contains("session: new") && tiny.contains("› fix --qx now"),
+            "{tiny}"
+        );
+    }
+
+    #[test]
+    fn a_pasted_line_break_is_text_and_never_sends() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let mut app = fresh_with_model(dir.path(), &rt, Some("m"));
+        app.on_paste("first line\r\nsecond line\nthird");
+        // Still on the start screen, nothing started, the breaks are in the draft.
+        assert!(matches!(app.screen, Screen::Start { .. }));
+        assert_eq!(app.draft(), "first line\nsecond line\nthird");
+        let shown = render_at(&app, 120, 30);
+        assert!(shown.contains("first line↵second line↵third"), "{shown}");
+        assert!(shown.contains("3 lines"), "{shown}");
+    }
+
+    #[test]
+    fn a_paste_into_a_watched_session_fills_the_message_and_cannot_answer_a_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let mut app = watching(dir.path(), &rt);
+        // waiting_log has a question open. A break in a paste must not be the
+        // Enter that allows it.
+        app.on_paste("run it\nplease");
+        let Screen::Watch(w) = &app.screen else {
+            panic!()
+        };
+        assert!(w.has_question());
+        assert_eq!(w.draft_text(), "run it\nplease");
+    }
+
+    #[test]
+    fn a_pasted_key_goes_into_the_connect_prompt_not_the_draft() {
+        let rt = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let net = FakeNet {
+            models: vec!["gpt-a".into()],
+            reject: false,
+            fits: true,
+        };
+        let mut app = account_app(&rt, dir.path(), net);
+        type_str(&mut app, "/connect");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        app.on_key(press(KeyCode::Down), SCREEN);
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        app.on_paste(&format!("{SECRET}\n"));
+        let shown = render(&app);
+        assert!(!shown.contains(SECRET) && shown.contains("••••"), "{shown}");
+        assert!(app.draft().is_empty());
+        // The break did not submit it: still asking.
+        assert!(matches!(app.overlay, Some(Overlay::Account(_))));
+    }
+
     #[test]
     fn with_no_model_chosen_the_start_screen_says_how_to_get_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -1185,7 +1386,7 @@ mod tests {
         let shown = render(&app);
         println!("{shown}");
         assert!(shown.contains("what should the agent do?"));
-        assert!(shown.contains("› fix i▏"), "{shown}");
+        assert!(shown.contains("› fix i"), "{shown}");
         assert!(shown.contains(" Enter  start"));
     }
 
