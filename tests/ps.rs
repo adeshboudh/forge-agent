@@ -18,6 +18,7 @@ fn start(cwd: &str, input: &str) -> EventPayload {
         provider: "fake".into(),
         model: "fake-1".into(),
         context_window: None,
+        mode: None,
     }
 }
 

@@ -232,6 +232,8 @@ pub struct Watch {
     asked: usize,
     denied: usize,
     model: Option<String>,
+    /// The permission mode the latest run started in, for the header.
+    mode: Option<String>,
     window: Option<u64>,
     /// The latest request's input tokens: about how full the context is.
     tokens: Option<u64>,
@@ -287,6 +289,7 @@ impl Watch {
             asked: 0,
             denied: 0,
             model: None,
+            mode: None,
             window: None,
             tokens: None,
             total_in: 0,
@@ -328,9 +331,11 @@ impl Watch {
             EventPayload::RunStart {
                 model,
                 context_window,
+                mode,
                 ..
             } => {
                 self.model = Some(one_line(model, 60));
+                self.mode = mode.as_deref().map(|m| one_line(m, 12));
                 self.window = *context_window;
             }
             EventPayload::Usage {
@@ -2032,6 +2037,10 @@ fn draw_header(frame: &mut Frame, area: Rect, watch: &Watch, level: Level, tick:
         }
         right.push(Span::styled("◆ ", Style::new().fg(AMBER)));
         right.push(Span::styled(model.clone(), dim));
+        // The mode rides with the model, as in the mock: "glm-5 · work".
+        if let Some(mode) = &watch.mode {
+            right.push(Span::styled(format!(" · {mode}"), dim));
+        }
     }
     if !watch.queued.is_empty() {
         right.push(Span::styled(" · ", dim));
@@ -2170,6 +2179,7 @@ mod tests {
             asked: 0,
             denied: 0,
             model: None,
+            mode: None,
             window: None,
             tokens: None,
             total_in: 0,
@@ -2366,6 +2376,7 @@ mod tests {
                     provider: "p".into(),
                     model: "m".into(),
                     context_window: None,
+                    mode: None,
                 },
                 0,
             ),
@@ -3331,6 +3342,7 @@ mod tests {
             provider: "meta".into(),
             model: "muse-spark-1.3".into(),
             context_window: Some(128_000),
+            mode: Some("work".into()),
         });
         w.apply(&EventPayload::Usage {
             input_tokens: 12_000,
@@ -3462,6 +3474,10 @@ mod tests {
         let head = wide.lines().next().unwrap();
         assert!(head.contains("◈ 12.4k tokens"), "{head}");
         assert!(head.contains("◆ glm-5"), "{head}");
+        w.mode = Some("work".into());
+        let wide = screen_sized(&w, 0, 120, 20);
+        let head = wide.lines().next().unwrap();
+        assert!(head.contains("◆ glm-5 · work"), "{head}");
         // The pill says "forging", so the state word is not repeated.
         assert!(!head.contains("running"), "{head}");
         // Narrow: the model stays, the token count goes.

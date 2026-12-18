@@ -1025,6 +1025,7 @@ mod tests {
                     provider: "p".into(),
                     model: "m".into(),
                     context_window: None,
+                    mode: None,
                 },
             ),
             line(

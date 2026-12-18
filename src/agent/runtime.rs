@@ -166,6 +166,7 @@ impl Runtime {
             provider: self.provider.id().into(),
             model: self.model(),
             context_window: self.config.compaction.as_ref().map(|c| c.context_window),
+            mode: Some(self.config.mode.label().into()),
         };
         out.emit(0, start).await?;
         // A log a dead process left behind may end in calls with no result.

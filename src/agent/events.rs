@@ -79,6 +79,11 @@ pub enum EventPayload {
         /// logs written before this field existed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context_window: Option<u64>,
+        /// The permission mode the run started in ("plan", "work", ...), so a
+        /// viewer can say what the agent may do without being the one that
+        /// holds the setting. Absent in logs written before this field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
     },
     #[serde(rename = "run.end")]
     RunEnd { reason: StopReason },

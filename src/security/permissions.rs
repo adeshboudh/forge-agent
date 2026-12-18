@@ -31,6 +31,19 @@ pub enum PermissionMode {
     Sandbox,
 }
 
+impl PermissionMode {
+    /// The word a log or a header shows. Lowercase, and stable: it is written
+    /// into session logs, so renaming one would orphan old logs' display.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Work => "work",
+            Self::Full => "full",
+            Self::Sandbox => "sandbox",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionDecision {
     Allow,
