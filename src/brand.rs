@@ -58,6 +58,45 @@ fn spark_in(mood: Mood, ascii: bool) -> &'static str {
     }
 }
 
+/// Forge Sparks: the hammer with sparks drifting off it. The header shows it
+/// while the agent works. Seven frames, eight cells wide in both sets, from the
+/// Stitch mock (`forge_tui_watching_session`, "1. Forge Sparks"). The mock steps
+/// every 110 ms; the screen's clock is 80 ms a tick, so it runs a little fast.
+pub fn forge_sparks(tick: u64) -> &'static str {
+    forge_sparks_in(tick, ascii())
+}
+
+fn forge_sparks_in(tick: u64, ascii: bool) -> &'static str {
+    const FANCY: [&str; 7] = [
+        "⚒       ",
+        "⚒✦      ",
+        "⚒ ✦ ·   ",
+        "⚒  ✦ ˚  ",
+        "⚒   · ⊹ ",
+        "⚒     · ",
+        "⚒       ",
+    ];
+    const PLAIN: [&str; 7] = [
+        "T       ", "T*      ", "T * .   ", "T  * '  ", "T   . + ", "T     . ", "T       ",
+    ];
+    let frames = if ascii { &PLAIN } else { &FANCY };
+    frames[(tick % frames.len() as u64) as usize]
+}
+
+/// Braille Orbit: two braille cells that chase each other round. The active
+/// step shows it while the model writes ("3. Braille Orbit" in the same mock).
+/// Two cells wide in both sets.
+pub fn orbit(tick: u64) -> &'static str {
+    orbit_in(tick, ascii())
+}
+
+fn orbit_in(tick: u64, ascii: bool) -> &'static str {
+    const FANCY: [&str; 8] = ["⣾⠁", "⣽⠂", "⣻⠄", "⢿⡀", "⡿⢀", "⣟⠠", "⣯⠐", "⣷⠈"];
+    const PLAIN: [&str; 8] = ["| ", "/ ", "- ", "\\ ", "| ", "/ ", "- ", "\\ "];
+    let frames = if ascii { &PLAIN } else { &FANCY };
+    frames[(tick % frames.len() as u64) as usize]
+}
+
 /// The logo as text, for a terminal that can draw it.
 pub fn banner() -> &'static str {
     banner_in(ascii())
@@ -154,6 +193,34 @@ mod tests {
             spark_in(Mood::Working(3), false)
         );
         assert_eq!(spark_in(Mood::Ready, false), "✦  ");
+    }
+
+    #[test]
+    fn forge_sparks_has_seven_frames_that_move_and_a_plain_twin_of_the_same_width() {
+        let fancy: Vec<_> = (0..7).map(|t| forge_sparks_in(t, false)).collect();
+        assert!(fancy.iter().any(|f| *f != fancy[0]), "it never moves");
+        for t in 0..7 {
+            let (a, b) = (forge_sparks_in(t, false), forge_sparks_in(t, true));
+            assert_eq!(width(a), 8, "{a:?}");
+            assert_eq!(width(a), width(b), "frame {t}");
+            assert!(b.is_ascii(), "{b:?}");
+        }
+        // It loops.
+        assert_eq!(forge_sparks_in(0, false), forge_sparks_in(7, false));
+    }
+
+    #[test]
+    fn the_orbit_visits_eight_different_frames_two_cells_wide() {
+        let mut seen: Vec<_> = (0..8).map(|t| orbit_in(t, false)).collect();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 8);
+        for t in 0..8 {
+            assert_eq!(width(orbit_in(t, false)), 2);
+            assert_eq!(width(orbit_in(t, true)), 2);
+            assert!(orbit_in(t, true).is_ascii());
+        }
+        assert_eq!(orbit_in(0, false), orbit_in(8, false));
     }
 
     #[test]

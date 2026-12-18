@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use forge::agent::events::{ApprovalChoice, EventPayload, StopReason};
-use forge::brand::{Mood, spark};
+use forge::brand::{Mood, forge_sparks, orbit, spark};
 use forge::session::SessionError;
 use forge::session::follow::Follower;
 use forge::session::state::SessionState;
@@ -1479,8 +1479,8 @@ pub fn draw(
     let mut lines = tail(shown, inner.width as usize, room, look.tick);
     if working {
         let mut cue = vec![Span::styled(
-            format!("{} ", spinner(look.tick)),
-            Style::new().fg(AMBER),
+            format!("{} ", orbit(look.tick)),
+            Style::new().fg(GREEN),
         )];
         cue.extend(shimmer("working", look.tick));
         lines.push(Line::from(cue));
@@ -1990,12 +1990,24 @@ fn draw_header(frame: &mut Frame, area: Rect, watch: &Watch, level: Level, tick:
     } else {
         Mood::Ready
     };
-    let left = Line::from(vec![
+    let mut left = vec![
         Span::styled(spark(mood), Style::new().fg(GLOW)),
         Span::styled("forge", Style::new().fg(AMBER).add_modifier(Modifier::BOLD)),
         Span::styled("  session ", dim),
         Span::raw(one_line(&watch.id, 40)),
-    ]);
+    ];
+    // While it works, the hammer throws sparks and the pill says which turn.
+    // Dropped on a narrow screen, where it would run into the right-hand side.
+    if watch.working() && area.width >= 90 {
+        let turn = match watch.turn {
+            0 => "forging".to_owned(),
+            n => format!("forging · turn {n}"),
+        };
+        left.push(Span::styled("  │ ", Style::new().fg(FAINT)));
+        left.push(Span::styled(forge_sparks(tick), Style::new().fg(AMBER)));
+        left.push(Span::raw(turn));
+    }
+    let left = Line::from(left);
     let (text, color) = status(watch);
     let mut right = vec![Span::styled(text, Style::new().fg(color))];
     if let Some(model) = &watch.model {
@@ -3420,8 +3432,39 @@ mod tests {
         assert!(spark_shown(&w, Mood::Failed), "{}", screen_tick(&w, 0));
     }
 
+    #[test]
+    fn the_header_pill_throws_sparks_and_counts_turns_only_while_working() {
+        let mut w = watch();
+        w.state = Some(SessionState::Running);
+        w.turn = 3;
+        let wide = |w: &Watch, tick| screen_sized(w, tick, 120, 20);
+        let (a, b) = (wide(&w, 0), wide(&w, 2));
+        assert!(a.contains("forging · turn 3"), "{a}");
+        assert!(a.contains(forge::brand::forge_sparks(0).trim_end()), "{a}");
+        assert!(b.contains(forge::brand::forge_sparks(2).trim_end()), "{b}");
+        assert_ne!(a, b);
+        // Not working: no pill.
+        w.state = Some(SessionState::Completed);
+        let idle = wide(&w, 0);
+        assert!(!idle.contains("forging"), "{idle}");
+    }
+
+    #[test]
+    fn the_working_line_shows_the_orbit_and_it_turns() {
+        let mut w = watch();
+        w.state = Some(SessionState::Running);
+        let (a, b) = (screen_tick(&w, 0), screen_tick(&w, 3));
+        assert!(a.contains(forge::brand::orbit(0)), "{a}");
+        assert!(b.contains(forge::brand::orbit(3)), "{b}");
+        assert!(!a.contains(forge::brand::orbit(3)), "{a}");
+    }
+
     fn screen_tick(w: &Watch, tick: u64) -> String {
-        let backend = ratatui::backend::TestBackend::new(100, 20);
+        screen_sized(w, tick, 100, 20)
+    }
+
+    fn screen_sized(w: &Watch, tick: u64, width: u16, height: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(width, height);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal
             .draw(|f| {
