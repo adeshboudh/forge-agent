@@ -61,6 +61,8 @@ const GREEN: Color = Color::Rgb(0x8f, 0xbf, 0x7f);
 const RED: Color = Color::Rgb(0xe0, 0x6c, 0x5a);
 const DIM: Color = Color::Rgb(0x9a, 0x8e, 0x80);
 const FAINT: Color = Color::Rgb(0x6f, 0x65, 0x5a);
+/// The mock's raised surface, for the input box.
+const RAISED: Color = Color::Rgb(0x1c, 0x18, 0x15);
 const ME_BG: Color = Color::Rgb(0x2a, 0x24, 0x1f);
 const ADD_BG: Color = Color::Rgb(0x1f, 0x33, 0x20);
 const DEL_BG: Color = Color::Rgb(0x3a, 0x20, 0x1d);
@@ -2030,10 +2032,15 @@ fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch) {
             "message the agent while it works",
         )
     };
+    // The raised surface of the mock (#1c1815): the box is a filled block, not
+    // only an outline.
+    let surface = Style::new().bg(RAISED);
     let block = Block::bordered()
         .title(title)
+        .style(surface)
         .border_style(Style::new().fg(AMBER));
-    let room = block.inner(area).width.saturating_sub(3) as usize;
+    let inner = block.inner(area);
+    let room = (inner.width as usize).saturating_sub(3);
     // The end of the draft, which is where the cursor is.
     let clean = one_line(text, MAX_DRAFT);
     let skip = clean.chars().count().saturating_sub(room);
