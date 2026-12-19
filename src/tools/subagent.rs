@@ -29,19 +29,21 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use super::ask_manager::AskManager;
+use super::edit_file::EditFile;
 use super::find_files::FindFiles;
 use super::grep::Grep;
 use super::list_directory::ListDirectory;
 use super::read_file::ReadFile;
+use super::write_file::WriteFile;
 use super::registry::ToolRegistry;
 use super::tool::{BoxFuture, Invocation, Tool, ToolContext, ToolOutcome, ToolRisk, truncate};
 use crate::agent::events::{EventPayload, StopReason};
 use crate::agent::runtime::{RunConfig, Runtime};
 use crate::agents::profile::{Kind, Profile};
 use crate::providers::provider::LlmProvider;
-use crate::security::permissions::PermissionMode;
 use crate::session::EventLog;
-use crate::session::store::{JsonlSession, log_path};
+use crate::session::store::{JsonlSession, log_path, read_events};
 use std::path::PathBuf;
 
 /// The most a report may be: it goes into the parent's context, and a long one
@@ -51,8 +53,13 @@ const MAX_REPORT: usize = 8_000;
 const CHILD_TURNS: u32 = 15;
 const CHILD_CALLS: u32 = 40;
 
-/// What a sub-agent may use, whatever its profile asks for.
+/// What a sub-agent has when its profile lists no tools: only looking.
 const READ_ONLY: [&str; 4] = ["find_files", "grep", "list_directory", "read_file"];
+/// What a profile may add by listing it. A worker that edits is a choice made
+/// in the profile file, not something a model can ask for. `bash` is not here:
+/// a worker's questions are answered for it, and a command can do what the
+/// destructive refusal is meant to stop, which nothing yet tells from a safe one.
+const EDITING: [&str; 2] = ["write_file", "edit_file"];
 
 pub struct SpawnSubagent {
     provider: Arc<dyn LlmProvider>,
@@ -60,6 +67,10 @@ pub struct SpawnSubagent {
     sessions: PathBuf,
     parent: String,
     profiles: Vec<Profile>,
+    /// Which profile each worker started by this process was, so a resume
+    /// does not depend on reading the parent's log back. After a restart the
+    /// map is empty, and the parent's log answers instead.
+    started: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl SpawnSubagent {
@@ -81,6 +92,7 @@ impl SpawnSubagent {
             sessions,
             parent,
             profiles,
+            started: Default::default(),
         })
     }
 }
@@ -90,28 +102,35 @@ impl SpawnSubagent {
 fn child_registry(wanted: Option<&[String]>) -> Result<ToolRegistry, String> {
     if let Some(names) = wanted {
         for name in names {
-            if !READ_ONLY.contains(&name.as_str()) {
+            if !READ_ONLY.contains(&name.as_str()) && !EDITING.contains(&name.as_str()) {
                 return Err(format!(
                     "profile asks for tool \"{name}\", which a sub-agent may not have yet \
-                     (read-only tools only: {})",
-                    READ_ONLY.join(", ")
+                     (it may have: {}, {})",
+                    READ_ONLY.join(", "),
+                    EDITING.join(", ")
                 ));
             }
         }
     }
     let allowed = |name: &str| wanted.is_none_or(|w| w.iter().any(|n| n == name));
     let mut registry = ToolRegistry::default();
-    let all: [(&str, Arc<dyn Tool>); 4] = [
-        ("find_files", Arc::new(FindFiles)),
-        ("grep", Arc::new(Grep)),
-        ("list_directory", Arc::new(ListDirectory)),
-        ("read_file", Arc::new(ReadFile)),
+    let all: [(&str, Arc<dyn Tool>, bool); 6] = [
+        ("find_files", Arc::new(FindFiles), true),
+        ("grep", Arc::new(Grep), true),
+        ("list_directory", Arc::new(ListDirectory), true),
+        ("read_file", Arc::new(ReadFile), true),
+        // Only when the profile names them: `None` means the read-only set.
+        ("write_file", Arc::new(WriteFile), false),
+        ("edit_file", Arc::new(EditFile), false),
     ];
-    for (name, tool) in all {
-        if allowed(name) {
+    for (name, tool, by_default) in all {
+        let listed = wanted.is_some_and(|w| w.iter().any(|n| n == name));
+        if (wanted.is_none() && by_default) || (wanted.is_some() && listed && allowed(name)) {
             registry.register(tool)?;
         }
     }
+    // Whatever the profile lists, a worker can always ask.
+    registry.register(Arc::new(AskManager))?;
     Ok(registry)
 }
 
@@ -121,14 +140,21 @@ impl Tool for SpawnSubagent {
     }
 
     fn description(&self) -> &'static str {
-        "Hand a bounded, read-only job (explore code, find where something is, review a file) \
-         to a sub-agent that starts with a fresh context and returns only a short report. Use \
-         it when the answer needs many reads you do not want in your own context. Write a \
-         complete brief: the sub-agent knows nothing of this conversation. It cannot edit \
-         files or run commands."
+        "Hand a bounded job (explore code, find where something is, review a file, or change \
+         the files its profile allows) to a sub-agent that starts with a fresh context and \
+         returns only a short report. Use it when the work needs many reads you do not want \
+         in your own context. Write a complete brief: the sub-agent knows nothing of this \
+         conversation, and name the files it may change. It cannot run commands, and it is \
+         never allowed more than you are (in plan mode it cannot edit). If a sub-agent comes back with a question, answer it yourself \
+         if you can, or ask the user, then call this again with `resume` (its session) and \
+         `answer` to let it go on."
     }
 
-    // The child is read-only, so spawning is too: plan mode may use it.
+    // NAIVE: spawning is called read-only so plan mode may use it, even though
+    // a worker with editing tools in a work or full mode can change files, its
+    // questions answered for it. In plan mode the worker is in plan mode too,
+    // so it changes nothing there. A per-call risk (a profile's tools decide)
+    // would make the manager ask once per delegation in work mode.
     fn risk(&self) -> ToolRisk {
         ToolRisk::ReadOnly
     }
@@ -153,8 +179,17 @@ impl Tool for SpawnSubagent {
                     "description": "The whole task, written out: what to find or check, \
                                     where to look, and what form the report should take.",
                 },
+                "resume": {
+                    "type": "string",
+                    "description": "Instead of profile and brief: the session of a sub-agent \
+                                    that stopped with a question, to run again.",
+                },
+                "answer": {
+                    "type": "string",
+                    "description": "With resume: the answer to its question.",
+                },
             },
-            "required": ["profile", "brief"],
+            "required": [],
             "additionalProperties": false,
         })
     }
@@ -168,6 +203,9 @@ impl Tool for SpawnSubagent {
                 .map(str::to_owned)
                 .ok_or_else(|| format!("Invalid arguments for spawn_subagent: {key} is required"))
         };
+        if args.get("resume").is_some() {
+            return self.prepare_resume(&text("resume")?, &text("answer")?);
+        }
         let (profile, brief) = (text("profile")?, text("brief")?);
         let Some(found) = self.profiles.iter().find(|p| p.name == profile).cloned() else {
             let names: Vec<&str> = self.profiles.iter().map(|p| p.name.as_str()).collect();
@@ -188,17 +226,97 @@ impl Tool for SpawnSubagent {
         let registry = child_registry(tools.as_deref())?;
         // Chosen now, so `announce` and `execute` agree on it.
         let session = self.next_session()?;
+        self.started
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session.clone(), found.name.clone());
         Ok(Box::new(Prepared {
             tool: self,
             profile: found,
             brief,
             registry,
             session,
+            answer: None,
         }))
     }
 }
 
 impl SpawnSubagent {
+    /// Run a worker that stopped on a question again, with the answer. Only a
+    /// session of this parent, and only one whose last run ended on a
+    /// question: anything else is refused, so `resume` cannot be used to
+    /// restart finished work or to reach another session's log.
+    fn prepare_resume(
+        self: Arc<Self>,
+        session: &str,
+        answer: &str,
+    ) -> Result<Box<dyn Invocation>, String> {
+        let own = format!("{}-sub-", self.parent);
+        let ours = session
+            .strip_prefix(&own)
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        if !ours {
+            return Err(format!(
+                "\"{session}\" is not one of this session's sub-agents (they are named \
+                 {own}<number>)"
+            ));
+        }
+        let child = read_events(&log_path(&self.sessions, session))
+            .map_err(|_| format!("no sub-agent session \"{session}\""))?;
+        let paused = child.iter().rev().find_map(|e| match &e.payload {
+            EventPayload::RunEnd { reason } => Some(*reason),
+            _ => None,
+        }) == Some(StopReason::NeedsInput);
+        if !paused {
+            return Err(format!(
+                "sub-agent {session} is not waiting for an answer; only one that stopped with a \
+                 question can be resumed"
+            ));
+        }
+        // Which profile it was: the parent's log says, next to the session.
+        let remembered = self
+            .started
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session)
+            .cloned();
+        let name = remembered
+            .or_else(|| {
+                read_events(&log_path(&self.sessions, &self.parent))
+                    .ok()
+                    .and_then(|events| {
+                        events.into_iter().rev().find_map(|e| match e.payload {
+                            EventPayload::SubagentStart {
+                                session: s,
+                                profile,
+                                ..
+                            } if s == session => Some(profile),
+                            _ => None,
+                        })
+                    })
+            })
+            .ok_or_else(|| format!("cannot tell which profile {session} was"))?;
+        let found = self
+            .profiles
+            .iter()
+            .find(|p| p.name == name)
+            .cloned()
+            .ok_or_else(|| format!("the profile \"{name}\" is no longer defined"))?;
+        let Kind::Native { tools, .. } = &found.kind else {
+            return Err("that profile runs another program".into());
+        };
+        let registry = child_registry(tools.as_deref())?;
+        let brief = String::new();
+        Ok(Box::new(Prepared {
+            tool: self,
+            profile: found,
+            brief,
+            registry,
+            session: session.to_owned(),
+            answer: Some(answer.to_owned()),
+        }))
+    }
+
     /// The first `<parent>-sub-<n>` with no log yet.
     fn next_session(&self) -> Result<String, String> {
         for n in 1..=999 {
@@ -217,6 +335,8 @@ struct Prepared {
     brief: String,
     registry: ToolRegistry,
     session: String,
+    /// Set when this runs a paused worker again: the manager's answer.
+    answer: Option<String>,
 }
 
 impl Invocation for Prepared {
@@ -234,27 +354,70 @@ impl Invocation for Prepared {
     }
 }
 
+/// The question a worker stopped on: the `ask_manager` call's own text.
+fn asked(log: &JsonlSession) -> Option<String> {
+    log.events().iter().rev().find_map(|e| match &e.payload {
+        EventPayload::ToolCall { tool, args, .. } if tool == "ask_manager" => args
+            .get("question")
+            .and_then(|q| q.as_str())
+            .map(|q| truncate(q, MAX_REPORT).0),
+        _ => None,
+    })
+}
+
 impl Prepared {
     async fn run(self, ctx: ToolContext) -> ToolOutcome {
-        let mut log = match JsonlSession::create(&self.tool.sessions, &self.session) {
+        let opened = match &self.answer {
+            Some(_) => JsonlSession::open(&self.tool.sessions, &self.session),
+            None => JsonlSession::create(&self.tool.sessions, &self.session),
+        };
+        let mut log = match opened {
             Ok(log) => log,
             Err(e) => return ToolOutcome::fail(format!("cannot start the sub-agent: {e}")),
         };
         let mut config = RunConfig::new(String::new(), ctx.workspace_root.clone());
-        config.mode = PermissionMode::Plan;
+        // The manager's own mode, as it is now: a worker is never more
+        // permitted than the agent that started it. In plan mode it cannot
+        // edit even if its profile lists the tools. Its questions are
+        // answered for it (allowed, or refused if destructive), and the log
+        // says so; nobody can be asked in the middle of a call.
+        config.mode = ctx.mode;
+        config.auto_allow = true;
         config.max_turns = CHILD_TURNS;
         config.max_tool_calls = CHILD_CALLS;
         config.max_output_bytes = ctx.max_output_bytes;
+        let edits = EDITING.iter().any(|n| self.registry.get(n).is_some());
         let runtime = Runtime::new(self.tool.provider.clone(), Arc::new(self.registry), config);
         // A fresh context: the profile's instructions and the brief, nothing
         // of the parent's conversation. NAIVE: they go in as the first
         // message, not as a system prompt of their own.
-        let input = format!(
+        // Resumed: the log already holds its history, so the answer is all
+        // that is new. The runtime reads the whole log as the conversation.
+        let input = if let Some(answer) = &self.answer {
+            format!(
+                "The manager's answer to your question:\n{answer}\n\nGo on with the task, and \
+                 finish with the short report."
+            )
+        } else {
+            format!(
             "You are the \"{}\" sub-agent. {}\n\nTask from the main agent:\n{}\n\n\
-             You can only read. When you are done, answer with a short report of what you \
-             found, naming files and lines, and nothing else.",
-            self.profile.name, self.profile.instructions, self.brief
-        );
+             {} When you are done, answer with a short report of what you found or changed, \
+             naming files and lines, and nothing else. If you cannot go on without a \
+             decision or a fact the code does not hold, call ask_manager once with one \
+             specific question, instead of guessing.",
+                self.profile.name,
+                self.profile.instructions,
+                self.brief,
+                // NAIVE: which files it may change is the brief's word, kept by
+                // the manager dividing the work so no two workers share one.
+                // No code checks the paths yet.
+                if edits {
+                    "You may change only the files the task names."
+                } else {
+                    "You can only read."
+                }
+            )
+        };
         // Nobody watches the child through this channel; a screen follows its
         // log file. The receiver is dropped at once on purpose: a receiver
         // that is kept but never read fills up, and the loop then waits on it
@@ -271,7 +434,19 @@ impl Prepared {
             _ => None,
         });
         let metadata = json!({"session": self.session, "profile": self.profile.name});
+        // Stopped to ask: the question is the result, with where to resume.
+        let question = (matches!(reason, Ok(StopReason::NeedsInput)))
+            .then(|| asked(&log))
+            .flatten();
         let mut outcome = match (reason, report) {
+            (Ok(StopReason::NeedsInput), _) => ToolOutcome::success(format!(
+                "sub-agent {} needs an answer before it can go on:\n{}\nAnswer it yourself if \
+                 you can, or ask the user in your reply. Then call spawn_subagent with \
+                 resume \"{}\" and your answer to let it go on.",
+                self.session,
+                question.unwrap_or_else(|| "(no question was recorded)".into()),
+                self.session,
+            )),
             (Ok(StopReason::FinalResponse), Some(text)) => {
                 ToolOutcome::success(truncate(&text, MAX_REPORT).0)
             }

@@ -57,7 +57,10 @@ pub fn is_secret(relative: &Path) -> bool {
         "id_ed25519",
         "id_rsa",
     ];
-    const TEMPLATES: [&str; 3] = [".env.example", ".env.sample", ".env.template"];
+    // A template names the variables and holds no values, so it may be read:
+    // `.env.example`, and as well `.env.staging.example` or
+    // `.env.production.sample`. Anything else that starts with `.env` is not.
+    const TEMPLATE_ENDS: [&str; 3] = [".example", ".sample", ".template"];
 
     let lower: Vec<String> = relative
         .components()
@@ -69,7 +72,7 @@ pub fn is_secret(relative: &Path) -> bool {
     let Some(name) = lower.last().map(String::as_str) else {
         return false;
     };
-    if TEMPLATES.contains(&name) {
+    if name.starts_with(".env.") && TEMPLATE_ENDS.iter().any(|end| name.ends_with(end)) {
         return false;
     }
     NAMES.contains(&name)

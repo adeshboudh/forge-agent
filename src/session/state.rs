@@ -56,11 +56,14 @@ fn derive(events: &[Event], held: bool) -> SessionState {
         }
     }
     match ended {
-        Some(StopReason::FinalResponse) => SessionState::Completed,
+        // NAIVE: a worker waiting for its manager's answer is shown as done;
+        // a state of its own (paused) comes when something needs to tell them apart.
+        Some(StopReason::FinalResponse | StopReason::NeedsInput) => SessionState::Completed,
         Some(StopReason::Cancelled) => SessionState::Cancelled,
         Some(
             StopReason::MaxTurns
             | StopReason::MaxToolCalls
+            | StopReason::TimeLimit
             | StopReason::BudgetExhausted
             | StopReason::PolicyBlocked
             | StopReason::Error,

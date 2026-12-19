@@ -51,7 +51,7 @@ ENV_BIN = "/opt/miniconda3/envs/testbed/bin"
 
 IN_CONTAINER = r"""
 export PATH={env_bin}:$PATH
-timeout {timeout} forge --model {model} --mode sandbox --max-turns {turns} --max-tool-calls {calls} "$(cat /run/prompt.txt)" > /root/.forge-agent/forge.out 2> /root/.forge-agent/forge.err
+timeout {timeout} forge --model {model} --mode sandbox --max-turns {turns} --max-tool-calls {calls} --time-limit {budget} "$(cat /run/prompt.txt)" > /root/.forge-agent/forge.out 2> /root/.forge-agent/forge.err
 echo $? > /root/.forge-agent/exit
 cd /testbed && git add -A >/dev/null 2>&1 && git diff --cached > /root/.forge-agent/patch.diff
 # forge ran as root and keeps its session folder private to its user. This
@@ -162,6 +162,9 @@ def run_task(task: dict, args, run_dir: Path) -> dict:
         model=shlex.quote(args.model),
         turns=args.max_turns,
         calls=args.max_tool_calls,
+        # Forge stops itself a minute before `timeout` kills it, so the log
+        # ends with run.open and run.end instead of nothing.
+        budget=max(args.timeout - 60, 1),
     )
     name = f"forge-swe-{args.run_id}-{re.sub(r'[^a-zA-Z0-9_.-]', '-', iid)}"
     command = [

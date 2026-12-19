@@ -37,8 +37,15 @@ pub enum StopReason {
     Cancelled,
     MaxTurns,
     MaxToolCalls,
+    /// The wall-clock budget ran out. Written by forge itself, with `run.open`,
+    /// instead of the run being killed from outside with nothing recorded.
+    TimeLimit,
     BudgetExhausted,
     PolicyBlocked,
+    /// A sub-agent asked its manager a question and stopped to wait for the
+    /// answer. Only a worker's run ends this way; the session can be resumed
+    /// with the answer.
+    NeedsInput,
     Error,
 }
 

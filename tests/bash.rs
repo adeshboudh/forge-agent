@@ -40,6 +40,7 @@ impl Fixture {
             max_output_bytes: 20_000,
             call_id: call_id.into(),
             artifacts_dir: Some(self.artifacts()),
+            mode: forge::security::permissions::PermissionMode::Work,
         }
     }
 

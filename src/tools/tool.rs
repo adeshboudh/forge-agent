@@ -72,6 +72,10 @@ pub struct ToolContext {
     pub call_id: String,
     /// Where this session keeps full command output.
     pub artifacts_dir: Option<PathBuf>,
+    /// The permission mode this call was judged under. A tool that starts
+    /// another agent hands it on, so the worker is never more permitted than
+    /// the agent that started it.
+    pub mode: crate::security::permissions::PermissionMode,
 }
 
 /// Cut `text` to the limit and say so. The model must know the view is partial.

@@ -148,6 +148,9 @@ fn rejects_secret_files_by_name() {
         "credentials.json",
         ".ssh/config",
         ".aws/anything",
+        // Not a template: a template's name ENDS in example, sample or template.
+        ".env.example.local",
+        ".env.production",
     ] {
         assert_rejected(input, &root, "secrets file");
     }
@@ -172,6 +175,8 @@ fn allows_templates_and_lookalikes() {
     for input in [
         ".env.example",
         ".env.sample",
+        ".env.staging.example",
+        ".env.production.example",
         "src/env.rs",
         "monkey.txt",
         "id_rsa.pub",

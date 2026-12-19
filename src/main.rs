@@ -152,6 +152,10 @@ struct Limits {
     /// Most tool calls in one run [default: 100]
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     max_tool_calls: Option<u32>,
+    /// Most seconds one run may take; at the limit it stops and records what
+    /// is open [default: none]
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+    time_limit: Option<u64>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -492,6 +496,9 @@ fn worker_args(
     if let Some(n) = limits.max_tool_calls {
         args.extend(["--max-tool-calls".into(), n.to_string()]);
     }
+    if let Some(n) = limits.time_limit {
+        args.extend(["--time-limit".into(), n.to_string()]);
+    }
     if let Some(id) = resume {
         args.extend(["--resume".into(), id.clone()]);
     }
@@ -741,6 +748,7 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     if let Some(n) = cli.limits.max_tool_calls {
         config.max_tool_calls = n;
     }
+    config.time_limit = cli.limits.time_limit.map(std::time::Duration::from_secs);
     let cancel = CancellationToken::new();
     // A worker has no terminal, so approvals and cancellation arrive on its
     // socket. The session's lock is held by now, which is what makes it safe

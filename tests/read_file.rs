@@ -32,6 +32,7 @@ async fn read_with(dir: &TempDir, args: Value, max_output_bytes: usize) -> ToolO
         max_output_bytes,
         call_id: "t".into(),
         artifacts_dir: None,
+        mode: forge::security::permissions::PermissionMode::Work,
     };
     match tool.prepare(args) {
         Ok(invocation) => invocation.execute(ctx).await,

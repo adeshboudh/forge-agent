@@ -46,6 +46,11 @@ fn current_todos(history: &[Event]) -> Vec<TodoItem> {
 
 pub struct Budget {
     pub turns_left: u32,
+    pub turns_total: u32,
+    /// Time left and the whole budget, when the run has a wall-clock limit.
+    pub time: Option<(std::time::Duration, std::time::Duration)>,
+    /// This is the turn with no tools: the model must report.
+    pub wrap_up: bool,
     pub calls_left: u32,
     /// What the finish gate found when the model last tried to end the run.
     pub unfinished: Option<String>,
@@ -134,6 +139,58 @@ pub fn stale_check(history: &[Event], args: &Value) -> Option<String> {
     ))
 }
 
+/// Why this `todo_write` must be refused, when it rewrites the list to make
+/// the work look smaller or its proof weaker: an open item dropped, or the
+/// `check` of an item removed or swapped for another command. Without this the
+/// model can leave a hard item out, or replace `cargo test` with `true`, and
+/// then mark the rest done. `None` when the list may go ahead.
+///
+/// Only a list written in the current run is protected. A new run starts from
+/// a person's message, and that person may be changing course; the model alone
+/// cannot start one. A worker run again with an answer is a new run too.
+///
+/// NAIVE: rewording an open item ("fix the bug" to "look at the bug") is not
+/// caught, and the check's command is judged by its text, so a different
+/// command that proves less is only stopped if it is named in place of the
+/// original. Production harnesses keep the plan out of the model's hands
+/// (the manager owns it); here the model owns it and this is the fence.
+pub fn tampered(history: &[Event], args: &Value) -> Option<String> {
+    let items: Vec<TodoItem> = serde_json::from_value(args["items"].clone()).ok()?;
+    let this_run = history
+        .iter()
+        .rposition(|e| matches!(e.payload, EventPayload::RunStart { .. }))
+        .map_or(history, |i| &history[i..]);
+    // The call being judged is already in the log; only a list that was
+    // accepted earlier in this run counts.
+    if current_todos(this_run).is_empty() {
+        return None;
+    }
+    let mut problems = Vec::new();
+    for old in current_todos(history) {
+        let now = items.iter().find(|i| i.id == old.id);
+        match now {
+            None if old.status != TodoStatus::Completed => problems.push(format!(
+                "item {} is not finished and cannot be dropped: finish it",
+                old.id
+            )),
+            Some(new) if old.check.is_some() && new.check != old.check => problems.push(format!(
+                "item {} keeps its check `{}`: it cannot be removed or changed",
+                old.id,
+                old.check.as_deref().unwrap_or_default()
+            )),
+            _ => {}
+        }
+    }
+    if problems.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Not recorded: {}. If the plan really changed, say so to the user and \
+         let them start a new turn.",
+        problems.join("; ")
+    ))
+}
+
 /// The finish gate (docs/notes/goals-and-checks.md, part 1): facts, read from
 /// the log, that say the model is ending a run with work open. Empty when
 /// there is nothing to say.
@@ -208,10 +265,44 @@ pub fn reminder(history: &[Event], mode: PermissionMode, budget: &Budget) -> Opt
     if let Some(text) = &budget.unfinished {
         notes.push(text.clone());
     }
-    if budget.turns_left == 1 {
+    if budget.wrap_up {
+        notes.push(
+            "You are nearly out of turns, so no tools are offered on this one. Do not plan \
+             more work. Say what is done and what is not, plainly."
+                .into(),
+        );
+    } else if budget.turns_left == 1 {
         notes.push("This is your last turn: answer now, without calling tools.".into());
+    } else if budget.turns_left * 5 <= budget.turns_total && budget.turns_left > FEW_TURNS {
+        // The point of an early note: at the last turn nothing can be acted on.
+        let open = unfinished(history);
+        let open = if open.is_empty() {
+            String::new()
+        } else {
+            format!(" Open: {}", open.join(" "))
+        };
+        notes.push(format!(
+            "You have used 80% of your turns ({} left). Stop exploring. Finish the change you \
+             have, run its check, and answer.{open}",
+            budget.turns_left
+        ));
     } else if budget.turns_left <= FEW_TURNS {
         notes.push(format!("Only {} turns are left.", budget.turns_left));
+    }
+    if let Some((left, total)) = budget.time
+        && left * 5 <= total
+    {
+        let open = unfinished(history);
+        let open = if open.is_empty() {
+            String::new()
+        } else {
+            format!(" Open: {}", open.join(" "))
+        };
+        notes.push(format!(
+            "About {} minute(s) of your time are left, then the run is stopped and whatever \
+             is on disk is what you hand in. Finish the change you have and run its check.{open}",
+            left.as_secs().div_ceil(60)
+        ));
     }
     if budget.calls_left <= FEW_CALLS {
         notes.push(format!("Only {} tool calls are left.", budget.calls_left));

@@ -7,6 +7,7 @@ use forge::agent::events::{EventPayload, StopReason};
 use forge::agent::runtime::{RunConfig, Runtime};
 use forge::agents::profile;
 use forge::providers::fake::{FakeProvider, calls_tool, says};
+use forge::security::permissions::PermissionMode;
 use forge::session::store::read_events;
 use forge::session::{EventLog, MemoryLog};
 use forge::tools::registry::ToolRegistry;
@@ -34,6 +35,14 @@ struct Ran {
 }
 
 async fn run(files: &[(&str, &str)], script: Vec<forge::providers::fake::FakeTurn>) -> Ran {
+    run_in(PermissionMode::Work, files, script).await
+}
+
+async fn run_in(
+    mode: PermissionMode,
+    files: &[(&str, &str)],
+    script: Vec<forge::providers::fake::FakeTurn>,
+) -> Ran {
     let dir = tempfile::tempdir().unwrap().keep();
     let sessions = dir.join("sessions");
     let provider = Arc::new(FakeProvider::new(script));
@@ -46,7 +55,8 @@ async fn run(files: &[(&str, &str)], script: Vec<forge::providers::fake::FakeTur
     .expect("a native profile exists");
     let mut registry = ToolRegistry::default();
     registry.register(Arc::new(spawn)).unwrap();
-    let config = RunConfig::new("fake-1", dir.clone());
+    let mut config = RunConfig::new("fake-1", dir.clone());
+    config.mode = mode;
     let runtime = Runtime::new(provider.clone(), Arc::new(registry), config);
     let mut parent = MemoryLog::default();
     let (sender, _) = tokio::sync::mpsc::channel(1);
@@ -149,7 +159,7 @@ async fn the_child_runs_in_its_own_log_and_the_parent_gets_only_its_report() {
 }
 
 #[tokio::test]
-async fn the_child_is_offered_read_tools_only_and_cannot_start_another() {
+async fn the_child_is_offered_read_tools_and_asking_only_and_cannot_start_another() {
     let ran = run(
         &[("explorer", EXPLORER)],
         vec![spawn("explorer"), says("ok"), says("done")],
@@ -162,17 +172,17 @@ async fn the_child_is_offered_read_tools_only_and_cannot_start_another() {
     assert_eq!(names(0), ["spawn_subagent"]);
     assert_eq!(
         names(1),
-        ["find_files", "grep", "list_directory", "read_file"],
-        "no write, no bash, no spawn_subagent"
+        ["ask_manager", "find_files", "grep", "list_directory", "read_file"],
+        "read tools and a way to ask; no write, no bash, no spawn_subagent"
     );
 }
 
 #[tokio::test]
 async fn a_profile_that_asks_for_more_or_names_a_model_is_refused_with_the_reason() {
-    let writer = "---\ndescription: edits\ntools: read_file, edit_file\n---\nx\n";
+    let writer = "---\ndescription: runs\ntools: read_file, bash\n---\nx\n";
     let other = "---\ndescription: elsewhere\nmodel: groq/llama-3\n---\nx\n";
     for (profile, files, why) in [
-        ("writer", [("writer", writer)], "edit_file"),
+        ("writer", [("writer", writer)], "bash"),
         ("other", [("other", other)], "names its own model"),
     ] {
         let ran = run(&files, vec![spawn(profile), says("done")]).await;
@@ -226,4 +236,219 @@ async fn an_unknown_profile_lists_the_known_ones_and_each_spawn_gets_a_new_sessi
         );
     }
     assert!(!forge::session::store::log_path(&ran.sessions, "p1-sub-3").exists());
+}
+
+#[tokio::test]
+async fn a_worker_that_asks_stops_there_and_its_manager_gets_the_question() {
+    let ran = run(
+        &[("explorer", EXPLORER)],
+        vec![
+            spawn("explorer"),
+            // The worker asks, and the next line is what it would have done
+            // next. It must never be asked for: the stop is the runtime's.
+            calls_tool(
+                "ask_manager",
+                json!({"question": "Two crates define main: which one?"}),
+            ),
+            says("I will guess the first one"),
+            says("manager asks the user"),
+        ],
+    )
+    .await;
+
+    // The manager's call result is the question, with the worker's session.
+    let (ok, text) = result_of(&ran.parent);
+    assert!(ok, "{text}");
+    assert!(text.contains("Two crates define main: which one?"), "{text}");
+    assert!(text.contains("p1-sub-1"), "{text}");
+    assert!(text.contains("needs an answer"), "{text}");
+
+    // The worker's run ended as paused, with the call's result logged first,
+    // and the model was not asked again after it.
+    let child = read_events(&forge::session::store::log_path(&ran.sessions, "p1-sub-1")).unwrap();
+    assert!(matches!(
+        child.last().unwrap().payload,
+        EventPayload::RunEnd {
+            reason: StopReason::NeedsInput
+        }
+    ));
+    assert!(child.iter().any(|e| matches!(
+        &e.payload,
+        EventPayload::ToolResult { ok: true, .. }
+    )));
+    // Three turns were taken: the manager's spawn, the worker's ask, the
+    // manager's reply. The unused "guess" line is still there.
+    assert_eq!(ran.provider.remaining(), 1, "the worker was not run again");
+}
+
+#[tokio::test]
+async fn an_empty_question_is_refused_and_the_worker_goes_on() {
+    let ran = run(
+        &[("explorer", EXPLORER)],
+        vec![
+            spawn("explorer"),
+            calls_tool("ask_manager", json!({"question": "   "})),
+            says("found it: src/main.rs"),
+            says("done"),
+        ],
+    )
+    .await;
+    let (ok, text) = result_of(&ran.parent);
+    assert!(ok, "{text}");
+    assert_eq!(text, "found it: src/main.rs");
+}
+
+fn results_of(log: &MemoryLog) -> Vec<(bool, String)> {
+    log.events()
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::ToolResult {
+                ok, output, error, ..
+            } => Some((*ok, output.clone().or(error.clone()).unwrap_or_default())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_paused_worker_goes_on_with_the_answer_in_the_same_session_and_remembers_its_work() {
+    let ran = run(
+        &[("explorer", EXPLORER)],
+        vec![
+            spawn("explorer"),
+            calls_tool(
+                "ask_manager",
+                json!({"question": "Two crates define main: which one?"}),
+            ),
+            // The manager answers by running the same worker again.
+            calls_tool(
+                "spawn_subagent",
+                json!({"resume": "p1-sub-1", "answer": "the first one"}),
+            ),
+            says("main is in crates/a/src/main.rs"),
+            says("done"),
+        ],
+    )
+    .await;
+
+    // Two results: the question, then the finished report.
+    let results = results_of(&ran.parent);
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(results[0].1.contains("resume \"p1-sub-1\""), "{results:?}");
+    assert_eq!(
+        results[1],
+        (true, "main is in crates/a/src/main.rs".to_owned())
+    );
+
+    // One worker, one session: paused, then run again and finished.
+    assert!(!forge::session::store::log_path(&ran.sessions, "p1-sub-2").exists());
+    let child = read_events(&forge::session::store::log_path(&ran.sessions, "p1-sub-1")).unwrap();
+    let ends: Vec<StopReason> = child
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::RunEnd { reason } => Some(*reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends, [StopReason::NeedsInput, StopReason::FinalResponse]);
+    let said = child.iter().any(|e| {
+        matches!(&e.payload, EventPayload::UserMessage { text } if text.contains("the first one"))
+    });
+    assert!(said, "the answer is in its log");
+
+    // It saw its own history: the resumed request carries more than the first.
+    let requests = ran.provider.requests();
+    assert!(
+        requests[3].messages.len() > requests[1].messages.len(),
+        "{} vs {}",
+        requests[3].messages.len(),
+        requests[1].messages.len()
+    );
+}
+
+#[tokio::test]
+async fn only_a_paused_worker_of_this_session_can_be_resumed() {
+    let ran = run(
+        &[("explorer", EXPLORER)],
+        vec![
+            spawn("explorer"),
+            says("found it"),
+            // Finished, not paused.
+            calls_tool(
+                "spawn_subagent",
+                json!({"resume": "p1-sub-1", "answer": "go"}),
+            ),
+            // Not this session's.
+            calls_tool(
+                "spawn_subagent",
+                json!({"resume": "other-sub-1", "answer": "go"}),
+            ),
+            // A path, not a name.
+            calls_tool(
+                "spawn_subagent",
+                json!({"resume": "p1-sub-../x", "answer": "go"}),
+            ),
+            says("done"),
+        ],
+    )
+    .await;
+    let results = results_of(&ran.parent);
+    assert_eq!(results[0], (true, "found it".to_owned()));
+    assert!(!results[1].0 && results[1].1.contains("not waiting for an answer"), "{results:?}");
+    assert!(!results[2].0 && results[2].1.contains("not one of this session's"), "{results:?}");
+    assert!(!results[3].0 && results[3].1.contains("not one of this session's"), "{results:?}");
+}
+
+const WRITER: &str = "---\ndescription: edits the files it is given\ntools: read_file, write_file\n---\nDo the change.\n";
+
+fn write_call() -> forge::providers::fake::FakeTurn {
+    calls_tool(
+        "write_file",
+        json!({"path": "made-by-worker.txt", "content": "hi\n"}),
+    )
+}
+
+fn child_events(ran: &Ran) -> Vec<forge::agent::events::Event> {
+    read_events(&forge::session::store::log_path(&ran.sessions, "p1-sub-1")).unwrap()
+}
+
+#[tokio::test]
+async fn a_writer_in_work_mode_changes_the_file_and_the_log_says_the_question_was_answered_for_it() {
+    let ran = run(
+        &[("writer", WRITER)],
+        vec![spawn("writer"), write_call(), says("wrote it"), says("done")],
+    )
+    .await;
+    let (ok, text) = result_of(&ran.parent);
+    assert!(ok && text == "wrote it", "{text}");
+    let child = child_events(&ran);
+    let decisions: Vec<_> = child
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::ApprovalDecision { decision, .. } => Some(*decision),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(decisions, [forge::agent::events::ApprovalChoice::Allow]);
+}
+
+#[tokio::test]
+async fn a_writer_is_never_more_permitted_than_its_manager_so_plan_mode_stops_its_edit() {
+    let ran = run_in(
+        PermissionMode::Plan,
+        &[("writer", WRITER)],
+        vec![
+            spawn("writer"),
+            write_call(),
+            says("could not"),
+            says("done"),
+        ],
+    )
+    .await;
+    let child = child_events(&ran);
+    let denied = child.iter().any(|e| {
+        matches!(&e.payload, EventPayload::ToolResult { ok: false, error, .. }
+            if error.as_deref().is_some_and(|t| t.contains("plan mode")))
+    });
+    assert!(denied, "{child:#?}");
 }

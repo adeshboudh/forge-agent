@@ -44,6 +44,10 @@ pub fn check(
 }
 
 impl Checked {
+    pub fn risk(&self) -> ToolRisk {
+        self.risk
+    }
+
     /// See `Invocation::announce`.
     pub fn announce(&self, call_id: &str) -> Option<crate::agent::events::EventPayload> {
         self.invocation.announce(call_id)

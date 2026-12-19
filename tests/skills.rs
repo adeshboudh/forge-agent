@@ -34,6 +34,7 @@ async fn load(skills: Vec<Skill>, workspace: &Path, name: &str) -> ToolOutcome {
         max_output_bytes: 100_000,
         call_id: "t".into(),
         artifacts_dir: None,
+        mode: forge::security::permissions::PermissionMode::Work,
     };
     let tool: Arc<dyn Tool> = Arc::new(LoadSkill::new(skills));
     match tool.prepare(json!({ "name": name })) {

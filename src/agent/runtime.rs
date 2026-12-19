@@ -16,7 +16,7 @@ use super::context::build_messages;
 use super::events::{ApprovalChoice, ErrorCategory, Event, EventPayload, StopReason};
 use super::inbox::Inbox;
 use super::instructions::Instructions;
-use super::reminders::{Budget, reminder, stale_check, unfinished};
+use super::reminders::{Budget, reminder, stale_check, tampered, unfinished};
 use super::summary::write_checkpoint;
 use crate::providers::pricing::PriceBook;
 use crate::providers::provider::{
@@ -29,7 +29,7 @@ use crate::session::repair::answer_dangling_calls;
 use crate::session::{EventLog, SessionError};
 use crate::tools::dispatcher::{Checked, check, execute};
 use crate::tools::registry::ToolRegistry;
-use crate::tools::tool::{ToolContext, ToolOutcome};
+use crate::tools::tool::{ToolContext, ToolOutcome, ToolRisk};
 
 #[derive(Debug, Clone)]
 pub struct RunConfig {
@@ -38,6 +38,17 @@ pub struct RunConfig {
     /// Hard caps: an accidental endless tool loop must be impossible.
     /// NAIVE: no token or cost budget yet.
     pub max_turns: u32,
+    /// Where the model is made to stop working and report, counted in turns
+    /// from the end: on that one turn no tools are offered, so the reply is a
+    /// final answer, and the finish gate can still send it back to work with
+    /// turns to spare. 0 turns it off. 
+    pub wrap_up_turns: u32,
+    /// Wall-clock budget for one run. When it is spent the run is cancelled
+    /// from inside, the tool that was running included, and ends in
+    /// `StopReason::TimeLimit` with `run.open` written. `None`: no limit.
+    /// NAIVE: counted from the start of `run`, not of the session, and a
+    /// model reply already streaming is cut rather than finished.
+    pub time_limit: Option<std::time::Duration>,
     pub max_tool_calls: u32,
     pub max_output_bytes: usize,
     /// Loaded by whoever starts the session. Only the session's first is used.
@@ -49,6 +60,12 @@ pub struct RunConfig {
     pub artifacts_dir: Option<PathBuf>,
     /// `None` sends the whole history however long it grows.
     pub compaction: Option<CompactionConfig>,
+    /// A worker's setting: a call the mode would ask about is allowed, and
+    /// logged as allowed, because there is nobody to ask. A destructive call is
+    /// refused instead. The mode still forbids what it forbids (plan mode
+    /// writes nothing); this only answers the questions. Never on for the
+    /// agent a person is talking to.
+    pub auto_allow: bool,
 }
 
 impl RunConfig {
@@ -57,6 +74,8 @@ impl RunConfig {
             model: model.into(),
             workspace_root,
             max_turns: 30,
+            wrap_up_turns: 3,
+            time_limit: None,
             max_tool_calls: 100,
             max_output_bytes: 20_000,
             instructions: None,
@@ -64,6 +83,7 @@ impl RunConfig {
             mode: PermissionMode::default(),
             artifacts_dir: None,
             compaction: None,
+            auto_allow: false,
         }
     }
 }
@@ -79,6 +99,15 @@ pub struct Runtime {
     /// A mode asked for while running; see `mode()`.
     live_mode: Option<LiveMode>,
     pub config: RunConfig,
+}
+
+/// Stops the timer task when the run ends, however it ends.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Records an event, then passes it to the renderer.
@@ -206,6 +235,23 @@ impl Runtime {
         render: mpsc::Sender<Event>,
         cancel: CancellationToken,
     ) -> Result<StopReason, SessionError> {
+        // A child, so the timer below can cancel this run without cancelling
+        // whoever started it; their cancel still reaches us through it.
+        let cancel = cancel.child_token();
+        let started_at = Instant::now();
+        let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _timer = self.config.time_limit.map(|limit| {
+            let (token, flag) = (cancel.clone(), timed_out.clone());
+            AbortOnDrop(tokio::spawn(async move {
+                tokio::select! {
+                    () = tokio::time::sleep(limit) => {
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        token.cancel();
+                    }
+                    () = token.cancelled() => {}
+                }
+            }))
+        });
         let mut out = Emitter {
             log,
             render,
@@ -329,8 +375,21 @@ impl Runtime {
             }
 
             self.note_mode(&mut out, turn, &mut logged_mode).await?;
+            let turns_left = self.config.max_turns - turn + 1;
+            // One turn, never the first: tools are withheld so the model must
+            // answer. If work is open, the gate (below) then has turns left
+            // to send it back, which a run that used every turn never had.
+            let wrap_up = self.config.wrap_up_turns > 0
+                && turn > 1
+                && turns_left == self.config.wrap_up_turns;
             let budget = Budget {
-                turns_left: self.config.max_turns - turn + 1,
+                turns_left,
+                turns_total: self.config.max_turns,
+                time: self
+                    .config
+                    .time_limit
+                    .map(|total| (total.saturating_sub(started_at.elapsed()), total)),
+                wrap_up,
                 calls_left: self.config.max_tool_calls.saturating_sub(calls_made),
                 unfinished: gate_note.take(),
             };
@@ -338,7 +397,7 @@ impl Runtime {
                 out.emit(turn, EventPayload::ContextReminder { text })
                     .await?;
             }
-            let response = match self.ask_model(turn, &mut out, &cancel).await? {
+            let response = match self.ask_model(turn, !wrap_up, &mut out, &cancel).await? {
                 Ok(response) => response,
                 Err(ProviderError::Cancelled) => break StopReason::Cancelled,
                 Err(error) => {
@@ -417,6 +476,8 @@ impl Runtime {
             }
 
             let mut over_limit = false;
+            // A worker's `ask_manager` call: after this batch the run stops.
+            let mut paused = false;
             for call in response.tool_calls {
                 let requested = EventPayload::ToolCall {
                     id: call.id.clone(),
@@ -446,25 +507,50 @@ impl Runtime {
                         {
                             ToolOutcome::fail(why)
                         }
+                        Ok(_)
+                            if call.name == "todo_write"
+                                && let Some(why) = tampered(out.log.events(), &call.args) =>
+                        {
+                            ToolOutcome::fail(why)
+                        }
                         Ok(checked) => self.permit(checked, &call, turn, &mut out, &cancel).await?,
                     }
                 };
+                paused |= outcome
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|m| m.get(crate::tools::ask_manager::PAUSE).is_some());
                 out.emit(turn, result(call.id, outcome, started)).await?;
             }
             if cancel.is_cancelled() {
                 break StopReason::Cancelled;
+            }
+            // Every call in the batch has its result in the log, so the
+            // session can be run again from here with the answer.
+            if paused {
+                break StopReason::NeedsInput;
             }
             if over_limit {
                 break StopReason::MaxToolCalls;
             }
         };
 
+        let reason = if reason == StopReason::Cancelled
+            && timed_out.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            StopReason::TimeLimit
+        } else {
+            reason
+        };
         // Said by forge, not the model: a model that ran out of turns, or
         // argued past the gate, cannot be trusted to list what it left undone.
         // Not for a cancelled or failed run, where the person already knows.
         if matches!(
             reason,
-            StopReason::FinalResponse | StopReason::MaxTurns | StopReason::MaxToolCalls
+            StopReason::FinalResponse
+                | StopReason::MaxTurns
+                | StopReason::MaxToolCalls
+                | StopReason::TimeLimit
         ) && self.mode() != PermissionMode::Plan
         {
             let facts = unfinished(out.log.events());
@@ -480,12 +566,17 @@ impl Runtime {
     async fn ask_model<L: EventLog>(
         &self,
         turn: u32,
+        offer_tools: bool,
         out: &mut Emitter<'_, L>,
         cancel: &CancellationToken,
     ) -> Result<Result<ModelResponse, ProviderError>, SessionError> {
         let request = ModelRequest {
             messages: build_messages(out.log.events()),
-            tools: self.registry.schemas(),
+            tools: if offer_tools {
+                self.registry.schemas()
+            } else {
+                Vec::new()
+            },
             model: self.model(),
             max_tokens: None,
         };
@@ -526,6 +617,35 @@ impl Runtime {
             PermissionDecision::Allow => {}
             PermissionDecision::Deny { reason } => {
                 return Ok(ToolOutcome::fail(format!("Permission denied: {reason}")));
+            }
+            // A worker has nobody to ask: what is not destructive is allowed,
+            // and what is, is refused. Both are in the log like any decision.
+            PermissionDecision::Ask { reason } if self.config.auto_allow => {
+                let id = call.id.clone();
+                let destructive = checked.risk() == ToolRisk::Destructive;
+                let choice = if destructive {
+                    ApprovalChoice::Deny
+                } else {
+                    ApprovalChoice::Allow
+                };
+                let required = EventPayload::ApprovalRequired {
+                    id: id.clone(),
+                    tool: call.name.clone(),
+                    args: call.args.clone(),
+                    reason: reason.clone(),
+                };
+                out.emit(turn, required).await?;
+                let decided = EventPayload::ApprovalDecision {
+                    id,
+                    decision: choice,
+                    remembered: false,
+                };
+                out.emit(turn, decided).await?;
+                if destructive {
+                    return Ok(ToolOutcome::fail(
+                        "Permission denied: a sub-agent does not do destructive actions",
+                    ));
+                }
             }
             PermissionDecision::Ask { reason } => {
                 let request = ApprovalRequest {
@@ -573,6 +693,7 @@ impl Runtime {
             max_output_bytes: self.config.max_output_bytes,
             call_id: call.id.clone(),
             artifacts_dir: self.config.artifacts_dir.clone(),
+            mode: self.mode(),
         };
         Ok(execute(checked, ctx).await)
     }

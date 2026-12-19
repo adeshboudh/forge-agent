@@ -31,6 +31,7 @@ async fn call(tool: Arc<dyn Tool>, dir: &TempDir, args: Value, cancel: bool) -> 
         max_output_bytes: 20_000,
         call_id: "t".into(),
         artifacts_dir: None,
+        mode: forge::security::permissions::PermissionMode::Work,
     };
     match tool.prepare(args) {
         Ok(invocation) => invocation.execute(ctx).await,
