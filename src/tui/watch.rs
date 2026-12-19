@@ -25,6 +25,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use forge::security::permissions::PermissionMode;
 
+use super::markdown::{self, Md};
 use super::keymap::{Bind, Keymap};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
@@ -112,6 +113,9 @@ struct Row {
     /// The first line of its message. A message with line breaks is several
     /// rows; only its first starts something the spacing can go before.
     begins: bool,
+    /// What kind of line it is, for an agent message (markdown); `Text` for
+    /// everything else.
+    block: Md,
 }
 
 /// A tool call split into what the line draws separately.
@@ -456,13 +460,21 @@ impl Watch {
                 profile,
                 brief,
             } => {
-                self.subagents.push(Sub {
-                    call_id: call_id.clone(),
-                    session: session.clone(),
-                    profile: one_line(profile, 40),
-                    brief: one_line(brief, 400),
-                    ok: None,
-                });
+                // A paused worker resumed with an answer starts again under
+                // the same session, with the new call: it is the same worker,
+                // going again, not a second one.
+                if let Some(again) = self.subagents.iter_mut().find(|s| &s.session == session) {
+                    again.call_id = call_id.clone();
+                    again.ok = None;
+                } else {
+                    self.subagents.push(Sub {
+                        call_id: call_id.clone(),
+                        session: session.clone(),
+                        profile: one_line(profile, 40),
+                        brief: one_line(brief, 400),
+                        ok: None,
+                    });
+                }
             }
             EventPayload::ToolResult {
                 id,
@@ -596,11 +608,20 @@ impl Watch {
     /// Text from a model or a tool is untrusted on a screen that interprets
     /// escape sequences, so it goes through the same filter as `forge ps`.
     fn push(&mut self, tone: Tone, text: &str) {
-        for (n, line) in text.split('\n').enumerate() {
+        // An agent's message is markdown, so each line is told what it is
+        // (a bullet, a line of code, ...) while the whole message is in hand:
+        // a code fence runs across lines, and a row alone could not know.
+        let lines: Vec<(Md, String)> = if tone == Tone::Agent {
+            markdown::classify(text)
+        } else {
+            text.split('\n').map(|l| (Md::Text, l.to_owned())).collect()
+        };
+        for (n, (block, line)) in lines.into_iter().enumerate() {
             self.rows.push(Row {
                 begins: n == 0,
+                block,
                 tone,
-                text: one_line(line, 4000),
+                text: one_line(&line, 4000),
                 mark: Mark::None,
                 tail: String::new(),
                 since: Instant::now(),
@@ -1379,6 +1400,17 @@ fn tail(rows: &[Row], width: usize, height: usize, tick: u64, spaced: bool) -> V
             out.push(tool_line(row, last, width, tick));
             // A run of calls is one block: the blank goes above its first.
             if spaced && i > 0 && rows[i - 1].mark == Mark::None {
+                out.push(Line::raw(""));
+            }
+            if out.len() >= height {
+                break;
+            }
+            continue;
+        }
+        // The agent's words: markdown, drawn by its own module.
+        if row.tone == Tone::Agent {
+            out.extend(markdown::lines(&row.block, &row.text, width).into_iter().rev());
+            if spaced && i > 0 && row.begins {
                 out.push(Line::raw(""));
             }
             if out.len() >= height {
@@ -2922,6 +2954,21 @@ mod tests {
         let mut w = Watch::new(dir.path(), "s1").unwrap();
         w.poll().unwrap();
         assert!(w.asking.is_empty());
+    }
+
+    #[test]
+    fn an_agent_reply_is_drawn_as_markdown_end_to_end() {
+        let mut w = watch();
+        w.push(
+            Tone::Agent,
+            "## Done\nI fixed the paste in `src/tui/draft.rs:85`.\n\n- the limit is now **5 lines**\n- run it with:\n\n```bash\ncargo test --bin forge\n```\nSee Cargo.toml.",
+        );
+        let shown = screen(&w, 70, 16);
+        println!("{shown}");
+        assert!(shown.contains("Done") && !shown.contains("##"), "{shown}");
+        assert!(shown.contains("• the limit is now 5 lines"), "{shown}");
+        assert!(!shown.contains("**") && !shown.contains("```"), "{shown}");
+        assert!(shown.contains("$ cargo test --bin forge"), "{shown}");
     }
 
     #[test]

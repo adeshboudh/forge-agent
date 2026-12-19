@@ -40,6 +40,8 @@ pub struct Subs {
     sel: usize,
     /// Where the back button was drawn, for a click.
     back: std::cell::Cell<Option<Rect>>,
+    /// The "esc back to main" button on the mode row, when it fits.
+    leave: std::cell::Cell<Option<Rect>>,
     /// Where each tab was drawn this frame (worker index, place), for a click.
     tabs: std::cell::RefCell<Vec<(usize, Rect)>>,
     /// The ← and → at the sides of the number row, for a click.
@@ -61,6 +63,7 @@ impl Subs {
             kids: Vec::new(),
             sel: 0,
             back: std::cell::Cell::new(None),
+            leave: std::cell::Cell::new(None),
             tabs: std::cell::RefCell::new(Vec::new()),
             arrows: std::cell::Cell::new([None; 2]),
             note: None,
@@ -112,12 +115,12 @@ impl Subs {
         self.note = Some(text);
     }
 
-    /// A click: on the back button, leave; on a number or an arrow, switch.
+    /// A click: on a back button, leave; on a number or an arrow, switch.
     pub fn on_click(&mut self, column: u16, row: u16) -> Next {
         let inside = |r: Rect| {
             column >= r.x && column < r.x + r.width && row >= r.y && row < r.y + r.height
         };
-        if self.back.get().is_some_and(inside) {
+        if self.back.get().is_some_and(inside) || self.leave.get().is_some_and(inside) {
             return Next::Close;
         }
         let [left, right] = self.arrows.get();
@@ -404,21 +407,50 @@ impl Subs {
         } else {
             watch::mode_line_short(label)
         };
-        let nav_room = row.width.saturating_sub(line.width() as u16 + 2);
-        let end = self.draw_nav(frame, Rect { width: nav_room, ..row });
-        frame.render_widget(Paragraph::new(line).alignment(Alignment::Right), row);
-        // Where there is room between them, the way out.
-        let hint = " esc back to main";
-        if end + hint.len() as u16 + 2 < row.x + nav_room {
+        let room = row.width.saturating_sub(line.width() as u16 + 2);
+        // At the very left, the way out: a button, as the one in the header
+        // is, saying the key too. The numbers must still all fit after it, so
+        // it is the short form, or none, when the row is tight. (Its width
+        // depends on the room and the count of workers, never on which one is
+        // picked, so the arrows still do not move when switching.)
+        let digits = self.kids.len().to_string().len();
+        let nav_need = if self.kids.is_empty() {
+            0
+        } else {
+            8 + self.kids.len() * (9 + digits) - 1
+        };
+        self.leave.set(None);
+        let label = [" ◂ esc back to main ", " ◂ esc "]
+            .into_iter()
+            .find(|l| l.chars().count() + 1 + nav_need <= room as usize);
+        let mut at = row.x;
+        if let Some(label) = label {
+            let rect = Rect {
+                width: label.chars().count() as u16,
+                ..row
+            };
+            self.leave.set(Some(rect));
             frame.render_widget(
-                Paragraph::new(Span::styled(hint, Style::new().fg(FAINT))),
-                Rect {
-                    x: end,
-                    width: hint.len() as u16,
-                    ..row
-                },
+                Paragraph::new(Span::styled(
+                    label,
+                    Style::new()
+                        .fg(AMBER)
+                        .bg(watch::RAISED)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                rect,
             );
+            at += rect.width + 1;
         }
+        self.draw_nav(
+            frame,
+            Rect {
+                x: at,
+                width: (row.x + room).saturating_sub(at),
+                ..row
+            },
+        );
+        frame.render_widget(Paragraph::new(line).alignment(Alignment::Right), row);
     }
 
     /// The right panel, the same as on the main screen, but for the selected
@@ -569,8 +601,17 @@ mod tests {
         assert!(nav.contains("▌ work"), "{nav}");
         assert!(nav.find('←') < nav.find("▌ work"), "{nav}");
         assert!(!screen.contains("switch"), "{screen}");
-        // The way out is said when there is room, as at 160 columns.
-        assert!(shown(&subs, 160, 24).contains("esc back to main"));
+        // The way out is a button before the numbers, as at 160 columns.
+        let wide = shown(&subs, 160, 24);
+        let row = wide.lines().find(|l| l.contains("◂ esc back to main")).unwrap();
+        assert!(row.find("◂ esc").unwrap() < row.find('←').unwrap(), "{row}");
+        // It is a button: a click on it leaves; the gap after it does not (the arrow comes next).
+        let button = subs.leave.get().unwrap();
+        assert!(matches!(subs.on_click(button.x + 3, button.y), Next::Close));
+        assert!(matches!(
+            subs.on_click(button.x + button.width, button.y),
+            Next::Stay
+        ));
         // The side panel has no list of workers: that is the row's job.
         assert!(!screen.contains("SUB-AGENTS"), "{screen}");
         assert!(screen.contains("watching sub-agent sub-1 · explorer"), "{screen}");

@@ -24,6 +24,7 @@ mod config;
 mod draft;
 mod graphics;
 mod keymap;
+mod markdown;
 mod select;
 mod metrics;
 mod status;
