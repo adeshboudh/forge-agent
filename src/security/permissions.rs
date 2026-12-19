@@ -44,6 +44,55 @@ impl PermissionMode {
     }
 }
 
+impl PermissionMode {
+    /// The mode named by a `label`, or `None`.
+    pub fn from_label(label: &str) -> Option<Self> {
+        [Self::Plan, Self::Work, Self::Full, Self::Sandbox]
+            .into_iter()
+            .find(|m| m.label() == label)
+    }
+
+    /// The next mode when a person cycles with a key: plan, work, full, and
+    /// round again. Sandbox is not in the ring, in either direction. It is
+    /// "only chosen by name" (see above), so a key that is easy to hit by
+    /// accident can neither enter it nor, from it, wander into a mode that
+    /// asks questions nobody is there to answer.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Plan => Self::Work,
+            Self::Work => Self::Full,
+            Self::Full => Self::Plan,
+            Self::Sandbox => Self::Sandbox,
+        }
+    }
+}
+
+/// A mode somebody asked for while the run was going. Shared between the
+/// control socket, which sets it, and the loop, which reads it before every
+/// tool check. `None` means nobody asked: the run keeps the mode it started in.
+///
+/// Python anchor: a `threading.Lock` around one value. NAIVE: a mutex held for
+/// a copy, so a reader never sees half of a write; there is no history of
+/// requests, only the latest.
+#[derive(Debug, Clone, Default)]
+pub struct LiveMode(std::sync::Arc<std::sync::Mutex<Option<PermissionMode>>>);
+
+impl LiveMode {
+    pub fn get(&self) -> Option<PermissionMode> {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn set(&self, mode: PermissionMode) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(mode);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionDecision {
     Allow,

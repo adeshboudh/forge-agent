@@ -43,6 +43,13 @@ pub fn check(
     })
 }
 
+impl Checked {
+    /// See `Invocation::announce`.
+    pub fn announce(&self, call_id: &str) -> Option<crate::agent::events::EventPayload> {
+        self.invocation.announce(call_id)
+    }
+}
+
 pub async fn execute(checked: Checked, ctx: ToolContext) -> ToolOutcome {
     if ctx.cancel.is_cancelled() {
         return ToolOutcome::fail("cancelled before it ran");

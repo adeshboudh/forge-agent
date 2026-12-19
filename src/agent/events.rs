@@ -106,6 +106,24 @@ pub enum EventPayload {
     /// the model's opinion. Never sent to the model.
     #[serde(rename = "run.open")]
     RunOpen { facts: Vec<String> },
+    /// The permission mode changed while the run was going (a person asked,
+    /// from the TUI). Written before the first decision that uses it, so the
+    /// log says which mode every tool call was judged under. Never sent to the
+    /// model.
+    #[serde(rename = "mode.change")]
+    ModeChange { from: String, to: String },
+    /// A sub-agent was started for this tool call. Its work is in its own
+    /// session log (`session`); this parent log holds only that it began,
+    /// which profile, and the brief it was given. How it ended is the
+    /// `tool.result` of `call_id`: the summary, and whether it succeeded. Never
+    /// sent to the model, which already has the call and its result.
+    #[serde(rename = "subagent.start")]
+    SubagentStart {
+        call_id: String,
+        session: String,
+        profile: String,
+        brief: String,
+    },
 
     /// Project instructions as read at the start of the session. Recorded so
     /// that replay and resume send the same bytes even if the file changed.
@@ -234,6 +252,8 @@ impl EventPayload {
             Self::RunStart { .. }
             | Self::RunEnd { .. }
             | Self::RunOpen { .. }
+            | Self::ModeChange { .. }
+            | Self::SubagentStart { .. }
             | Self::ProjectInstructions { .. }
             | Self::SkillManifest { .. }
             | Self::ContextReminder { .. }

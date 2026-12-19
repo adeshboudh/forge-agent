@@ -14,6 +14,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::events::EventPayload;
+
 /// A boxed, sendable future. Needed wherever a trait object returns async work.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
@@ -102,6 +104,14 @@ pub trait Tool: Send + Sync {
 /// A validated call, ready to run once permitted.
 pub trait Invocation: Send {
     fn execute(self: Box<Self>, ctx: ToolContext) -> BoxFuture<ToolOutcome>;
+
+    /// An event to write to the log after the call is permitted and before it
+    /// runs, for a tool whose work should be visible while it is still going
+    /// (a sub-agent's session id, so a screen can follow it). Almost every
+    /// tool has none. `call_id` is the call this belongs to.
+    fn announce(&self, _call_id: &str) -> Option<EventPayload> {
+        None
+    }
 }
 
 /// What a tool author writes. Every `TypedTool` is automatically a `Tool`.

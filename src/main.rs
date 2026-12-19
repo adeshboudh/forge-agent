@@ -759,6 +759,19 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     } else {
         (Arc::new(approval::Terminal), None)
     };
+    // Sub-agents: only the person's own profiles, and only when there are any.
+    // The child shares the board, so it runs on whatever model this does.
+    let profiles = forge::agents::profile::load(&forge::agents::profile::in_forge_dir(
+        &home.join(".forge-agent"),
+    ));
+    if let Some(spawn) = forge::tools::subagent::SpawnSubagent::new(
+        board.clone(),
+        sessions.clone(),
+        id.clone(),
+        profiles.profiles,
+    ) {
+        registry.register(Arc::new(spawn))?;
+    }
     let mut runtime =
         Runtime::new(board.clone(), Arc::new(registry), config).with_approver(approver);
     // Costs come from a cached price list, which `forge tui` keeps fresh.
@@ -771,7 +784,9 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     }
     // Only a worker has a socket, so only a worker can be told things mid-run.
     if let Some(server) = &control {
-        runtime = runtime.with_inbox(server.inbox());
+        runtime = runtime
+            .with_inbox(server.inbox())
+            .with_live_mode(server.live_mode());
         server.offer_terminals(ptys.clone());
     }
 

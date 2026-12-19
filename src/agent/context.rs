@@ -149,6 +149,8 @@ pub fn build_messages(history: &[Event]) -> Vec<ModelMessage> {
             EventPayload::RunStart { .. } => open = None,
             EventPayload::RunEnd { .. }
             | EventPayload::RunOpen { .. }
+            | EventPayload::ModeChange { .. }
+            | EventPayload::SubagentStart { .. }
             | EventPayload::ProjectInstructions { .. }
             | EventPayload::SkillManifest { .. }
             | EventPayload::ContextReminder { .. }

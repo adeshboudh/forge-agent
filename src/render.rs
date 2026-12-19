@@ -156,6 +156,14 @@ pub fn describe(payload: &EventPayload) -> Vec<String> {
             vec!["context: summarized the earlier conversation".into()]
         }
         EventPayload::Error { message, .. } => vec![format!("error: {}", clean(message))],
+        EventPayload::SubagentStart {
+            session, profile, ..
+        } => {
+            vec![format!("sub-agent {}: {}", clean(profile), clean(session))]
+        }
+        EventPayload::ModeChange { from, to } => {
+            vec![format!("mode: {} to {}", clean(from), clean(to))]
+        }
         EventPayload::RunOpen { facts } => {
             let mut lines = vec!["left open:".to_owned()];
             lines.extend(facts.iter().map(|f| format!("  - {}", clean(f))));

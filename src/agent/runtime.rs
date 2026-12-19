@@ -23,7 +23,7 @@ use crate::providers::provider::{
     LlmProvider, ModelRequest, ModelResponse, ModelStopReason, ModelToolCall, ProviderError,
 };
 use crate::security::permissions::{
-    ApprovalRequest, Approver, DenyAll, PermissionDecision, PermissionMode,
+    ApprovalRequest, Approver, DenyAll, LiveMode, PermissionDecision, PermissionMode,
 };
 use crate::session::repair::answer_dangling_calls;
 use crate::session::{EventLog, SessionError};
@@ -76,6 +76,8 @@ pub struct Runtime {
     /// Prices for working out what each response cost. Without it `costUsd`
     /// is left out. It only reads: fetching is somebody else's job.
     pricing: Option<Arc<PriceBook>>,
+    /// A mode asked for while running; see `mode()`.
+    live_mode: Option<LiveMode>,
     pub config: RunConfig,
 }
 
@@ -115,6 +117,7 @@ impl Runtime {
             approver: Arc::new(DenyAll),
             inbox: Inbox::default(),
             pricing: None,
+            live_mode: None,
             config,
         }
     }
@@ -124,6 +127,42 @@ impl Runtime {
     pub fn with_inbox(mut self, inbox: Inbox) -> Self {
         self.inbox = inbox;
         self
+    }
+
+    /// Let a person change the permission mode while the run goes on.
+    pub fn with_live_mode(mut self, live: LiveMode) -> Self {
+        self.live_mode = Some(live);
+        self
+    }
+
+    /// The mode to judge the next call by: what somebody asked for since the
+    /// run began, else the one it started in. Read at each check, never
+    /// cached, so a change applies to the very next call.
+    fn mode(&self) -> PermissionMode {
+        self.live_mode
+            .as_ref()
+            .and_then(LiveMode::get)
+            .unwrap_or(self.config.mode)
+    }
+
+    /// Write `mode.change` if the mode is not the one the log last said, so
+    /// every decision after it is judged under a mode the log names.
+    async fn note_mode<L: EventLog>(
+        &self,
+        out: &mut Emitter<'_, L>,
+        turn: u32,
+        logged: &mut PermissionMode,
+    ) -> Result<(), SessionError> {
+        let now = self.mode();
+        if now != *logged {
+            let change = EventPayload::ModeChange {
+                from: logged.label().into(),
+                to: now.label().into(),
+            };
+            out.emit(turn, change).await?;
+            *logged = now;
+        }
+        Ok(())
     }
 
     pub fn with_pricing(mut self, book: Arc<PriceBook>) -> Self {
@@ -179,7 +218,7 @@ impl Runtime {
             provider: self.provider.id().into(),
             model: self.model(),
             context_window: compaction.as_ref().map(|c| c.context_window),
-            mode: Some(self.config.mode.label().into()),
+            mode: Some(self.mode().label().into()),
         };
         out.emit(0, start).await?;
         // A log a dead process left behind may end in calls with no result.
@@ -217,6 +256,7 @@ impl Runtime {
 
         let mut turn = 0;
         let mut calls_made = 0;
+        let mut logged_mode = self.mode();
         // The finish gate speaks once per run, as Claude Code's Stop hook does
         // once `stop_hook_active` is set: a gate that blocked again would trap
         // a model that cannot satisfy it.
@@ -288,16 +328,16 @@ impl Runtime {
                 out.emit(turn, EventPayload::UserMessage { text }).await?;
             }
 
+            self.note_mode(&mut out, turn, &mut logged_mode).await?;
             let budget = Budget {
                 turns_left: self.config.max_turns - turn + 1,
                 calls_left: self.config.max_tool_calls.saturating_sub(calls_made),
                 unfinished: gate_note.take(),
             };
-            if let Some(text) = reminder(out.log.events(), self.config.mode, &budget) {
+            if let Some(text) = reminder(out.log.events(), self.mode(), &budget) {
                 out.emit(turn, EventPayload::ContextReminder { text })
                     .await?;
             }
-
             let response = match self.ask_model(turn, &mut out, &cancel).await? {
                 Ok(response) => response,
                 Err(ProviderError::Cancelled) => break StopReason::Cancelled,
@@ -352,7 +392,7 @@ impl Runtime {
                 // ends as it was. Forge should then say what is open itself.
                 let facts = unfinished(out.log.events());
                 let may_ask = !gated
-                    && self.config.mode != PermissionMode::Plan
+                    && self.mode() != PermissionMode::Plan
                     && turn < self.config.max_turns
                     && !facts.is_empty();
                 if !may_ask {
@@ -394,7 +434,10 @@ impl Runtime {
                     ToolOutcome::fail("not run: tool call limit reached")
                 } else {
                     calls_made += 1;
-                    match check(&self.registry, self.config.mode, &call) {
+                    // A change asked for during the model's reply applies to
+                    // this call, and the log says so before the decision.
+                    self.note_mode(&mut out, turn, &mut logged_mode).await?;
+                    match check(&self.registry, self.mode(), &call) {
                         Err(refused) => refused,
                         // Needs the log, which a tool cannot see.
                         Ok(_)
@@ -422,7 +465,7 @@ impl Runtime {
         if matches!(
             reason,
             StopReason::FinalResponse | StopReason::MaxTurns | StopReason::MaxToolCalls
-        ) && self.config.mode != PermissionMode::Plan
+        ) && self.mode() != PermissionMode::Plan
         {
             let facts = unfinished(out.log.events());
             if !facts.is_empty() {
@@ -517,6 +560,11 @@ impl Runtime {
                     ));
                 }
             }
+        }
+        // After permission, before it runs: a tool that wants something in the
+        // log while it is still working says so here.
+        if let Some(event) = checked.announce(&call.id) {
+            out.emit(turn, event).await?;
         }
         let ctx = ToolContext {
             cwd: self.config.workspace_root.clone(),

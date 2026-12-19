@@ -28,7 +28,9 @@ use super::store::check_id;
 use super::terminals::{TerminalInfo, TerminalRead, Terminals};
 use crate::agent::events::ApprovalChoice;
 use crate::agent::inbox::Inbox;
-use crate::security::permissions::{ApprovalFuture, ApprovalRequest, Approver};
+use crate::security::permissions::{
+    ApprovalFuture, ApprovalRequest, Approver, LiveMode, PermissionMode,
+};
 
 /// A client sends one request and hangs up, so this bounds what a confused
 /// client can make us buffer. It is also the longest message a person can send
@@ -51,6 +53,11 @@ pub enum Request {
     /// before it sends something else (a denial, say) must wait for that,
     /// because the server handles each connection in its own task.
     Say { text: String },
+    /// Change the permission mode of the running session (`plan`, `work` or
+    /// `full`). It takes effect at the next tool check, and is written to the
+    /// log as `mode.change`. Fire and forget: `sandbox`, and anything unknown,
+    /// are ignored, and never entered by a message.
+    SetMode { mode: String },
     /// The live terminals. Answered with `Reply::Terminals`.
     Terminals,
     /// What one terminal looks like now. Answered with `Reply::Read`.
@@ -151,9 +158,15 @@ pub struct ControlServer {
     task: JoinHandle<()>,
     inbox: Inbox,
     terminals: Arc<OnceLock<Arc<dyn Terminals>>>,
+    mode: LiveMode,
 }
 
 impl ControlServer {
+    /// Hand this to the runtime so it reads what `SetMode` asks for.
+    pub fn live_mode(&self) -> LiveMode {
+        self.mode.clone()
+    }
+
     /// Let viewers ask about these. Set once; without it they see none.
     pub fn offer_terminals(&self, terminals: Arc<dyn Terminals>) {
         let _ = self.terminals.set(terminals);
@@ -177,6 +190,7 @@ async fn handle(
     pending: Arc<Pending>,
     inbox: Inbox,
     terminals: Arc<OnceLock<Arc<dyn Terminals>>>,
+    mode: LiveMode,
     cancel: CancellationToken,
 ) {
     let (reader, mut writer) = tokio::io::split(stream);
@@ -191,6 +205,15 @@ async fn handle(
                     ApprovalChoice::Deny
                 };
                 pending.answer(&id, choice);
+            }
+            Ok(Request::SetMode { mode: asked }) => {
+                // Plan, work and full only: see `PermissionMode::next`.
+                match PermissionMode::from_label(&asked) {
+                    Some(PermissionMode::Sandbox) | None => {
+                        tracing::debug!(%asked, "ignored a mode request");
+                    }
+                    Some(chosen) => mode.set(chosen),
+                }
             }
             Ok(Request::Cancel) => {
                 inbox.clear();
@@ -262,6 +285,8 @@ pub fn serve(
     let queue = inbox.clone();
     let terminals = Arc::new(OnceLock::new());
     let viewing = terminals.clone();
+    let mode = LiveMode::default();
+    let setting = mode.clone();
     let task = tokio::spawn(async move {
         loop {
             match listener.accept().await {
@@ -271,6 +296,7 @@ pub fn serve(
                         accepting.clone(),
                         queue.clone(),
                         viewing.clone(),
+                        setting.clone(),
                         cancel.clone(),
                     ));
                 }
@@ -287,6 +313,7 @@ pub fn serve(
             task,
             inbox,
             terminals,
+            mode,
         },
         SocketApprover { pending },
     ))
