@@ -19,7 +19,6 @@ use forge::session::SessionError;
 use forge::session::follow::Follower;
 use forge::session::state::SessionState;
 use forge::session::store::{check_id, log_path};
-use forge::session::terminals::{TerminalInfo, TerminalRead};
 use forge::tools::todo_write::{TodoItem, TodoStatus};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -166,12 +165,6 @@ pub enum Action {
         id: String,
         reason: String,
     },
-    /// Type into one of the session's terminals. The line stays until
-    /// `typed`, so a refused write is not lost.
-    Type {
-        id: u32,
-        text: String,
-    },
     /// Switch the permission mode to this one (a label).
     SetMode {
         mode: String,
@@ -179,26 +172,6 @@ pub enum Action {
     /// Open the sub-agents screen (Enter on the selected button).
     OpenSubagents,
 }
-
-/// Rows the terminal strip takes, border included.
-const TERM_ROWS: u16 = 8;
-
-/// One of the session's terminals, as last seen: the whole screen, replaced by
-/// each reading, so there is nothing here to get out of step.
-struct TermView {
-    id: u32,
-    command: String,
-    running: bool,
-    exit: Option<u32>,
-    screen: String,
-    /// Why its log is not being kept, shown for as long as that is so.
-    log_trouble: Option<String>,
-}
-
-/// A line typed into a program's terminal. A message to the agent has no limit
-/// here (the socket's own is 16 MiB, `control::MAX_REQUEST_BYTES`, and a send
-/// over it fails with a message); a line for a shell does not need to be long.
-const MAX_TERM_LINE: usize = 8000;
 
 /// The last `n` characters of `text`, found from the end: the box shows where
 /// the cursor is, and a paste of a million characters must not be walked on
@@ -236,21 +209,10 @@ pub struct Watch {
     /// command: typing "yes" cannot approve anything (answers are Enter and
     /// Esc, and the diff keys carry Alt).
     draft: Draft,
-    /// The terminal keys are going to, fixed when typing started: by id, so
-    /// a terminal that closes mid-line cannot send the rest to another
-    /// program. NAIVE: a line at a time (see `on_terminal_key`).
-    typing_to: Option<u32>,
-    term_line: String,
     /// Messages the session accepted that the log has not shown yet, oldest
     /// first. They are queued, not seen by the model: it reads them when its
     /// next turn starts.
     queued: Vec<String>,
-    /// The session's terminals, filled by the loop's polling (live only: the
-    /// log does not hold them). Empty for a session that is not running.
-    terms: Vec<TermView>,
-    term_sel: usize,
-    /// The strip takes the whole pane.
-    zoom: bool,
     /// Open questions. A question is state here, not an action: a decision
     /// later in the log removes it, so replaying an old, answered one leaves
     /// nothing open. (`forge attach` needs a memory of answered ids because it
@@ -343,12 +305,7 @@ impl Watch {
             rows: Vec::new(),
             back: 0,
             draft: Draft::default(),
-            typing_to: None,
-            term_line: String::new(),
             queued: Vec::new(),
-            terms: Vec::new(),
-            term_sel: 0,
-            zoom: false,
             asking: Vec::new(),
             ended: None,
             changes: Changes::default(),
@@ -664,21 +621,11 @@ impl Watch {
 
     /// Text pasted as one piece (bracketed paste), not typed. It goes into
     /// whatever is being typed, line breaks and all, and never acts: a break
-    /// in a paste is text, where a typed Enter would send. Into a terminal's
-    /// line the breaks become spaces, since that line is sent whole on Enter.
+    /// in a paste is text, where a typed Enter would send.
     pub fn paste(&mut self, text: &str) {
         let text = crate::render::paste_text(text);
-        match self.typing_to {
-            Some(_) => {
-                let room = MAX_TERM_LINE.saturating_sub(self.term_line.chars().count());
-                self.term_line
-                    .extend(text.replace('\n', " ").chars().take(room));
-            }
-            None => {
-                self.edited();
-                self.draft.paste(&text)
-            }
-        }
+        self.edited();
+        self.draft.paste(&text);
     }
 
     /// The box was changed by hand: it is no longer a message from history,
@@ -745,130 +692,6 @@ impl Watch {
         self.queued.push(text);
     }
 
-    /// The terminals the session has now. A terminal that is gone leaves; one
-    /// that is new starts from the beginning of its output.
-    pub fn terminals_listed(&mut self, list: Vec<TerminalInfo>) {
-        let mut kept = Vec::with_capacity(list.len());
-        for info in list {
-            let mut view = match self.terms.iter().position(|t| t.id == info.id) {
-                Some(i) => self.terms.swap_remove(i),
-                None => TermView {
-                    id: info.id,
-                    command: String::new(),
-                    running: true,
-                    exit: None,
-                    screen: String::new(),
-                    log_trouble: None,
-                },
-            };
-            view.command = info.command;
-            view.running = info.running;
-            kept.push(view);
-        }
-        self.terms = kept;
-        self.term_sel = self.term_sel.min(self.terms.len().saturating_sub(1));
-        self.drop_typing_if_gone();
-        if self.terms.is_empty() {
-            self.zoom = false;
-        }
-    }
-
-    /// The terminals to read.
-    pub fn terminal_ids(&self) -> Vec<u32> {
-        self.terms.iter().map(|t| t.id).collect()
-    }
-
-    /// What a read of terminal `id` returned. `None`: it is gone.
-    pub fn terminal_read(&mut self, id: u32, read: Option<TerminalRead>) {
-        let Some(i) = self.terms.iter().position(|t| t.id == id) else {
-            return;
-        };
-        let Some(read) = read else {
-            self.terms.remove(i);
-            self.term_sel = self.term_sel.min(self.terms.len().saturating_sub(1));
-            self.drop_typing_if_gone();
-            return;
-        };
-        let term = &mut self.terms[i];
-        term.screen = read.screen;
-        term.running = read.running;
-        term.exit = read.exit;
-        term.log_trouble = read.log_trouble;
-    }
-
-    /// Keys while typing into a terminal. `None` means "not mine": scrolling,
-    /// zoom and cancelling the session still work the same way.
-    ///
-    /// NAIVE, on purpose: a line at a time. Enter sends the line and its
-    /// newline as one request. Sending each key would use a separate socket
-    /// connection per key, which can arrive out of order (`ls` as `sl`); a
-    /// persistent ordered stream would fix that, and is not built. So a person
-    /// cannot drive a full-screen program from here yet, though they can watch
-    /// one; the model can (`pty_write` takes named keys).
-    fn on_terminal_key(&mut self, key: KeyEvent) -> Option<Action> {
-        let id = self.typing_to?;
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let send = |text: &str| {
-            Some(Action::Type {
-                id,
-                text: text.into(),
-            })
-        };
-        match key.code {
-            KeyCode::Esc | KeyCode::F(3) => {
-                self.stop_typing();
-                Some(Action::None)
-            }
-            // The two control keys a program expects from a terminal. Ctrl-C
-            // interrupts the program here; Esc is how you leave.
-            KeyCode::Char('c') if ctrl => send("\u{3}"),
-            KeyCode::Char('d') if ctrl => send("\u{4}"),
-            // An empty line is a real thing to send ("press Enter").
-            KeyCode::Enter => send(&format!("{}\n", self.term_line)),
-            KeyCode::Backspace => {
-                self.term_line.pop();
-                Some(Action::None)
-            }
-            // The line belongs to the terminal it was typed for.
-            KeyCode::Tab if !self.terms.is_empty() => {
-                self.term_sel = (self.term_sel + 1) % self.terms.len();
-                self.typing_to = Some(self.terms[self.term_sel].id);
-                self.term_line.clear();
-                Some(Action::None)
-            }
-            KeyCode::Char(c)
-                if !ctrl && !c.is_control() && self.term_line.chars().count() < MAX_TERM_LINE =>
-            {
-                self.term_line.push(c);
-                Some(Action::None)
-            }
-            // Other plain keys are text or nothing here, never commands.
-            KeyCode::Char(_) => Some(Action::None),
-            _ => None,
-        }
-    }
-
-    /// Typing for a terminal that has left ends, with its line: the rest would
-    /// otherwise be sent to whatever came to be selected instead.
-    fn drop_typing_if_gone(&mut self) {
-        if let Some(id) = self.typing_to
-            && !self.terms.iter().any(|t| t.id == id)
-        {
-            self.stop_typing();
-        }
-    }
-
-    fn stop_typing(&mut self) {
-        self.typing_to = None;
-        self.term_line.clear();
-    }
-
-    /// The loop calls this once the session has written it.
-    pub fn typed(&mut self) {
-        self.term_line.clear();
-    }
-
-    /// Typing into a terminal, as opposed to a message to the session.
     pub(super) fn mode(&self) -> Option<&str> {
         self.mode.as_deref()
     }
@@ -876,15 +699,6 @@ impl Watch {
     /// Show a mode before the log confirms it, so the key answers at once.
     pub(super) fn show_mode(&mut self, label: &str) {
         self.mode = Some(one_line(label, 12));
-    }
-
-    pub fn typing_to_terminal(&self) -> bool {
-        self.typing_to.is_some()
-    }
-
-    #[cfg(test)]
-    pub fn has_terminals(&self) -> bool {
-        !self.terms.is_empty()
     }
 
     pub fn has_question(&self) -> bool {
@@ -1009,11 +823,6 @@ impl Watch {
     }
 
     pub fn on_key(&mut self, key: KeyEvent, screen: Size) -> Action {
-        if self.typing_to.is_some()
-            && let Some(action) = self.on_terminal_key(key)
-        {
-            return action;
-        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
@@ -1150,23 +959,6 @@ impl Watch {
                 Action::None
             }
             _ if self.keys.is(Bind::Cancel, &key) => Action::Cancel,
-            _ if self.keys.is(Bind::TermNext, &key) && !self.terms.is_empty() => {
-                self.term_sel = (self.term_sel + 1) % self.terms.len();
-                Action::None
-            }
-            // Not while a message is half-typed: the key would silently swap where
-            // the next line goes.
-            _ if self.keys.is(Bind::TermType, &key)
-                && !self.terms.is_empty()
-                && self.draft.is_empty() =>
-            {
-                self.typing_to = self.terms.get(self.term_sel).map(|t| t.id);
-                Action::None
-            }
-            _ if self.keys.is(Bind::TermZoom, &key) && !self.terms.is_empty() => {
-                self.zoom = !self.zoom;
-                Action::None
-            }
             // With the side panel open, the page keys scroll it and the arrow
             // keys keep scrolling the transcript.
             KeyCode::PageUp | KeyCode::PageDown if self.view_open() => {
@@ -2055,19 +1847,6 @@ pub fn draw(
     };
     frame.render_widget(Paragraph::new(line.clone()), mode_row);
     draw_subagent_button(frame, mode_row, watch, button, line.width() as u16);
-    let body = if watch.terms.is_empty() {
-        body
-    } else {
-        let rows = if watch.zoom {
-            body.height
-        } else {
-            TERM_ROWS.min(body.height / 2)
-        };
-        let [events, strip] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(rows)]).areas(body);
-        draw_terminal(frame, strip, watch);
-        events
-    };
     // A column of space each side, as the design has it.
     let inner = Rect {
         x: body.x + 1,
@@ -2549,48 +2328,6 @@ fn draw_diff(frame: &mut Frame, area: Rect, watch: &Watch, view: &View) {
     );
 }
 
-fn draw_terminal(frame: &mut Frame, area: Rect, watch: &Watch) {
-    let Some(term) = watch.terms.get(watch.term_sel) else {
-        return;
-    };
-    let state = match (term.exit, term.running) {
-        (Some(code), _) => format!("exited {code}"),
-        (None, true) => "running".to_owned(),
-        (None, false) => "ended".to_owned(),
-    };
-    let title = format!(
-        "pty {} · {state} · {} · {}/{} · Tab next · F2 zoom",
-        term.id,
-        one_line(&term.command, 40),
-        watch.term_sel + 1,
-        watch.terms.len(),
-    );
-    let block = Block::bordered().title(title);
-    let inner = block.inner(area);
-    // Program output is untrusted on a screen that interprets escapes, the
-    // same as model text.
-    let lines: Vec<&str> = term.screen.split('\n').collect();
-    // The last row is for a notice, when there is one: the model is told in
-    // its own reply, and the person should not find out only when a search
-    // comes up empty. A row and not the title, which is too narrow for a reason.
-    let room = (inner.height as usize).saturating_sub(usize::from(term.log_trouble.is_some()));
-    let mut shown: Vec<Line> = lines
-        .iter()
-        .rev()
-        .take(room)
-        .rev()
-        .map(|l| Line::from(one_line(l, 400)))
-        .collect();
-    if let Some(why) = &term.log_trouble {
-        let notice = format!("no log is being kept: {}", one_line(why, 200));
-        shown.push(Line::styled(notice, Style::new().fg(AMBER)));
-    }
-    frame.render_widget(Paragraph::new(shown).block(block), area);
-}
-
-/// The input is always live: there is nowhere else to type. Typing into a
-/// terminal (F3) is the one exception, and says so first, and which one: a
-/// line typed for the wrong place is the mistake worth preventing.
 /// What the session is doing, as one short line: `● forging · 04:12 · turn 3`.
 /// It sits on the top edge of the input box, next to where you answer it.
 fn status_line(watch: &Watch, tick: u64) -> Line<'static> {
@@ -2628,9 +2365,6 @@ const INPUT_MAX_ROWS: usize = 8;
 
 /// The box's height: its two border rows and the rows of what is typed.
 fn input_height(watch: &Watch, width: u16) -> u16 {
-    if watch.typing_to.is_some() {
-        return 3;
-    }
     // Inside the border, after the two-cell prompt.
     let text_width = (width as usize).saturating_sub(4);
     watch.draft.height(text_width, INPUT_MAX_ROWS) as u16 + 2
@@ -2703,23 +2437,6 @@ fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch, tick: u64) {
             .style(surface)
             .border_style(Style::new().fg(mode_color(watch.mode().unwrap_or("work"))))
     };
-    if let Some(id) = watch.typing_to {
-        let block = block(Line::raw(format!(
-            "Type to pty {id} · Enter sends · Esc stops · the model may type too"
-        )));
-        let inner = block.inner(area);
-        let room = (inner.width as usize).saturating_sub(3);
-        // The end of the line, which is where the cursor is.
-        let shown = one_line(&tail_chars(&watch.term_line, room), room + 1);
-        let spans = vec![
-            Span::styled("› ", Style::new().fg(AMBER)),
-            Span::raw(shown),
-            // A block, always drawn (the mock's cursor).
-            Span::styled(" ", Style::new().bg(Color::Rgb(0xe8, 0xe0, 0xd4))),
-        ];
-        frame.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
-        return;
-    }
     let hint = if watch.has_question() {
         "type a reason to deny with it"
     } else {
@@ -2915,12 +2632,7 @@ mod tests {
             rows: Vec::new(),
             back: 0,
             draft: Draft::default(),
-            typing_to: None,
-            term_line: String::new(),
             queued: Vec::new(),
-            terms: Vec::new(),
-            term_sel: 0,
-            zoom: false,
             asking: Vec::new(),
             ended: None,
             changes: Changes::default(),
@@ -3317,273 +3029,6 @@ mod tests {
         assert!(!shown.contains('\u{1b}') && !shown.contains('\u{202e}'));
     }
 
-    fn info(id: u32, command: &str) -> TerminalInfo {
-        TerminalInfo {
-            id,
-            command: command.into(),
-            running: true,
-        }
-    }
-
-    fn read(screen: &str) -> Option<TerminalRead> {
-        Some(TerminalRead {
-            screen: screen.into(),
-            running: true,
-            exit: None,
-            log_trouble: None,
-        })
-    }
-
-    #[test]
-    fn a_terminal_appears_as_a_strip_with_what_it_printed() {
-        let mut w = watch();
-        assert!(!screen(&w, 100, 30).contains("pty"));
-        w.terminals_listed(vec![info(1, "npm test")]);
-        w.terminal_read(1, read("PASS a.test\nFAIL b.test"));
-        let shown = screen(&w, 100, 30);
-        assert!(shown.contains("pty 1 · running · npm test"), "{shown}");
-        assert!(shown.contains("FAIL b.test"), "{shown}");
-        // Each reading is the whole screen, and replaces the one before it.
-        w.terminal_read(1, read("PASS c.test"));
-        let shown = screen(&w, 100, 30);
-        assert!(shown.contains("PASS c.test"), "{shown}");
-        assert!(!shown.contains("FAIL b.test"), "{shown}");
-    }
-
-    #[test]
-    fn tab_cycles_terminals_and_f2_gives_one_the_whole_pane() {
-        let mut w = watch();
-        w.terminals_listed(vec![info(1, "one"), info(2, "two")]);
-        w.terminal_read(2, read("from-two"));
-        assert!(screen(&w, 100, 30).contains("pty 1"));
-        w.on_key(press(KeyCode::Tab), SCREEN);
-        let shown = screen(&w, 100, 30);
-        assert!(
-            shown.contains("pty 2") && shown.contains("from-two"),
-            "{shown}"
-        );
-        w.on_key(press(KeyCode::Tab), SCREEN);
-        assert!(screen(&w, 100, 30).contains("pty 1"), "wraps around");
-
-        w.push(Tone::Agent, "TRANSCRIPT-ROW");
-        assert!(screen(&w, 100, 30).contains("TRANSCRIPT-ROW"));
-        w.on_key(press(KeyCode::F(2)), SCREEN);
-        assert!(
-            !screen(&w, 100, 30).contains("TRANSCRIPT-ROW"),
-            "the strip took the pane"
-        );
-        w.on_key(press(KeyCode::F(2)), SCREEN);
-        assert!(screen(&w, 100, 30).contains("TRANSCRIPT-ROW"));
-    }
-
-    #[test]
-    fn a_terminal_that_is_gone_leaves_and_so_does_the_zoom() {
-        let mut w = watch();
-        w.terminals_listed(vec![info(1, "one"), info(2, "two")]);
-        w.on_key(press(KeyCode::F(2)), SCREEN);
-        w.terminal_read(2, None);
-        assert_eq!(w.terminal_ids(), [1]);
-        w.terminals_listed(vec![]);
-        assert!(!w.has_terminals());
-        w.push(Tone::Agent, "TRANSCRIPT-ROW");
-        assert!(
-            screen(&w, 100, 30).contains("TRANSCRIPT-ROW"),
-            "zoom does not outlive the terminals"
-        );
-    }
-
-    #[test]
-    fn the_strip_shows_the_newest_rows_of_the_screen_and_says_when_the_log_is_off() {
-        let mut w = watch();
-        w.terminals_listed(vec![info(1, "chatty")]);
-        let many: Vec<String> = (1..=24).map(|n| format!("row {n:02}")).collect();
-        w.terminal_read(1, read(&many.join("\n")));
-        let shown = screen(&w, 100, 30);
-        assert!(
-            shown.contains("row 24") && !shown.contains("row 01"),
-            "{shown}"
-        );
-        assert!(!shown.contains("no log"), "nothing to say yet: {shown}");
-
-        w.terminal_read(
-            1,
-            Some(TerminalRead {
-                screen: "row 24".into(),
-                running: true,
-                exit: None,
-                log_trouble: Some("No space left on device".into()),
-            }),
-        );
-        let shown = screen(&w, 100, 30);
-        assert!(
-            shown.contains("no log is being kept: No space left"),
-            "{shown}"
-        );
-        assert!(
-            shown.contains("row 24"),
-            "the screen is still there: {shown}"
-        );
-        // It is true for as long as it is true, and stops being said when it stops.
-        w.terminal_read(1, read("row 24"));
-        assert!(!screen(&w, 100, 30).contains("no log"));
-    }
-
-    #[test]
-    fn a_program_cannot_inject_terminal_control_sequences_through_its_output() {
-        let mut w = watch();
-        w.terminals_listed(vec![info(1, "evil")]);
-        w.terminal_read(1, read("\u{1b}[2Jhi\u{202e}"));
-        let shown = screen(&w, 100, 30);
-        assert!(shown.contains("hi"));
-        assert!(!shown.contains('\u{1b}') && !shown.contains('\u{202e}'));
-    }
-
-    fn ctrl(c: char) -> KeyEvent {
-        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
-    }
-
-    fn with_terminals() -> Watch {
-        let mut w = watch();
-        w.terminals_listed(vec![info(1, "python"), info(2, "psql")]);
-        w
-    }
-
-    #[test]
-    fn f3_types_into_the_selected_terminal_a_line_at_a_time() {
-        let mut w = with_terminals();
-        assert_eq!(w.on_key(press(KeyCode::F(3)), SCREEN), Action::None);
-        assert!(w.typing_to_terminal());
-        type_text(&mut w, "print(1)");
-        // Nothing is sent until Enter: the text is a line being edited.
-        assert_eq!(w.on_key(press(KeyCode::Backspace), SCREEN), Action::None);
-        assert_eq!(
-            w.on_key(press(KeyCode::Enter), SCREEN),
-            Action::Type {
-                id: 1,
-                text: "print(1\n".into()
-            }
-        );
-        // The line stays until the session has written it.
-        let shown = screen(&w, 120, 30);
-        assert!(shown.contains("print(1"), "{shown}");
-        w.typed();
-        assert!(!screen(&w, 120, 30).contains("print(1"));
-        assert!(shown.contains("Type to pty 1"), "{shown}");
-        assert!(shown.contains("the model may type too"), "{shown}");
-    }
-
-    #[test]
-    fn while_typing_to_a_terminal_no_letter_is_a_command() {
-        let mut w = with_terminals();
-        require(&mut w, "c1", json!({"command": "rm -r build"}));
-        w.on_key(press(KeyCode::F(3)), SCREEN);
-        // y, n, q and i all end up in the line, and the question stays open.
-        type_text(&mut w, "yes no quit i");
-        assert_eq!(w.term_line, "yes no quit i");
-        assert!(w.has_question(), "typing must not answer a question");
-    }
-
-    #[test]
-    fn ctrl_c_and_ctrl_d_go_to_the_program_and_esc_is_how_you_leave() {
-        let mut w = with_terminals();
-        w.on_key(press(KeyCode::F(3)), SCREEN);
-        assert_eq!(
-            w.on_key(ctrl('c'), SCREEN),
-            Action::Type {
-                id: 1,
-                text: "\u{3}".into()
-            },
-            "Ctrl-C interrupts the program; it does not leave the pane"
-        );
-        assert_eq!(
-            w.on_key(ctrl('d'), SCREEN),
-            Action::Type {
-                id: 1,
-                text: "\u{4}".into()
-            }
-        );
-        type_text(&mut w, "half a line");
-        w.on_key(press(KeyCode::Esc), SCREEN);
-        assert!(!w.typing_to_terminal());
-        assert!(w.term_line.is_empty(), "a half-typed line does not linger");
-    }
-
-    #[test]
-    fn an_empty_line_is_a_newline() {
-        let mut w = with_terminals();
-        w.on_key(press(KeyCode::F(3)), SCREEN);
-        assert_eq!(
-            w.on_key(press(KeyCode::Enter), SCREEN),
-            Action::Type {
-                id: 1,
-                text: "\n".into()
-            }
-        );
-    }
-
-    #[test]
-    fn tab_moves_the_target_and_takes_the_line_with_it_off_the_screen() {
-        let mut w = with_terminals();
-        w.on_key(press(KeyCode::F(3)), SCREEN);
-        type_text(&mut w, "select 1");
-        w.on_key(press(KeyCode::Tab), SCREEN);
-        assert!(
-            w.term_line.is_empty(),
-            "a line for one program is not sent to another"
-        );
-        assert_eq!(
-            w.on_key(press(KeyCode::Enter), SCREEN),
-            Action::Type {
-                id: 2,
-                text: "\n".into()
-            }
-        );
-    }
-
-    #[test]
-    fn a_terminal_that_closes_mid_line_ends_the_typing() {
-        let mut w = with_terminals();
-        w.on_key(press(KeyCode::F(3)), SCREEN);
-        type_text(&mut w, "rm -rf");
-        // Terminal 1 goes away; 2 would now be selected.
-        w.terminals_listed(vec![info(2, "psql")]);
-        assert!(!w.typing_to_terminal());
-        assert!(w.term_line.is_empty());
-        // Nothing left to send to: Enter is an ordinary key again.
-        assert!(!matches!(
-            w.on_key(press(KeyCode::Enter), SCREEN),
-            Action::Type { .. }
-        ));
-    }
-
-    #[test]
-    fn f3_needs_a_terminal_and_does_not_interrupt_a_message_being_typed() {
-        let mut w = watch();
-        w.on_key(press(KeyCode::F(3)), SCREEN);
-        assert!(!w.typing_to_terminal(), "no terminals to type to");
-
-        let mut w = with_terminals();
-        type_text(&mut w, "a message");
-        w.on_key(press(KeyCode::F(3)), SCREEN);
-        assert!(!w.typing_to_terminal());
-        assert_eq!(w.draft, "a message");
-    }
-
-    #[test]
-    fn scrolling_zoom_and_cancel_still_work_while_typing_to_a_terminal() {
-        let mut w = with_terminals();
-        for i in 0..30 {
-            w.push(Tone::Tool, &format!("> call {i}"));
-        }
-        w.on_key(press(KeyCode::F(3)), SCREEN);
-        w.on_key(press(KeyCode::PageUp), SCREEN);
-        assert!(w.back > 0, "the transcript scrolled");
-        assert_eq!(w.on_key(press(KeyCode::F(4)), SCREEN), Action::Cancel);
-        w.on_key(press(KeyCode::F(2)), SCREEN);
-        assert!(w.zoom);
-        assert!(w.typing_to_terminal(), "none of that stopped the typing");
-    }
-
     fn numbered(n: usize) -> Watch {
         let mut w = watch();
         for i in 0..n {
@@ -3798,10 +3243,6 @@ mod tests {
         // ...and the box shows the big paste as a label, not 2 MB of b's.
         let shown = screen(&w, 80, 20);
         assert!(shown.contains("[Pasted text #1]the end"), "{shown}");
-        // A line for a program's terminal is still bounded.
-        w.typing_to = Some(1);
-        w.paste(&"c".repeat(20_000));
-        assert_eq!(w.term_line.chars().count(), MAX_TERM_LINE);
     }
 
     #[test]

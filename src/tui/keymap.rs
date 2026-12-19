@@ -39,9 +39,6 @@ pub enum Bind {
     FileNext,
     HunkPrev,
     HunkNext,
-    TermNext,
-    TermZoom,
-    TermType,
 }
 
 struct Info {
@@ -136,24 +133,6 @@ const ALL: &[Info] = &[
         name: "hunk_next",
         what: "next hunk of the open diff",
         defaults: &["Alt+]"],
-    },
-    Info {
-        bind: Bind::TermNext,
-        name: "terminal_next",
-        what: "next terminal",
-        defaults: &["Tab"],
-    },
-    Info {
-        bind: Bind::TermZoom,
-        name: "terminal_zoom",
-        what: "zoom a terminal",
-        defaults: &["F2"],
-    },
-    Info {
-        bind: Bind::TermType,
-        name: "terminal_type",
-        what: "type to a terminal",
-        defaults: &["F3"],
     },
 ];
 

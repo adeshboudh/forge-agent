@@ -67,13 +67,6 @@ const REFRESH: Duration = Duration::from_secs(1);
 const FOLLOW: Duration = Duration::from_millis(100);
 /// A session that does not answer must not freeze the screen.
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
-/// How often a watched session is asked for its terminals' output. A poll
-/// and not a held-open stream: see docs/notes/pty-pane.md.
-const TERMS: Duration = Duration::from_millis(250);
-/// A question this slow is a session in trouble; a short wait keeps the keys
-/// responsive, and a failure backs the polling off.
-const ASK_TIMEOUT: Duration = Duration::from_millis(500);
-const TERMS_BACKOFF: Duration = Duration::from_secs(2);
 
 /// `init` switches to the alternate screen and raw mode, and installs a panic
 /// hook that undoes both, so a crash does not leave the shell unusable.
@@ -178,7 +171,6 @@ struct App {
     start_model: Option<String>,
     sampler: Sampler,
     next_refresh: Instant,
-    next_terms: Instant,
     /// Which row of the `/` popup is highlighted.
     cmd_sel: usize,
     /// How the current notice looks: green for done, red for failed.
@@ -251,7 +243,6 @@ impl App {
             start_model: chosen_model(sessions.parent().unwrap_or(sessions)),
             sampler: Sampler::default(),
             next_refresh: Instant::now(),
-            next_terms: Instant::now(),
             cmd_sel: 0,
             level: Level::Info,
             started: Instant::now(),
@@ -296,10 +287,10 @@ impl App {
 
     /// The popup shows while a command is being typed. Not while a question
     /// is open (the dialog owns that spot, and a reason for denying may start
-    /// with a slash) or while typing into a terminal.
+    /// with a slash).
     fn popup(&self) -> Option<Vec<&'static Command>> {
         let in_session = match &self.screen {
-            Screen::Watch(w) if w.has_question() || w.typing_to_terminal() => return None,
+            Screen::Watch(w) if w.has_question() => return None,
             Screen::Watch(_) => true,
             Screen::Start { .. } => false,
         };
@@ -354,7 +345,6 @@ impl App {
         {
             self.account_next(self.accounts.poll(*flow));
         }
-        self.poll_terminals();
         if let (Some(subs), Screen::Watch(watch)) = (&mut self.subs, &self.screen) {
             subs.refresh(watch);
         }
@@ -390,41 +380,6 @@ impl App {
                         .map(|c| workspace::place(Path::new(c), home.as_deref()))
                 })
                 .flatten();
-        }
-    }
-
-    /// Ask the watched session for its terminals and what they printed. A
-    /// failure keeps what is on screen (a session that has just ended still
-    /// shows its last output) and tries again later, not at once.
-    fn poll_terminals(&mut self) {
-        let Screen::Watch(watch) = &mut self.screen else {
-            return;
-        };
-        if Instant::now() < self.next_terms {
-            return;
-        }
-        self.next_terms = Instant::now() + TERMS;
-        let (sessions, runtime, id) = (&self.sessions, &self.runtime, watch.id.clone());
-        let ask_one = |request: Request| {
-            runtime.block_on(async {
-                tokio::time::timeout(ASK_TIMEOUT, ask(sessions, &id, &request)).await
-            })
-        };
-        match ask_one(Request::Terminals) {
-            Ok(Ok(Reply::Terminals { list })) => watch.terminals_listed(list),
-            _ => {
-                self.next_terms = Instant::now() + TERMS_BACKOFF;
-                return;
-            }
-        }
-        for terminal in watch.terminal_ids() {
-            match ask_one(Request::ReadTerminal { id: terminal }) {
-                Ok(Ok(Reply::Read { read })) => watch.terminal_read(terminal, read),
-                _ => {
-                    self.next_terms = Instant::now() + TERMS_BACKOFF;
-                    return;
-                }
-            }
         }
     }
 
@@ -481,16 +436,7 @@ impl App {
                     Some(subs) => subs.draw(frame, body, look.tick),
                     None => watch::draw(frame, body, watch, &look, popup),
                 }
-                if watch.typing_to_terminal() {
-                    vec![
-                        ("Enter".to_owned(), "send line"),
-                        (self.keys.label(keymap::Bind::Quit), "leave"),
-                        (self.keys.label(keymap::Bind::Interrupt), "stop typing"),
-                        (self.keys.label(keymap::Bind::Cancel), "cancel session"),
-                    ]
-                } else {
-                    Vec::new()
-                }
+                Vec::new()
             }
         };
         let keys: Vec<(&str, &str)> = keys.iter().map(|(k, w)| (k.as_str(), *w)).collect();
@@ -1018,13 +964,6 @@ impl App {
                 }
                 self.note(result.map(|()| String::new()));
             }
-            Action::Type { id, text } => {
-                let result = self.type_into(id, text);
-                if let (Ok(()), Screen::Watch(watch)) = (&result, &mut self.screen) {
-                    watch.typed();
-                }
-                self.note(result.map(|()| String::new()));
-            }
             Action::Say { text } => {
                 let result = self.say(text.clone());
                 if let (Ok(()), Screen::Watch(watch)) = (&result, &mut self.screen) {
@@ -1313,28 +1252,6 @@ impl App {
         };
         match self.runtime.block_on(asking) {
             Ok(Ok(Reply::Said)) => Ok(()),
-            Ok(Ok(_)) => Err("the session answered something unexpected".into()),
-            Ok(Err(error)) => Err(error.to_string()),
-            Err(_) => Err("the session did not answer".into()),
-        }
-    }
-
-    /// Type into a terminal and wait until it has been written, so the next
-    /// line cannot overtake this one.
-    fn type_into(&self, id: u32, text: String) -> Result<(), String> {
-        let Screen::Watch(watch) = &self.screen else {
-            return Err("no session open".into());
-        };
-        let request = Request::Type { id, text };
-        let asking = async {
-            tokio::time::timeout(SEND_TIMEOUT, ask(&self.sessions, &watch.id, &request)).await
-        };
-        match self.runtime.block_on(asking) {
-            Ok(Ok(Reply::Typed { error: None })) => Ok(()),
-            Ok(Ok(Reply::Typed {
-                error: Some(reason),
-            })) => Err(reason),
-            Ok(Ok(_)) => Err("the session answered something unexpected".into()),
             Ok(Err(error)) => Err(error.to_string()),
             Err(_) => Err("the session did not answer".into()),
         }
@@ -2044,151 +1961,6 @@ mod tests {
             panic!("left the watch")
         };
         assert!(!watch.has_question(), "the dialog closed");
-    }
-
-    struct Printing;
-
-    impl forge::session::terminals::Terminals for Printing {
-        fn list(&self) -> Vec<forge::session::terminals::TerminalInfo> {
-            vec![forge::session::terminals::TerminalInfo {
-                id: 1,
-                command: "make release".into(),
-                running: true,
-            }]
-        }
-        fn read(&self, _: u32) -> Option<forge::session::terminals::TerminalRead> {
-            Some(forge::session::terminals::TerminalRead {
-                screen: "compiling".into(),
-                running: true,
-                exit: None,
-                log_trouble: None,
-            })
-        }
-    }
-
-    #[test]
-    fn the_session_terminals_show_up_in_the_pane_and_are_read_from_where_they_stopped() {
-        let dir = tempfile::tempdir().unwrap();
-        let rt = runtime();
-        let (server, _approver) = rt
-            .block_on(async { serve(dir.path(), "s1", CancellationToken::new()) })
-            .unwrap();
-        server.offer_terminals(std::sync::Arc::new(Printing));
-        let mut app = watching(dir.path(), &rt);
-        app.next_terms = Instant::now();
-        app.tick();
-        let shown = render(&app);
-        assert!(shown.contains("pty 1 · running · make release"), "{shown}");
-        assert!(shown.contains("compiling"), "{shown}");
-
-        // The second poll asks from offset 10 and gets nothing more, so the
-        // text is not duplicated.
-        app.next_terms = Instant::now();
-        app.tick();
-        assert_eq!(render(&app).matches("compiling").count(), 1);
-    }
-
-    #[test]
-    fn a_session_that_does_not_answer_leaves_the_pane_alone_and_backs_off() {
-        let dir = tempfile::tempdir().unwrap();
-        let rt = runtime();
-        // No server: connecting is refused at once.
-        let mut app = watching(dir.path(), &rt);
-        let before = render(&app);
-        app.next_terms = Instant::now();
-        app.tick();
-        assert!(app.next_terms > Instant::now() + Duration::from_secs(1));
-        assert_eq!(render(&app), before);
-    }
-
-    /// A terminal that remembers what a person typed to it.
-    #[derive(Default)]
-    struct Typing(std::sync::Mutex<Vec<(u32, String)>>);
-
-    impl forge::session::terminals::Terminals for Typing {
-        fn list(&self) -> Vec<forge::session::terminals::TerminalInfo> {
-            vec![forge::session::terminals::TerminalInfo {
-                id: 1,
-                command: "python".into(),
-                running: true,
-            }]
-        }
-        fn read(&self, _: u32) -> Option<forge::session::terminals::TerminalRead> {
-            Some(forge::session::terminals::TerminalRead {
-                screen: String::new(),
-                running: true,
-                exit: None,
-                log_trouble: None,
-            })
-        }
-        fn write(&self, id: u32, text: &str) -> Result<(), String> {
-            self.0.lock().unwrap().push((id, text.to_owned()));
-            Ok(())
-        }
-    }
-
-    fn type_line(app: &mut App, line: &str) {
-        for c in line.chars() {
-            app.on_key(press(KeyCode::Char(c)), SCREEN);
-        }
-        app.on_key(press(KeyCode::Enter), SCREEN);
-    }
-
-    #[test]
-    fn a_line_typed_in_the_pane_reaches_the_terminal_in_order_and_clears() {
-        let dir = tempfile::tempdir().unwrap();
-        let rt = runtime();
-        let (server, _approver) = rt
-            .block_on(async { serve(dir.path(), "s1", CancellationToken::new()) })
-            .unwrap();
-        let typing = std::sync::Arc::new(Typing::default());
-        server.offer_terminals(typing.clone());
-        let mut app = watching(dir.path(), &rt);
-        // The strip has to be there before it can be typed to.
-        app.next_terms = Instant::now();
-        app.tick();
-        app.on_key(press(KeyCode::F(3)), SCREEN);
-        type_line(&mut app, "x = 1");
-        type_line(&mut app, "print(x)");
-
-        // Each request is answered after the write, so by now both are in.
-        assert_eq!(
-            *typing.0.lock().unwrap(),
-            [(1, "x = 1\n".to_owned()), (1, "print(x)\n".to_owned())]
-        );
-        let Screen::Watch(watch) = &app.screen else {
-            panic!("left the watch")
-        };
-        assert!(watch.notice.is_none(), "{:?}", watch.notice);
-        assert!(!render(&app).contains("print(x)"), "the line cleared");
-    }
-
-    #[test]
-    fn a_terminal_that_cannot_be_typed_to_keeps_the_line_and_says_why() {
-        let dir = tempfile::tempdir().unwrap();
-        let rt = runtime();
-        let (server, _approver) = rt
-            .block_on(async { serve(dir.path(), "s1", CancellationToken::new()) })
-            .unwrap();
-        // `Printing` can only be watched.
-        server.offer_terminals(std::sync::Arc::new(Printing));
-        let mut app = watching(dir.path(), &rt);
-        app.next_terms = Instant::now();
-        app.tick();
-        app.on_key(press(KeyCode::F(3)), SCREEN);
-        type_line(&mut app, "important");
-        let Screen::Watch(watch) = &app.screen else {
-            panic!("left the watch")
-        };
-        assert!(
-            watch
-                .notice
-                .as_deref()
-                .is_some_and(|n| n.contains("cannot be typed to")),
-            "{:?}",
-            watch.notice
-        );
-        assert!(render(&app).contains("important"), "the line is kept");
     }
 
     #[test]

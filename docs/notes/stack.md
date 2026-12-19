@@ -50,7 +50,7 @@ An SDK hides what this project exists to learn: how tool calls are encoded, how 
 | `tracing`, `tracing-subscriber` | diagnostics |
 | `tempfile` (tests) | throwaway directories |
 
-`portable-pty` (PTY tools), `ratatui` (the terminal view; its CPU and RAM figures are read from `/proc` by hand, see `notes/tui.md`).
+`ratatui` (the terminal view; its CPU and RAM figures are read from `/proc` by hand, see `notes/tui.md`).
 
 The rule: no library may make a core concept disappear. The agent loop, tool dispatch and permission engine are written by hand (`AGENTS.md` §2).
 

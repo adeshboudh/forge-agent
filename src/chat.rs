@@ -1,9 +1,7 @@
 //! The interactive loop: `forge` with no prompt (ARCHITECTURE.md section 16).
 //!
 //! One process keeps one session open and runs each line you type as a run in
-//! it. That is also why this is a loop and not `forge --resume` per line: the
-//! terminals the model started with `pty_start` belong to this process and
-//! would not survive being reopened.
+//! it.
 //!
 //! The loop knows nothing about the terminal. Lines come from an `Input` and
 //! Ctrl-C arrives as a `Notify`, so tests drive it without a TTY; `main` wires

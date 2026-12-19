@@ -187,174 +187,38 @@ async fn a_dropped_server_is_not_a_running_session() {
     assert!(error.to_string().contains("not running"), "{error}");
 }
 
-// --- terminals: the first requests that get an answer ---------------------------
+// --- requests that get an answer ----------------------------------------------
 
 use forge::session::control::{Reply, ask};
-use forge::session::terminals::{TerminalInfo, TerminalRead, Terminals};
-use std::sync::Arc;
-
-struct One;
-
-impl Terminals for One {
-    fn list(&self) -> Vec<TerminalInfo> {
-        vec![TerminalInfo {
-            id: 1,
-            command: "make".into(),
-            running: true,
-        }]
-    }
-    fn read(&self, id: u32) -> Option<TerminalRead> {
-        (id == 1).then(|| TerminalRead {
-            screen: "on screen".into(),
-            running: true,
-            exit: None,
-            log_trouble: Some("disk full".into()),
-        })
-    }
-}
 
 #[tokio::test]
-async fn a_viewer_gets_an_answer_about_the_terminals() {
+async fn a_message_is_answered_once_it_is_queued() {
     let dir = tempfile::tempdir().unwrap();
     let (server, _approver) = serve(dir.path(), "s1", CancellationToken::new()).unwrap();
-    server.offer_terminals(Arc::new(One));
-
-    let reply = within(ask(dir.path(), "s1", &Request::Terminals))
-        .await
-        .unwrap();
-    let Reply::Terminals { list } = reply else {
-        panic!("wrong reply")
-    };
-    assert_eq!(list[0].command, "make");
-
-    let read = within(ask(dir.path(), "s1", &Request::ReadTerminal { id: 1 }))
-        .await
-        .unwrap();
-    assert_eq!(
-        read,
-        Reply::Read {
-            read: Some(TerminalRead {
-                screen: "on screen".into(),
-                running: true,
-                exit: None,
-                log_trouble: Some("disk full".into()),
-            })
-        }
-    );
-    let missing = within(ask(dir.path(), "s1", &Request::ReadTerminal { id: 9 }))
-        .await
-        .unwrap();
-    assert_eq!(missing, Reply::Read { read: None });
-}
-
-#[tokio::test]
-async fn a_session_with_no_terminals_to_offer_answers_with_none() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_server, _approver) = serve(dir.path(), "s1", CancellationToken::new()).unwrap();
-    let reply = within(ask(dir.path(), "s1", &Request::Terminals))
-        .await
-        .unwrap();
-    assert_eq!(reply, Reply::Terminals { list: vec![] });
+    let reply = within(ask(
+        dir.path(),
+        "s1",
+        &Request::Say {
+            text: "hello".into(),
+        },
+    ))
+    .await
+    .unwrap();
+    assert_eq!(reply, Reply::Said);
+    assert_eq!(server.inbox().drain(), ["hello"]);
 }
 
 #[tokio::test]
 async fn asking_a_session_that_is_not_running_says_so() {
     let dir = tempfile::tempdir().unwrap();
-    let error = ask(dir.path(), "gone", &Request::Terminals)
-        .await
-        .unwrap_err();
+    let error = ask(
+        dir.path(),
+        "gone",
+        &Request::Say {
+            text: "hello".into(),
+        },
+    )
+    .await
+    .unwrap_err();
     assert!(error.to_string().contains("not running"), "{error}");
-}
-
-// --- a person typing --------------------------------------------------------------
-
-use std::sync::Mutex;
-
-/// Remembers what was typed. Terminal 2 does not exist.
-#[derive(Default)]
-struct Records(Mutex<Vec<(u32, String)>>);
-
-impl Terminals for Records {
-    fn list(&self) -> Vec<TerminalInfo> {
-        vec![]
-    }
-    fn read(&self, _: u32) -> Option<TerminalRead> {
-        None
-    }
-    fn write(&self, id: u32, text: &str) -> Result<(), String> {
-        if id == 2 {
-            return Err("no terminal 2".into());
-        }
-        self.0.lock().unwrap().push((id, text.to_owned()));
-        Ok(())
-    }
-}
-
-fn type_to(id: u32, text: &str) -> Request {
-    Request::Type {
-        id,
-        text: text.into(),
-    }
-}
-
-#[tokio::test]
-async fn typing_is_done_before_the_answer_so_lines_stay_in_order() {
-    let dir = tempfile::tempdir().unwrap();
-    let (server, _approver) = serve(dir.path(), "s1", CancellationToken::new()).unwrap();
-    let records = Arc::new(Records::default());
-    server.offer_terminals(records.clone());
-
-    for line in ["first\n", "second\n"] {
-        let reply = within(ask(dir.path(), "s1", &type_to(1, line)))
-            .await
-            .unwrap();
-        assert_eq!(reply, Reply::Typed { error: None });
-        // The answer came back, so the write has already happened.
-        assert_eq!(records.0.lock().unwrap().last().unwrap().1, line);
-    }
-    assert_eq!(records.0.lock().unwrap().len(), 2);
-}
-
-#[tokio::test]
-async fn a_refused_write_comes_back_as_a_reason() {
-    let dir = tempfile::tempdir().unwrap();
-    let (server, _approver) = serve(dir.path(), "s1", CancellationToken::new()).unwrap();
-    server.offer_terminals(Arc::new(Records::default()));
-    let reply = within(ask(dir.path(), "s1", &type_to(2, "x")))
-        .await
-        .unwrap();
-    assert_eq!(
-        reply,
-        Reply::Typed {
-            error: Some("no terminal 2".into())
-        }
-    );
-}
-
-#[tokio::test]
-async fn a_session_that_can_only_be_watched_says_it_cannot_be_typed_to() {
-    let dir = tempfile::tempdir().unwrap();
-    let (server, _approver) = serve(dir.path(), "s1", CancellationToken::new()).unwrap();
-    // `One` implements only the read side.
-    server.offer_terminals(Arc::new(One));
-    let Reply::Typed { error } = within(ask(dir.path(), "s1", &type_to(1, "x")))
-        .await
-        .unwrap()
-    else {
-        panic!("wrong reply")
-    };
-    assert!(error.unwrap().contains("cannot be typed to"));
-}
-
-#[tokio::test]
-async fn a_session_with_no_terminals_at_all_refuses_too() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_server, _approver) = serve(dir.path(), "s1", CancellationToken::new()).unwrap();
-    let Reply::Typed { error } = within(ask(dir.path(), "s1", &type_to(1, "x")))
-        .await
-        .unwrap()
-    else {
-        panic!("wrong reply")
-    };
-    assert_eq!(error.as_deref(), Some("this session has no terminals"));
 }

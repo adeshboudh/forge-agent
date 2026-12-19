@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -25,7 +25,6 @@ use tokio_util::sync::CancellationToken;
 use super::SessionError;
 use super::ipc::{self, Stream};
 use super::store::check_id;
-use super::terminals::{TerminalInfo, TerminalRead, Terminals};
 use crate::agent::events::ApprovalChoice;
 use crate::agent::inbox::Inbox;
 use crate::security::permissions::{
@@ -58,36 +57,17 @@ pub enum Request {
     /// log as `mode.change`. Fire and forget: `sandbox`, and anything unknown,
     /// are ignored, and never entered by a message.
     SetMode { mode: String },
-    /// The live terminals. Answered with `Reply::Terminals`.
-    Terminals,
-    /// What one terminal looks like now. Answered with `Reply::Read`.
-    ReadTerminal { id: u32 },
-    /// A person types into a terminal, without the approval the model's
-    /// `pty_write` needs. Answered with `Reply::Typed` only after the write
-    /// has happened, so a client that waits for it keeps its lines in order.
-    Type { id: u32, text: String },
 }
 
 /// The answer to a request that has one. Everything else is fire and forget.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reply", rename_all = "snake_case")]
 pub enum Reply {
-    Terminals {
-        list: Vec<TerminalInfo>,
-    },
-    /// `None`: there is no such terminal.
-    Read {
-        read: Option<TerminalRead>,
-    },
     /// The message is queued.
     Said,
-    /// `None`: it was typed.
-    Typed {
-        error: Option<String>,
-    },
 }
 
-/// A reply is a few terminals or 64 KiB of output; this bounds what a
+/// A reply is one word; this bounds what a
 /// confused server can make a client buffer.
 const MAX_REPLY_BYTES: u64 = 1024 * 1024;
 
@@ -157,7 +137,6 @@ pub struct ControlServer {
     path: PathBuf,
     task: JoinHandle<()>,
     inbox: Inbox,
-    terminals: Arc<OnceLock<Arc<dyn Terminals>>>,
     mode: LiveMode,
 }
 
@@ -165,11 +144,6 @@ impl ControlServer {
     /// Hand this to the runtime so it reads what `SetMode` asks for.
     pub fn live_mode(&self) -> LiveMode {
         self.mode.clone()
-    }
-
-    /// Let viewers ask about these. Set once; without it they see none.
-    pub fn offer_terminals(&self, terminals: Arc<dyn Terminals>) {
-        let _ = self.terminals.set(terminals);
     }
 
     /// Hand this to the runtime so it reads what `Say` queues.
@@ -189,7 +163,6 @@ async fn handle(
     stream: Stream,
     pending: Arc<Pending>,
     inbox: Inbox,
-    terminals: Arc<OnceLock<Arc<dyn Terminals>>>,
     mode: LiveMode,
     cancel: CancellationToken,
 ) {
@@ -219,29 +192,9 @@ async fn handle(
                 inbox.clear();
                 cancel.cancel();
             }
-            Ok(
-                request @ (Request::Say { .. }
-                | Request::Terminals
-                | Request::ReadTerminal { .. }
-                | Request::Type { .. }),
-            ) => {
-                let shared = terminals.get().cloned();
-                let reply = match request {
-                    Request::ReadTerminal { id } => Reply::Read {
-                        read: shared.and_then(|t| t.read(id)),
-                    },
-                    Request::Type { id, text } => Reply::Typed {
-                        error: type_into(shared, id, text).await,
-                    },
-                    Request::Say { text } => {
-                        inbox.push(text);
-                        Reply::Said
-                    }
-                    _ => Reply::Terminals {
-                        list: shared.map(|t| t.list()).unwrap_or_default(),
-                    },
-                };
-                if let Ok(mut line) = serde_json::to_vec(&reply) {
+            Ok(Request::Say { text }) => {
+                inbox.push(text);
+                if let Ok(mut line) = serde_json::to_vec(&Reply::Said) {
                     line.push(b'\n');
                     // A client that hung up before the answer is not an error.
                     let _ = writer.write_all(&line).await;
@@ -249,20 +202,6 @@ async fn handle(
             }
             Err(error) => tracing::debug!(%error, "ignored a control request"),
         }
-    }
-}
-
-/// `None` when it was typed, the reason when not.
-async fn type_into(terminals: Option<Arc<dyn Terminals>>, id: u32, text: String) -> Option<String> {
-    let Some(terminals) = terminals else {
-        return Some("this session has no terminals".into());
-    };
-    // Blocking: a program that is not reading can hold a write for as long as
-    // it likes, and this runtime has few threads.
-    match tokio::task::spawn_blocking(move || terminals.write(id, &text)).await {
-        Ok(Ok(())) => None,
-        Ok(Err(reason)) => Some(reason),
-        Err(error) => Some(error.to_string()),
     }
 }
 
@@ -283,8 +222,6 @@ pub fn serve(
     let accepting = pending.clone();
     let inbox = Inbox::default();
     let queue = inbox.clone();
-    let terminals = Arc::new(OnceLock::new());
-    let viewing = terminals.clone();
     let mode = LiveMode::default();
     let setting = mode.clone();
     let task = tokio::spawn(async move {
@@ -295,7 +232,6 @@ pub fn serve(
                         stream,
                         accepting.clone(),
                         queue.clone(),
-                        viewing.clone(),
                         setting.clone(),
                         cancel.clone(),
                     ));
@@ -312,7 +248,6 @@ pub fn serve(
             path,
             task,
             inbox,
-            terminals,
             mode,
         },
         SocketApprover { pending },

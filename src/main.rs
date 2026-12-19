@@ -45,7 +45,6 @@ use forge::tools::find_files::FindFiles;
 use forge::tools::grep::Grep;
 use forge::tools::list_directory::ListDirectory;
 use forge::tools::load_skill::LoadSkill;
-use forge::tools::pty::{PtyClose, PtyStart, PtyWrite, Ptys};
 use forge::tools::read_file::ReadFile;
 use forge::tools::registry::ToolRegistry;
 use forge::tools::todo_write::TodoWrite;
@@ -679,11 +678,6 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     registry.register(Arc::new(EditFile))?;
     registry.register(Arc::new(WriteFile))?;
     registry.register(Arc::new(Bash))?;
-    // One set of terminals per session process, shared by the three tools.
-    let ptys = Arc::new(Ptys::default());
-    registry.register(Arc::new(PtyStart::new(ptys.clone())))?;
-    registry.register(Arc::new(PtyWrite::new(ptys.clone())))?;
-    registry.register(Arc::new(PtyClose::new(ptys.clone())))?;
     registry.register(Arc::new(TodoWrite))?;
 
     let home = forge::platform::home_dir().ok_or(NO_HOME)?;
@@ -727,8 +721,6 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     if !worker {
         eprintln!("session: {id}");
     }
-    // What a crashed session's terminals printed is not needed any more.
-    forge::session::terminals::purge_dead_logs(&sessions);
 
     let instructions = instructions::load(&workspace);
     // Only a fallback: the board names the model once something is connected.
@@ -787,7 +779,6 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
         runtime = runtime
             .with_inbox(server.inbox())
             .with_live_mode(server.live_mode());
-        server.offer_terminals(ptys.clone());
     }
 
     // Ctrl-C stops a one-shot run. In a chat it means different things at the

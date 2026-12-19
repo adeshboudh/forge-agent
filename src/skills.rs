@@ -33,10 +33,11 @@ pub struct Skill {
 /// any machine and cannot drift from the version of the tools they describe.
 /// A file of the same name, in the project or the user's folder, replaces one.
 ///
-/// NAIVE: one skill, listed by hand. Gemini CLI and Codex ship defaults as
-/// files in an install directory; a binary that can be copied anywhere has no
-/// install directory to read from.
-const BUILTIN: [(&str, &str); 1] = [("terminals", include_str!("skills/terminals.md"))];
+/// None at present: the one there was taught the terminal tools, which are
+/// gone. The mechanism stays (a list, by hand) for the next one. Gemini CLI
+/// and Codex ship defaults as files in an install directory; a binary that
+/// can be copied anywhere has no install directory to read from.
+const BUILTIN: [(&str, &str); 0] = [];
 
 /// `found` plus the built-in skills it does not already have, sorted by name
 /// (the manifest is part of the cached prefix, so its order must not change).
