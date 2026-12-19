@@ -438,6 +438,9 @@ impl Prepared {
         let question = (matches!(reason, Ok(StopReason::NeedsInput)))
             .then(|| asked(&log))
             .flatten();
+        // After the worker's words, so the manager reads the claim and the
+        // record together. Cut-off reports are cut before this is added.
+        let record = crate::agent::report::facts(log.events());
         let mut outcome = match (reason, report) {
             (Ok(StopReason::NeedsInput), _) => ToolOutcome::success(format!(
                 "sub-agent {} needs an answer before it can go on:\n{}\nAnswer it yourself if \
@@ -446,13 +449,13 @@ impl Prepared {
                 self.session,
                 question.unwrap_or_else(|| "(no question was recorded)".into()),
                 self.session,
-            )),
+            ) + &format!("\n\n{record}")),
             (Ok(StopReason::FinalResponse), Some(text)) => {
-                ToolOutcome::success(truncate(&text, MAX_REPORT).0)
+                ToolOutcome::success(format!("{}\n\n{record}", truncate(&text, MAX_REPORT).0))
             }
             (Ok(reason), _) => ToolOutcome::fail(format!(
                 "the sub-agent stopped without an answer ({reason:?}); its work is in \
-                 session {}",
+                 session {}\n\n{record}",
                 self.session
             )),
             (Err(e), _) => ToolOutcome::fail(format!("the sub-agent's log failed: {e}")),

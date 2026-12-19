@@ -79,7 +79,15 @@ fn spawn(profile: &str) -> forge::providers::fake::FakeTurn {
     )
 }
 
-fn result_of(log: &MemoryLog) -> (bool, String) {
+/// The worker's own words: what came before forge's record of it.
+fn words(text: String) -> String {
+    text.split("\n\n--- forge's record")
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn raw_result_of(log: &MemoryLog) -> (bool, String) {
     log.events()
         .iter()
         .find_map(|e| match &e.payload {
@@ -89,6 +97,11 @@ fn result_of(log: &MemoryLog) -> (bool, String) {
             _ => None,
         })
         .unwrap()
+}
+
+fn result_of(log: &MemoryLog) -> (bool, String) {
+    let (ok, text) = raw_result_of(log);
+    (ok, words(text))
 }
 
 #[tokio::test]
@@ -212,17 +225,7 @@ async fn an_unknown_profile_lists_the_known_ones_and_each_spawn_gets_a_new_sessi
         ],
     )
     .await;
-    let results: Vec<(bool, String)> = ran
-        .parent
-        .events()
-        .iter()
-        .filter_map(|e| match &e.payload {
-            EventPayload::ToolResult {
-                ok, output, error, ..
-            } => Some((*ok, output.clone().or(error.clone()).unwrap_or_default())),
-            _ => None,
-        })
-        .collect();
+    let results = results_of(&ran.parent);
     assert!(
         !results[0].0 && results[0].1.contains("Available: explorer"),
         "{results:?}"
@@ -299,6 +302,13 @@ async fn an_empty_question_is_refused_and_the_worker_goes_on() {
 }
 
 fn results_of(log: &MemoryLog) -> Vec<(bool, String)> {
+    raw_results_of(log)
+        .into_iter()
+        .map(|(ok, text)| (ok, words(text)))
+        .collect()
+}
+
+fn raw_results_of(log: &MemoryLog) -> Vec<(bool, String)> {
     log.events()
         .iter()
         .filter_map(|e| match &e.payload {
@@ -451,4 +461,31 @@ async fn a_writer_is_never_more_permitted_than_its_manager_so_plan_mode_stops_it
             if error.as_deref().is_some_and(|t| t.contains("plan mode")))
     });
     assert!(denied, "{child:#?}");
+}
+
+#[tokio::test]
+async fn the_manager_gets_the_record_beside_the_claim_and_a_claim_with_no_edit_shows_it() {
+    // A worker that says it fixed things and changed nothing, then one that did.
+    let ran = run(
+        &[("writer", WRITER)],
+        vec![
+            spawn("writer"),
+            says("Fixed. All tests pass."),
+            spawn("writer"),
+            write_call(),
+            says("wrote it"),
+            says("done"),
+        ],
+    )
+    .await;
+    let results = raw_results_of(&ran.parent);
+    // The claim is kept word for word, and the record is next to it.
+    assert!(results[0].1.starts_with("Fixed. All tests pass."), "{results:?}");
+    assert!(results[0].1.contains("files changed: none"), "{results:?}");
+    assert!(results[0].1.contains("from its log and not its words"), "{results:?}");
+    assert!(
+        results[1].1.contains("files changed: made-by-worker.txt (1 edit)"),
+        "{results:?}"
+    );
+    assert!(results[1].1.contains("tool calls: 1, 0 failed"), "{results:?}");
 }
