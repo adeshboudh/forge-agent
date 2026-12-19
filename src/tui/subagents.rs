@@ -44,6 +44,8 @@ pub struct Subs {
     tabs: std::cell::RefCell<Vec<(usize, Rect)>>,
     /// The ← and → at the sides of the number row, for a click.
     arrows: std::cell::Cell<[Option<Rect>; 2]>,
+    /// What was last copied, said at the right of the header until a key.
+    note: Option<String>,
 }
 
 pub enum Next {
@@ -61,6 +63,7 @@ impl Subs {
             back: std::cell::Cell::new(None),
             tabs: std::cell::RefCell::new(Vec::new()),
             arrows: std::cell::Cell::new([None; 2]),
+            note: None,
         };
         subs.refresh(parent);
         subs
@@ -93,6 +96,22 @@ impl Subs {
         }
     }
 
+    /// Where the selected worker's transcript was drawn: the only place text
+    /// can be selected with the mouse here.
+    pub fn transcript(&self) -> Option<Rect> {
+        self.kids
+            .get(self.sel)?
+            .watch
+            .as_ref()?
+            .transcript
+            .get()
+    }
+
+    /// Say something at the right of the header (a copy was made).
+    pub fn say(&mut self, text: String) {
+        self.note = Some(text);
+    }
+
     /// A click: on the back button, leave; on a number or an arrow, switch.
     pub fn on_click(&mut self, column: u16, row: u16) -> Next {
         let inside = |r: Rect| {
@@ -116,6 +135,7 @@ impl Subs {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Next {
+        self.note = None;
         match key.code {
             KeyCode::Esc => return Next::Close,
             KeyCode::Up | KeyCode::Left if !self.kids.is_empty() => {
@@ -248,6 +268,16 @@ impl Subs {
             left.push(Span::styled("none yet", Style::new().fg(DIM)));
         }
         frame.render_widget(Paragraph::new(Line::from(left)), head);
+        if let Some(note) = &self.note {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    format!("{} ", one_line(note, 80)),
+                    Style::new().fg(GREEN),
+                ))
+                .alignment(Alignment::Right),
+                head,
+            );
+        }
     }
 
     /// At the left end of the mode row: `←  ▸ sub-1   sub-2   sub-3  →`, the

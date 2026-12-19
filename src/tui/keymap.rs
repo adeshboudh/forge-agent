@@ -33,6 +33,7 @@ pub enum Bind {
     Mode,
     Newline,
     Clear,
+    Paste,
     Wider,
     Narrower,
     FilePrev,
@@ -97,6 +98,12 @@ const ALL: &[Info] = &[
         name: "clear_input",
         what: "clear what is typed (Claude Code's chat:clearInput)",
         defaults: &["Ctrl+L"],
+    },
+    Info {
+        bind: Bind::Paste,
+        name: "paste",
+        what: "paste the clipboard; again, right after, opens a block as text",
+        defaults: &["Ctrl+V"],
     },
     Info {
         bind: Bind::Wider,

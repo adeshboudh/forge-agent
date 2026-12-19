@@ -163,6 +163,29 @@ pub(super) fn to_clipboard(text: &str, out: &mut impl Write) -> &'static str {
     how
 }
 
+/// The clipboard's text, read by running a helper: `wl-paste`, `xclip` or
+/// `pbpaste`. `None` when there is none, or it holds no text. NAIVE: a
+/// terminal's own paste (Ctrl+Shift+V) needs none of this and arrives as a
+/// paste event; this is for the plain Ctrl+V, which a terminal gives the
+/// program as a key and nothing else.
+pub(super) fn from_clipboard() -> Option<String> {
+    let helpers: [(&str, &[&str]); 3] = [
+        ("wl-paste", &["--no-newline"]),
+        ("xclip", &["-selection", "clipboard", "-o"]),
+        ("pbpaste", &[]),
+    ];
+    helpers.iter().find_map(|(program, args)| {
+        let out = Command::new(program)
+            .args(*args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        let text = String::from_utf8(out.stdout).ok()?;
+        (out.status.success() && !text.is_empty()).then_some(text)
+    })
+}
+
 /// Standard base64, by hand: one small function, not worth a crate.
 fn base64(bytes: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

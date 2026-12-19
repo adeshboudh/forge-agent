@@ -25,7 +25,7 @@ const CLOSE: char = '\u{E001}';
 
 /// A paste of more lines than this, or longer than `CHIP_CHARS`, is shown as a
 /// label. Shorter ones go into the text as they are.
-const CHIP_LINES: usize = 3;
+const CHIP_LINES: usize = 5;
 const CHIP_CHARS: usize = 200;
 
 #[derive(Clone, Debug, Default)]
@@ -82,8 +82,15 @@ impl Draft {
     }
 
     /// Add pasted text (already cleaned by `render::paste_text`).
+    ///
+    /// Pasting the same text again, straight after it became a block, opens
+    /// that block: the label is replaced by the text itself, so it can be
+    /// read and edited. (Ctrl+V twice.)
     pub fn paste(&mut self, text: &str) {
         let text: String = text.chars().filter(|c| clean(*c)).collect();
+        if self.open_last(&text) {
+            return;
+        }
         let lines = text.split('\n').count();
         if lines > CHIP_LINES || text.chars().count() > CHIP_CHARS {
             self.pastes.push(text);
@@ -92,6 +99,29 @@ impl Draft {
         } else {
             self.text.push_str(&text);
         }
+    }
+
+    /// If the draft ends with a block holding exactly `text`, turn it into
+    /// plain text. Its slot in the list is emptied, not removed, so the other
+    /// labels keep their numbers.
+    fn open_last(&mut self, text: &str) -> bool {
+        if !self.text.ends_with(CLOSE) {
+            return false;
+        }
+        let Some(at) = self.text.rfind(OPEN) else {
+            return false;
+        };
+        let number = &self.text[at + OPEN.len_utf8()..self.text.len() - CLOSE.len_utf8()];
+        let Ok(n) = number.parse::<usize>() else {
+            return false;
+        };
+        if self.pastes.get(n - 1).map(String::as_str) != Some(text) {
+            return false;
+        }
+        self.pastes[n - 1].clear();
+        self.text.truncate(at);
+        self.text.push_str(text);
+        true
     }
 
     /// The message to send: every label replaced by what was pasted.
@@ -300,14 +330,41 @@ mod tests {
     }
 
     #[test]
+    fn five_lines_stay_text_and_six_become_a_block_that_the_same_paste_again_opens() {
+        let mut d = Draft::default();
+        d.paste("1\n2\n3\n4\n5");
+        assert_eq!(d.raw(), "1\n2\n3\n4\n5", "five lines are text");
+        d.clear();
+        let six = "1\n2\n3\n4\n5\n6";
+        d.paste(six);
+        assert!(d.raw().contains('\u{E000}'), "six lines are a block");
+        assert_eq!(d.expanded(), six);
+        // The same paste again opens it: plain text, no label, one copy.
+        d.paste(six);
+        assert_eq!(d.raw(), six);
+        assert_eq!(d.expanded(), six);
+        // Another paste of it is a block again; different text is its own.
+        d.clear();
+        d.paste(six);
+        d.paste("other\n2\n3\n4\n5\n6");
+        assert_eq!(d.raw().matches('\u{E000}').count(), 2);
+        // Typing after the block means the next paste is not a repeat of it.
+        d.clear();
+        d.paste(six);
+        d.push('x');
+        d.paste(six);
+        assert_eq!(d.raw().matches('\u{E000}').count(), 2);
+    }
+
+    #[test]
     fn a_long_single_line_is_also_a_label_and_each_paste_is_numbered() {
         let mut d = Draft::default();
         d.paste(&"x".repeat(500));
-        d.paste("y\n\n\n\nz");
+        d.paste("y\n\n\n\n\nz");
         let row = text_of(&d.lines(100, 8, Style::new(), Span::raw("")))[0].clone();
         assert!(row.contains("[Pasted text #1]"), "{row}");
-        assert!(row.contains("[Pasted text #2 +4 lines]"), "{row}");
-        assert_eq!(d.expanded(), format!("{}y\n\n\n\nz", "x".repeat(500)));
+        assert!(row.contains("[Pasted text #2 +5 lines]"), "{row}");
+        assert_eq!(d.expanded(), format!("{}y\n\n\n\n\nz", "x".repeat(500)));
     }
 
     #[test]

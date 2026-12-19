@@ -444,7 +444,15 @@ impl App {
                     tick: (self.started.elapsed().as_millis() / 80) as u64,
                 };
                 match &self.subs {
-                    Some(subs) => subs.draw(frame, body, look.tick, watch.sidebar_width(body.width)),
+                    Some(subs) => {
+                        subs.draw(frame, body, look.tick, watch.sidebar_width(body.width));
+                        if let Some(area) = subs.transcript()
+                            && self.select.is_active()
+                        {
+                            *self.picked.borrow_mut() =
+                                self.select.paint(frame.buffer_mut(), area);
+                        }
+                    }
                     None => {
                         watch::draw(frame, body, watch, &look, popup);
                         // After the screen, so the highlight is over its
@@ -836,6 +844,21 @@ impl App {
     }
 
     fn on_key_inner(&mut self, key: KeyEvent, screen: Size) -> Flow {
+        // The paste key: read the clipboard and paste it as the terminal's
+        // own paste would have (a block when long, opened by a second press).
+        if self.keys.is(keymap::Bind::Paste, &key) && self.subs.is_none() {
+            // Under test the "clipboard" is the last thing copied.
+            let text = if cfg!(test) {
+                self.copied.clone()
+            } else {
+                select::from_clipboard()
+            };
+            match text {
+                Some(text) => self.on_paste(&text),
+                None => self.notify("nothing to paste (needs wl-paste, xclip or pbpaste)".into()),
+            }
+            return Flow::Continue;
+        }
         if self.overlay.is_some() {
             return self.on_overlay_key(key);
         }
@@ -901,8 +924,9 @@ impl App {
             return;
         }
         let (column, row) = (mouse.column, mouse.row);
-        let area = match &self.screen {
-            Screen::Watch(watch) if self.subs.is_none() => watch.transcript.get(),
+        let area = match (&self.screen, &self.subs) {
+            (_, Some(subs)) => subs.transcript(),
+            (Screen::Watch(watch), None) => watch.transcript.get(),
             _ => None,
         };
         match mouse.kind {
@@ -962,8 +986,10 @@ impl App {
             select::to_clipboard(&text, &mut io::stdout()).to_owned()
         };
         let note = format!("copied {} characters to {note}", text.chars().count());
-        if let Screen::Watch(watch) = &mut self.screen {
-            watch.notice = Some(note);
+        match (&mut self.subs, &mut self.screen) {
+            (Some(subs), _) => subs.say(note),
+            (None, Screen::Watch(watch)) => watch.notice = Some(note),
+            _ => {}
         }
         self.copied = Some(text);
     }
@@ -2430,6 +2456,102 @@ mod tests {
         app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), Size::default());
         let buf = frame(&app);
         assert!(!buf[(col, row)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn text_can_be_selected_and_copied_on_the_subagents_screen_too() {
+        use forge::agent::events::EventPayload;
+        use forge::session::EventLog;
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let mut app = fresh_with_model(dir.path(), &rt, Some("m"));
+        let sessions = dir.path().join("sessions");
+        let run = |input: &str| EventPayload::RunStart {
+            input: input.into(),
+            cwd: "/w".into(),
+            provider: "fake".into(),
+            model: "m".into(),
+            context_window: None,
+            mode: Some("plan".into()),
+        };
+        {
+            let mut log = forge::session::store::JsonlSession::create(&sessions, "p1").unwrap();
+            log.append(0, run("task")).unwrap();
+            log.append(
+                1,
+                EventPayload::SubagentStart {
+                    call_id: "c1".into(),
+                    session: "p1-sub-1".into(),
+                    profile: "explorer".into(),
+                    brief: "look".into(),
+                },
+            )
+            .unwrap();
+            let mut kid = forge::session::store::JsonlSession::create(&sessions, "p1-sub-1").unwrap();
+            kid.append(0, run("brief")).unwrap();
+            kid.append(
+                1,
+                EventPayload::UserMessage { text: "find the selectable sentence".into() },
+            )
+            .unwrap();
+        }
+        app.open("p1").unwrap();
+        app.tick();
+        let Screen::Watch(watch) = &app.screen else { panic!() };
+        app.subs = Some(subagents::Subs::open(&app.sessions, watch));
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let mut frame = |app: &App| {
+            terminal.draw(|f| app.draw(f)).unwrap();
+            terminal.backend().buffer().clone()
+        };
+        let buf = frame(&app);
+        let (row, col) = (0..30u16)
+            .find_map(|y| {
+                let line: String = (0..120u16).map(|x| buf[(x, y)].symbol().to_owned()).collect();
+                let at = line.find("selectable")?;
+                Some((y, line[..at].chars().count() as u16))
+            })
+            .expect("the worker's message is on screen");
+        let mouse = |app: &mut App, kind, column| {
+            app.on_mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE })
+        };
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), col);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), col + 9);
+        let buf = frame(&app);
+        assert!(buf[(col, row)].modifier.contains(Modifier::REVERSED));
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), col + 9);
+        assert_eq!(app.copied.as_deref(), Some("selectable"));
+        // Said on the screen the person is looking at.
+        let screen = render_at(&app, 120, 30);
+        assert!(screen.contains("copied 10 characters"), "{screen}");
+        // A key clears the highlight and the note.
+        app.on_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), Size::default());
+        let buf = frame(&app);
+        assert!(!buf[(col, row)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn ctrl_v_pastes_the_clipboard_and_a_second_ctrl_v_opens_the_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let mut app = fresh_with_model(dir.path(), &rt, Some("m"));
+        // Under test the clipboard is `copied`.
+        let six = "1\n2\n3\n4\n5\n6".to_owned();
+        app.copied = Some(six.clone());
+        let ctrl_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
+        app.on_key(ctrl_v, Size::default());
+        let Screen::Start { draft, .. } = &app.screen else { panic!() };
+        assert!(draft.raw().contains('\u{E000}'), "six lines: a block");
+        assert_eq!(draft.expanded(), six);
+        app.on_key(ctrl_v, Size::default());
+        let Screen::Start { draft, .. } = &app.screen else { panic!() };
+        assert_eq!(draft.raw(), six, "twice: the block is open, as text");
+        // Short text is text straight away, and no 'v' is typed.
+        app.copied = Some("a\nb".into());
+        app.on_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL), Size::default());
+        app.on_key(ctrl_v, Size::default());
+        let Screen::Start { draft, .. } = &app.screen else { panic!() };
+        assert_eq!(draft.raw(), "a\nb");
     }
 
     #[test]
