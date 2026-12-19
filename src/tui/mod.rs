@@ -24,6 +24,7 @@ mod config;
 mod draft;
 mod graphics;
 mod keymap;
+mod select;
 mod metrics;
 mod status;
 mod subagents;
@@ -151,6 +152,13 @@ struct App {
     side_delta: i16,
     /// The sub-agents screen, drawn over the session while it is open.
     subs: Option<subagents::Subs>,
+    /// Text being selected with the mouse on the chat screen, and what the
+    /// last frame found under it (read from the cells, so it is set in `draw`).
+    select: select::Select,
+    picked: std::cell::RefCell<String>,
+    /// The last text copied, so a test can see it. The clipboard itself is
+    /// not touched under test.
+    copied: Option<String>,
     /// Which key does what, and what was wrong with `keybindings.json`.
     keys: keymap::Keymap,
     key_problems: Vec<String>,
@@ -236,6 +244,9 @@ impl App {
             kill_armed: None,
             side_delta: 0,
             subs: None,
+            select: select::Select::default(),
+            picked: std::cell::RefCell::new(String::new()),
+            copied: None,
             cwd_path: std::env::current_dir()
                 .ok()
                 .map(|d| workspace::tidy(&d, forge::platform::home_dir().as_deref()))
@@ -433,8 +444,18 @@ impl App {
                     tick: (self.started.elapsed().as_millis() / 80) as u64,
                 };
                 match &self.subs {
-                    Some(subs) => subs.draw(frame, body, look.tick),
-                    None => watch::draw(frame, body, watch, &look, popup),
+                    Some(subs) => subs.draw(frame, body, look.tick, watch.sidebar_width(body.width)),
+                    None => {
+                        watch::draw(frame, body, watch, &look, popup);
+                        // After the screen, so the highlight is over its
+                        // cells and the text is read from them.
+                        if let Some(area) = watch.transcript.get()
+                            && self.select.is_active()
+                        {
+                            *self.picked.borrow_mut() =
+                                self.select.paint(frame.buffer_mut(), area);
+                        }
+                    }
                 }
                 Vec::new()
             }
@@ -757,6 +778,8 @@ impl App {
     /// takes the warning back. Not while an account form is open: there Ctrl-C
     /// means "cancel this form" and the form handles it.
     fn on_key(&mut self, key: KeyEvent, screen: Size) -> Flow {
+        // Typing, or any key, ends a selection: it is only for the mouse.
+        self.select.clear();
         let in_form = matches!(self.overlay, Some(Overlay::Account(_)));
         let chord = |armed: &mut Option<Instant>| {
             let again = armed.is_some_and(|at| at.elapsed() < CHORD_WINDOW);
@@ -878,9 +901,20 @@ impl App {
             return;
         }
         let (column, row) = (mouse.column, mouse.row);
+        let area = match &self.screen {
+            Screen::Watch(watch) if self.subs.is_none() => watch.transcript.get(),
+            _ => None,
+        };
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(subs) = &self.subs {
+                self.select.clear();
+                if let Some(area) = area
+                    && select::contains(area, (column, row))
+                {
+                    self.select.start((column, row));
+                    self.picked.borrow_mut().clear();
+                }
+                if let Some(subs) = &mut self.subs {
                     if matches!(subs.on_click(column, row), subagents::Next::Close) {
                         self.subs = None;
                     }
@@ -894,13 +928,44 @@ impl App {
                     self.subs = Some(subagents::Subs::open(&self.sessions, watch));
                 }
             }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(area) = area {
+                    self.select.drag((column, row), area);
+                }
+            }
+            // Copy on release, as a terminal's own selection does on X11.
+            MouseEventKind::Up(MouseButton::Left) => {
+                if self.select.finish() {
+                    let text = self.picked.borrow().clone();
+                    self.copy(text);
+                }
+            }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if self.subs.is_none() => {
+                // The rows move, and the selection is of cells: drop it.
+                self.select.clear();
                 if let Screen::Watch(watch) = &mut self.screen {
                     let _ = watch.scroll_wheel(mouse.kind == MouseEventKind::ScrollUp);
                 }
             }
             _ => {}
         }
+    }
+
+    /// Copy what the mouse selected, and say so (or say it was nothing).
+    fn copy(&mut self, text: String) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let note = if cfg!(test) {
+            "the clipboard".to_owned()
+        } else {
+            select::to_clipboard(&text, &mut io::stdout()).to_owned()
+        };
+        let note = format!("copied {} characters to {note}", text.chars().count());
+        if let Screen::Watch(watch) = &mut self.screen {
+            watch.notice = Some(note);
+        }
+        self.copied = Some(text);
     }
 
     /// A paste, delivered whole. Never a command and never an Enter: a line
@@ -2304,6 +2369,70 @@ mod tests {
     }
 
     #[test]
+    fn dragging_over_the_chat_highlights_and_copies_the_text_and_a_key_clears_it() {
+        use forge::agent::events::EventPayload;
+        use forge::session::EventLog;
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let mut app = fresh_with_model(dir.path(), &rt, Some("m"));
+        let sessions = dir.path().join("sessions");
+        {
+            let mut log = forge::session::store::JsonlSession::create(&sessions, "p1").unwrap();
+            log.append(
+                0,
+                EventPayload::RunStart {
+                    input: "find the selectable sentence".into(),
+                    cwd: "/w".into(),
+                    provider: "fake".into(),
+                    model: "m".into(),
+                    context_window: None,
+                    mode: Some("work".into()),
+                },
+            )
+            .unwrap();
+            log.append(
+                1,
+                EventPayload::UserMessage {
+                    text: "find the selectable sentence".into(),
+                },
+            )
+            .unwrap();
+        }
+        app.open("p1").unwrap();
+        app.tick();
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let mut frame = |app: &App| {
+            terminal.draw(|f| app.draw(f)).unwrap();
+            terminal.backend().buffer().clone()
+        };
+        let buf = frame(&app);
+        let (row, col) = (0..30u16)
+            .find_map(|y| {
+                let line: String = (0..120u16).map(|x| buf[(x, y)].symbol().to_owned()).collect();
+                // Cells, not bytes: glyphs before the text are wider in UTF-8.
+                let at = line.find("selectable")?;
+                Some((y, line[..at].chars().count() as u16))
+            })
+            .expect("the message is on screen");
+        let mouse = |app: &mut App, kind, column| {
+            app.on_mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE })
+        };
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), col);
+        mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), col + 9);
+        let buf = frame(&app);
+        assert!(buf[(col, row)].modifier.contains(Modifier::REVERSED));
+        assert!(!buf[(col + 10, row)].modifier.contains(Modifier::REVERSED));
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), col + 9);
+        assert_eq!(app.copied.as_deref(), Some("selectable"));
+        let Screen::Watch(watch) = &app.screen else { panic!() };
+        assert!(watch.notice.as_deref().is_some_and(|n| n.contains("copied 10")));
+        // A key ends it.
+        app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), Size::default());
+        let buf = frame(&app);
+        assert!(!buf[(col, row)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
     fn a_button_on_the_mode_row_opens_the_subagents_screen_and_another_goes_back() {
         use forge::agent::events::EventPayload;
         use forge::session::EventLog;
@@ -2375,7 +2504,7 @@ mod tests {
         assert!(app.subs.is_some());
         let screen = render_at(&app, 120, 30);
         assert!(
-            screen.contains("SUBAGENTS (1)") && screen.contains("◂ main"),
+            screen.contains("▸ sub-1") && screen.contains("◂ main"),
             "{screen}"
         );
         // The back button leaves; so does a click that misses it not.

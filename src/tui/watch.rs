@@ -194,6 +194,13 @@ pub(super) struct Sub {
     pub ok: Option<bool>,
 }
 
+impl Sub {
+    /// `sub-2`: the number is the end of the child's session id.
+    pub fn number(&self) -> String {
+        format!("sub-{}", self.session.rsplit("-sub-").next().unwrap_or("?"))
+    }
+}
+
 pub struct Watch {
     pub id: String,
     follower: Follower,
@@ -258,6 +265,9 @@ pub struct Watch {
     pub(super) subagents: Vec<Sub>,
     /// Where the sub-agents button was drawn this frame, for a click to find.
     pub(super) button: std::cell::Cell<Option<Rect>>,
+    /// Where the transcript was drawn this frame: the only place text can be
+    /// selected with the mouse.
+    pub(super) transcript: std::cell::Cell<Option<Rect>>,
     /// The messages sent in this session, oldest first, for Up to bring back
     /// (as a shell's history does).
     history: Vec<String>,
@@ -334,6 +344,7 @@ impl Watch {
             hist_stash: String::new(),
             button_focus: false,
             button: std::cell::Cell::new(None),
+            transcript: std::cell::Cell::new(None),
             cwd: None,
             place: None,
             window: None,
@@ -1571,18 +1582,6 @@ pub fn money(cost: f64, unpriced: bool) -> String {
     }
 }
 
-/// What a list of sessions shows about one: its state in words and colour, its
-/// tokens, and how long it ran. For the sub-agents screen.
-pub(super) fn gist(watch: &Watch) -> (String, Color, u64, String) {
-    let (state, color) = status(watch);
-    (
-        state,
-        color,
-        watch.total_in + watch.total_out,
-        elapsed(watch).unwrap_or_else(|| "--:--".into()),
-    )
-}
-
 /// Whether the session is still doing something (drives the animation).
 pub(super) fn is_working(watch: &Watch) -> bool {
     watch.working()
@@ -1659,7 +1658,7 @@ impl Watch {
         share.max(i32::from(SIDEBAR_FLOOR))
     }
 
-    fn sidebar_width(&self, total: u16) -> u16 {
+    pub(super) fn sidebar_width(&self, total: u16) -> u16 {
         if total < SIDEBAR_MIN_SCREEN {
             return 0;
         }
@@ -1708,6 +1707,7 @@ impl Watch {
 /// "working" cue on the last line while the agent is. Also what the sub-agents
 /// screen draws for the sub-agent it is showing.
 pub(super) fn draw_transcript(frame: &mut Frame, inner: Rect, watch: &Watch, tick: u64) {
+    watch.transcript.set(Some(inner));
     let shown = &watch.rows[..watch.rows.len() - watch.back];
     // The last line is kept for the "working" cue, so it never covers a row.
     let working = watch.working() && watch.back == 0 && inner.height > 1;
@@ -1934,7 +1934,7 @@ fn context(watch: &Watch) -> String {
     }
 }
 
-fn draw_sidebar(frame: &mut Frame, area: Rect, watch: &Watch) {
+pub(super) fn draw_sidebar(frame: &mut Frame, area: Rect, watch: &Watch) {
     let block = Block::new()
         .borders(Borders::LEFT)
         .border_style(Style::new().fg(FAINT));
@@ -2658,6 +2658,7 @@ mod tests {
             hist_stash: String::new(),
             button_focus: false,
             button: std::cell::Cell::new(None),
+            transcript: std::cell::Cell::new(None),
             cwd: None,
             place: None,
             window: None,

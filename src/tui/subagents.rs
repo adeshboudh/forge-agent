@@ -18,17 +18,14 @@ use forge::brand::orbit;
 use forge::session::state::session_state;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Padding, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
 
 use super::watch::{self, AMBER, DIM, FAINT, GREEN, ME_BG, RED, Sub, Watch};
 use crate::render::one_line;
 
-const LIST_WIDTH: u16 = 38;
-/// Rows a worker takes in the list: name, brief, figures, and a gap.
-const ROW: u16 = 4;
 
 struct Kid {
     info: Sub,
@@ -43,6 +40,10 @@ pub struct Subs {
     sel: usize,
     /// Where the back button was drawn, for a click.
     back: std::cell::Cell<Option<Rect>>,
+    /// Where each tab was drawn this frame (worker index, place), for a click.
+    tabs: std::cell::RefCell<Vec<(usize, Rect)>>,
+    /// The ← and → at the sides of the number row, for a click.
+    arrows: std::cell::Cell<[Option<Rect>; 2]>,
 }
 
 pub enum Next {
@@ -58,6 +59,8 @@ impl Subs {
             kids: Vec::new(),
             sel: 0,
             back: std::cell::Cell::new(None),
+            tabs: std::cell::RefCell::new(Vec::new()),
+            arrows: std::cell::Cell::new([None; 2]),
         };
         subs.refresh(parent);
         subs
@@ -90,21 +93,35 @@ impl Subs {
         }
     }
 
-    /// A click: on the back button, leave.
-    pub fn on_click(&self, column: u16, row: u16) -> Next {
-        let hit = self.back.get().is_some_and(|r| {
+    /// A click: on the back button, leave; on a number or an arrow, switch.
+    pub fn on_click(&mut self, column: u16, row: u16) -> Next {
+        let inside = |r: Rect| {
             column >= r.x && column < r.x + r.width && row >= r.y && row < r.y + r.height
-        });
-        if hit { Next::Close } else { Next::Stay }
+        };
+        if self.back.get().is_some_and(inside) {
+            return Next::Close;
+        }
+        let [left, right] = self.arrows.get();
+        if left.is_some_and(inside) {
+            return self.on_key(KeyEvent::from(KeyCode::Left));
+        }
+        if right.is_some_and(inside) {
+            return self.on_key(KeyEvent::from(KeyCode::Right));
+        }
+        let tab = self.tabs.borrow().iter().find(|(_, r)| inside(*r)).map(|t| t.0);
+        if let Some(i) = tab {
+            self.sel = i;
+        }
+        Next::Stay
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Next {
         match key.code {
             KeyCode::Esc => return Next::Close,
-            KeyCode::Up if !self.kids.is_empty() => {
+            KeyCode::Up | KeyCode::Left if !self.kids.is_empty() => {
                 self.sel = (self.sel + self.kids.len() - 1) % self.kids.len();
             }
-            KeyCode::Down if !self.kids.is_empty() => {
+            KeyCode::Down | KeyCode::Right if !self.kids.is_empty() => {
                 self.sel = (self.sel + 1) % self.kids.len();
             }
             _ => {}
@@ -113,8 +130,7 @@ impl Subs {
     }
 
     fn number(kid: &Kid) -> String {
-        let n = kid.info.session.rsplit("-sub-").next().unwrap_or("?");
-        format!("sub-{n}")
+        kid.info.number()
     }
 
     /// The worker's state in words, its colour, and the mark before it.
@@ -130,17 +146,70 @@ impl Subs {
         }
     }
 
-    pub fn draw(&self, frame: &mut Frame, area: Rect, tick: u64) {
+    /// The screen of the Stitch mock `subagents_2`: a header, a strip of tabs
+    /// for the workers (← → switch), the selected worker's transcript with
+    /// its own side panel, and a footer line that says what this screen is.
+    pub fn draw(&self, frame: &mut Frame, area: Rect, tick: u64, side_w: u16) {
         let [head, body] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
-        let active = self.kids.iter().filter(|k| k.info.ok.is_none()).count();
-        // A button back to the main screen, where the header's name was.
+        self.draw_header(frame, head);
+        let kid = self.kids.get(self.sel);
+        // The side panel is the main screen's own, at the width it has there
+        // (`side_w`): the worker's figures, files, and the workers.
+        let [main, side] =
+            Layout::horizontal([Constraint::Min(0), Constraint::Length(side_w)]).areas(body);
+        let [chat, input, mode] = Layout::vertical([
+            Constraint::Min(0),
+            Constraint::Length(3),
+            Constraint::Length(1),
+        ])
+        .areas(main);
+        let chat = Rect {
+            x: chat.x + 1,
+            width: chat.width.saturating_sub(2),
+            ..chat
+        };
+        match kid {
+            None => frame.render_widget(
+                Paragraph::new(vec![
+                    Line::raw(""),
+                    Line::styled(
+                        "No sub-agents yet. The main agent starts one with spawn_subagent.",
+                        Style::new().fg(DIM),
+                    ),
+                ]),
+                chat,
+            ),
+            Some(Kid { watch: Some(w), .. }) => watch::draw_transcript(frame, chat, w, tick),
+            // Its log is made when the child starts; until then, all that is
+            // known is what the parent told it to do.
+            Some(kid) => frame.render_widget(
+                Paragraph::new(vec![
+                    Line::styled("waiting for its log…", Style::new().fg(DIM)),
+                    Line::styled(
+                        format!("› {}", one_line(&kid.info.brief, chat.width as usize)),
+                        Style::new().fg(FAINT),
+                    ),
+                ]),
+                chat,
+            ),
+        }
+        self.draw_input(frame, input, tick);
+        self.draw_mode(frame, mode);
+        if side_w > 0 {
+            self.draw_side(frame, side);
+        }
+    }
+
+    /// Row one: the way back, and where this is. Where the main screen has
+    /// its header; the mock has `pwd` on the right.
+    fn draw_header(&self, frame: &mut Frame, head: Rect) {
+        // NOT in the mock: a button for the mouse. Esc is the key.
         let back = " ◂ main ";
         self.back.set(Some(Rect {
-            x: head.x,
-            y: head.y,
             width: back.chars().count() as u16,
             height: 1,
+            ..head
         }));
         frame.render_widget(
             Paragraph::new(Span::styled(
@@ -152,157 +221,186 @@ impl Subs {
             )),
             head,
         );
+        let at = back.chars().count() as u16 + 1;
         let head = Rect {
-            x: head.x + back.chars().count() as u16 + 1,
-            width: head.width.saturating_sub(back.chars().count() as u16 + 1),
+            x: head.x + at,
+            width: head.width.saturating_sub(at),
             ..head
         };
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("✦ ", Style::new().fg(watch::GLOW)),
-                Span::styled("forge", Style::new().fg(AMBER).add_modifier(Modifier::BOLD)),
-                Span::styled("  session ", Style::new().fg(DIM)),
-                Span::raw(one_line(&self.parent, 40)),
-                Span::styled("  │ ", Style::new().fg(FAINT)),
-                Span::styled(
-                    format!("{} sub-agents · {active} active", self.kids.len()),
-                    Style::new().fg(DIM),
-                ),
-            ])),
-            head,
-        );
-        let [list, pane] = Layout::horizontal([
-            Constraint::Length(LIST_WIDTH.min(body.width / 2)),
-            Constraint::Min(0),
-        ])
-        .areas(body);
-        self.draw_list(frame, list, tick);
-        self.draw_pane(frame, pane, tick);
-    }
-
-    fn draw_list(&self, frame: &mut Frame, area: Rect, tick: u64) {
-        let block = Block::new()
-            .borders(Borders::RIGHT)
-            .border_style(Style::new().fg(FAINT))
-            .padding(Padding::horizontal(1));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        let done = self.kids.iter().filter(|k| k.info.ok.is_some()).count();
-        let mut lines = vec![
-            Line::styled(
-                format!("SUBAGENTS ({})", self.kids.len()),
-                Style::new().fg(DIM).add_modifier(Modifier::BOLD),
-            ),
-            Line::styled(
-                format!("{} active · {done} done", self.kids.len() - done),
-                Style::new().fg(FAINT),
-            ),
-            Line::raw(""),
+        let mut left = vec![
+            Span::styled("✦ ", Style::new().fg(watch::GLOW)),
+            Span::styled("forge", Style::new().fg(AMBER).add_modifier(Modifier::BOLD)),
+            Span::styled("  session ", Style::new().fg(DIM)),
+            Span::raw(one_line(&self.parent, 40)),
+            Span::styled("  ·  ", Style::new().fg(FAINT)),
+            Span::styled("watching sub-agent ", Style::new().fg(DIM)),
         ];
-        // Scroll so the selected worker stays on screen.
-        let fits = (inner.height.saturating_sub(3) / ROW).max(1) as usize;
-        let first = self.sel.saturating_sub(fits - 1);
-        for (i, kid) in self.kids.iter().enumerate().skip(first).take(fits) {
-            let picked = i == self.sel;
-            let (state, color, mark) = Self::state(kid, tick);
-            let band = if picked {
-                Style::new().bg(ME_BG)
-            } else {
-                Style::new()
-            };
-            let width = inner.width as usize;
-            let name = format!(
-                "{} {} · {}",
-                if picked { "▸" } else { " " },
+        if let Some(kid) = self.kids.get(self.sel) {
+            left.push(Span::styled(
                 Self::number(kid),
-                kid.info.profile
-            );
-            let right = format!("{mark} {state}");
-            let gap = width
-                .saturating_sub(name.chars().count() + right.chars().count())
-                .max(1);
-            let (tokens, time) = kid
-                .watch
-                .as_ref()
-                .map(|w| {
-                    let (_, _, t, time) = watch::gist(w);
-                    (t, time)
-                })
-                .unwrap_or((0, "--:--".into()));
-            lines.push(Line::from(vec![
-                Span::styled(
-                    name,
-                    if picked {
-                        band.fg(AMBER).add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::new()
-                    },
-                ),
-                Span::styled(" ".repeat(gap), band),
-                Span::styled(right, band.fg(color)),
-            ]));
-            lines.push(Line::styled(
-                format!("  {}", one_line(&kid.info.brief, width.saturating_sub(2))),
+                Style::new().fg(AMBER).add_modifier(Modifier::BOLD),
+            ));
+            left.push(Span::styled(
+                format!(" · {}", kid.info.profile),
                 Style::new().fg(DIM),
             ));
-            lines.push(Line::styled(
-                format!("  {} tok · {time}", watch::kmg(tokens)),
-                Style::new().fg(FAINT),
-            ));
-            lines.push(Line::raw(""));
+        } else {
+            left.push(Span::styled("none yet", Style::new().fg(DIM)));
         }
-        frame.render_widget(Paragraph::new(lines), inner);
+        frame.render_widget(Paragraph::new(Line::from(left)), head);
     }
 
-    fn draw_pane(&self, frame: &mut Frame, area: Rect, tick: u64) {
-        let inner = Rect {
-            x: area.x + 1,
-            width: area.width.saturating_sub(2),
-            ..area
+    /// At the left end of the mode row: `←  ▸ sub-1   sub-2   sub-3  →`, the
+    /// worker numbers between an arrow on each side. Returns the column where
+    /// it ends.
+    ///
+    /// Every number takes the same width (padded to the digits of the
+    /// highest, picked or not), so picking another, or going from `sub-9` to
+    /// `sub-10`'s neighbours, never moves the arrows: they only move when a
+    /// worker is added. Too many to fit scroll, with the same width. Each
+    /// number's place, and each arrow's, is kept for a click.
+    fn draw_nav(&self, frame: &mut Frame, row: Rect) -> u16 {
+        self.tabs.borrow_mut().clear();
+        self.arrows.set([None; 2]);
+        if self.kids.is_empty() {
+            return row.x;
+        }
+        let digits = self.kids.len().to_string().len();
+        let label = |i: usize| {
+            let n = Self::number(&self.kids[i]);
+            let n = n.trim_start_matches("sub-");
+            let mark = if i == self.sel { "▸ " } else { "  " };
+            format!(" {mark}sub-{n:>digits$} ")
         };
-        let Some(kid) = self.kids.get(self.sel) else {
+        let slot = label(0).chars().count() + 1;
+        // Room for the group between the arrows (3 cells each, 1 apart).
+        let room = (row.width as usize).saturating_sub(8);
+        let visible = (room / slot).clamp(1, self.kids.len());
+        let first = self
+            .sel
+            .saturating_sub(visible / 2)
+            .min(self.kids.len() - visible);
+        let used = (visible * slot - 1) as u16;
+        // The left arrow is always the first thing on the row.
+        let x0 = row.x + 4;
+        let arrow = Style::new().fg(AMBER).add_modifier(Modifier::BOLD);
+        let left = Rect {
+            x: row.x,
+            width: 3,
+            ..row
+        };
+        let right = Rect {
+            x: x0 + used + 1,
+            width: 3,
+            ..row
+        };
+        self.arrows.set([Some(left), Some(right)]);
+        frame.render_widget(Paragraph::new(Span::styled(" ← ", arrow)), left);
+        frame.render_widget(Paragraph::new(Span::styled(" → ", arrow)), right);
+        for (n, i) in (first..first + visible).enumerate() {
+            let text = label(i);
+            let rect = Rect {
+                x: x0 + (n * slot) as u16,
+                width: text.chars().count() as u16,
+                ..row
+            };
+            self.tabs.borrow_mut().push((i, rect));
             frame.render_widget(
-                Paragraph::new(vec![
-                    Line::raw(""),
-                    Line::styled(
-                        "No sub-agents yet. The main agent starts one with spawn_subagent.",
-                        Style::new().fg(DIM),
-                    ),
-                ]),
-                inner,
+                Paragraph::new(Span::styled(
+                    text,
+                    if i == self.sel {
+                        Style::new()
+                            .fg(AMBER)
+                            .bg(ME_BG)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(DIM)
+                    },
+                )),
+                rect,
             );
-            return;
+        }
+        right.x + 3
+    }
+
+    /// The input box of the mock, on the worker's colour.
+    ///
+    /// NAIVE, and NOT as the mock: the mock's box takes messages for the
+    /// worker. A worker here runs inside the main agent's process with no
+    /// control socket, so there is nobody to send to; the box says so rather
+    /// than swallowing what is typed. Background workers, which have their own
+    /// process, are what make it live.
+    fn draw_input(&self, frame: &mut Frame, area: Rect, tick: u64) {
+        let surface = Style::new().bg(watch::RAISED);
+        let (title, color) = match self.kids.get(self.sel) {
+            Some(kid) => {
+                let (state, color, mark) = Self::state(kid, tick);
+                (format!(" {mark} {state} "), color)
+            }
+            None => (String::new(), DIM),
         };
-        let (state, color, mark) = Self::state(kid, tick);
-        let (tokens, time) = kid.watch.as_ref().map_or((0, "--:--".to_owned()), |w| {
-            let (_, _, t, time) = watch::gist(w);
-            (t, time)
-        });
-        let [title, rest] =
-            Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).areas(inner);
+        let block = Block::bordered()
+            .style(surface)
+            .border_style(Style::new().fg(AMBER))
+            .title(Line::styled(title, Style::new().fg(color)).right_aligned());
         frame.render_widget(
-            Paragraph::new(vec![
-                Line::from(vec![
-                    Span::styled(format!("{mark} "), Style::new().fg(color)),
-                    Span::styled(
-                        format!("{} · {}", Self::number(kid), kid.info.profile),
-                        Style::new().fg(AMBER).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(format!("  {state}"), Style::new().fg(color)),
-                    Span::styled(
-                        format!("  {} tok · {time}", watch::kmg(tokens)),
-                        Style::new().fg(FAINT),
-                    ),
-                ]),
-                Line::styled("─".repeat(inner.width as usize), Style::new().fg(FAINT)),
-            ]),
-            title,
+            Paragraph::new(Line::from(vec![
+                Span::styled("› ", surface.fg(AMBER)),
+                Span::styled(
+                    "read-only: ask the main agent, it owns this worker",
+                    surface.fg(FAINT),
+                ),
+            ]))
+            .block(block),
+            area,
         );
-        match &kid.watch {
-            Some(w) => watch::draw_transcript(frame, rest, w, tick),
+    }
+
+    /// The line under the box, laid out as on the main screen: the mode at
+    /// the right (the worker's own, drawn by the same function, so it is the
+    /// same place and width), and at the left where the main screen has its
+    /// button, the worker numbers between their arrows.
+    fn draw_mode(&self, frame: &mut Frame, row: Rect) {
+        let label = self
+            .kids
+            .get(self.sel)
+            .and_then(|k| k.watch.as_ref())
+            .and_then(|w| w.mode())
+            .unwrap_or("plan");
+        // The sentence about the mode gives way first, as it does there.
+        let full = watch::mode_line(label);
+        let line = if full.width() as u16 + 30 <= row.width {
+            full
+        } else {
+            watch::mode_line_short(label)
+        };
+        let nav_room = row.width.saturating_sub(line.width() as u16 + 2);
+        let end = self.draw_nav(frame, Rect { width: nav_room, ..row });
+        frame.render_widget(Paragraph::new(line).alignment(Alignment::Right), row);
+        // Where there is room between them, the way out.
+        let hint = " esc back to main";
+        if end + hint.len() as u16 + 2 < row.x + nav_room {
+            frame.render_widget(
+                Paragraph::new(Span::styled(hint, Style::new().fg(FAINT))),
+                Rect {
+                    x: end,
+                    width: hint.len() as u16,
+                    ..row
+                },
+            );
+        }
+    }
+
+    /// The right panel, the same as on the main screen, but for the selected
+    /// worker: its figures and files.
+    fn draw_side(&self, frame: &mut Frame, side: Rect) {
+        match self.kids.get(self.sel).and_then(|k| k.watch.as_ref()) {
+            Some(w) => watch::draw_sidebar(frame, side, w),
             None => frame.render_widget(
-                Paragraph::new(Line::styled("waiting for its log…", Style::new().fg(DIM))),
-                rest,
+                Block::new()
+                    .borders(Borders::LEFT)
+                    .border_style(Style::new().fg(FAINT)),
+                side,
             ),
         }
     }
@@ -408,7 +506,7 @@ mod tests {
 
     fn shown(subs: &Subs, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|f| subs.draw(f, f.area(), 0)).unwrap();
+        terminal.draw(|f| subs.draw(f, f.area(), 0, 38)).unwrap();
         let buffer = terminal.backend().buffer();
         (0..height)
             .map(|y| {
@@ -429,13 +527,23 @@ mod tests {
         assert_eq!(parent.subagents.len(), 2);
         let mut subs = Subs::open(dir.path(), &parent);
         let screen = shown(&subs, 120, 24);
-        assert!(screen.contains("SUBAGENTS (2)"), "{screen}");
-        assert!(screen.contains("1 active · 1 done"), "{screen}");
-        assert!(
-            screen.contains("sub-1 · explorer") && screen.contains("✓ done"),
-            "{screen}"
-        );
-        assert!(screen.contains("sub-2 · reviewer"), "{screen}");
+        // Under the box: an arrow each side, the numbers between, one picked.
+        let nav = screen
+            .lines()
+            .find(|l| l.contains("▸ sub-1"))
+            .unwrap_or_else(|| panic!("{screen}"));
+        assert!(nav.contains('←') && nav.contains('→'), "{nav}");
+        assert!(nav.contains("sub-2") && !nav.contains("explorer"), "{nav}");
+        // On the mode row: the worker's own mode at the right, as on the
+        // main screen. (The fixture's workers log `work`; real ones, `plan`.)
+        assert!(nav.contains("▌ work"), "{nav}");
+        assert!(nav.find('←') < nav.find("▌ work"), "{nav}");
+        assert!(!screen.contains("switch"), "{screen}");
+        // The way out is said when there is room, as at 160 columns.
+        assert!(shown(&subs, 160, 24).contains("esc back to main"));
+        // The side panel has no list of workers: that is the row's job.
+        assert!(!screen.contains("SUB-AGENTS"), "{screen}");
+        assert!(screen.contains("watching sub-agent sub-1 · explorer"), "{screen}");
         // The first is selected: its log is on the right.
         assert!(screen.contains("src/tui/draft.rs:85"), "{screen}");
         assert!(!screen.contains("looking at the diff"), "{screen}");
@@ -444,8 +552,56 @@ mod tests {
         assert!(matches!(subs.on_key(key(KeyCode::Down)), Next::Stay));
         let screen = shown(&subs, 120, 24);
         assert!(screen.contains("looking at the diff"), "{screen}");
+        assert!(shown(&subs, 120, 24).contains("▸ sub-2"));
+        // Left and Right switch the same way, wrapping round.
+        subs.on_key(key(KeyCode::Right));
+        assert!(shown(&subs, 120, 24).contains("src/tui/draft.rs:85"));
+        subs.on_key(key(KeyCode::Left));
+        assert!(shown(&subs, 120, 24).contains("looking at the diff"));
+        // A click on a tab switches to it.
+        let tab = subs.tabs.borrow().first().map(|t| t.1).unwrap();
+        subs.on_click(tab.x + 2, tab.y);
+        assert!(shown(&subs, 120, 24).contains("▸ sub-1"));
+        // Switching moves the picked number, never the arrows.
+        let before = subs.arrows.get();
+        subs.on_key(key(KeyCode::Left));
+        shown(&subs, 120, 24);
+        assert_eq!(subs.arrows.get(), before);
+        subs.on_key(key(KeyCode::Right));
+        shown(&subs, 120, 24);
+        // The arrows are buttons too.
+        let right = subs.arrows.get()[1].unwrap();
+        subs.on_click(right.x + 1, right.y);
+        assert!(shown(&subs, 120, 24).contains("▸ sub-2"));
         // Esc leaves.
         assert!(matches!(subs.on_key(key(KeyCode::Esc)), Next::Close));
+    }
+
+    #[test]
+    fn the_arrows_stay_put_from_sub_1_to_sub_12() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = two_workers(dir.path());
+        let mut subs = Subs::open(dir.path(), &parent);
+        subs.kids = (1..=12)
+            .map(|n| Kid {
+                info: Sub {
+                    call_id: format!("c{n}"),
+                    session: format!("p1-sub-{n}"),
+                    profile: "explorer".into(),
+                    brief: String::new(),
+                    ok: None,
+                },
+                watch: None,
+            })
+            .collect();
+        let mut at = Vec::new();
+        for sel in [0, 8, 9, 11] {
+            subs.sel = sel;
+            let screen = shown(&subs, 120, 24);
+            assert!(screen.contains(&format!("▸ sub-{:>2}", sel + 1)), "{screen}");
+            at.push(subs.arrows.get());
+        }
+        assert!(at.windows(2).all(|w| w[0] == w[1]), "{at:?}");
     }
 
     #[test]
