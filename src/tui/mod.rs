@@ -583,7 +583,10 @@ impl App {
         // and where we are, as Claude Code opens a chat), the input at the
         // bottom. NAIVE: this is still its own screen with no session behind
         // it; the first message starts one and the watch screen takes over.
-        let hint_h = 1;
+        // Nothing under the mode row: the working screen has nothing there, and
+        // the box must not move when the first message switches to it. A
+        // notice goes at the left of the mode row instead.
+        let hint_h = 0;
         // The box grows with what is typed, up to INPUT_ROWS, as the working
         // screen's does.
         let typed = draft.height((main.width as usize).saturating_sub(4), INPUT_ROWS) as u16;
@@ -595,12 +598,11 @@ impl App {
         let room = main.height.saturating_sub(input_h + hint_h + 1);
         let big = self.graphics.is_some() && room >= graphics::LOGO_ROWS;
         let want_top = if big { graphics::LOGO_ROWS } else { 5 };
-        let [top, _, input, mode_row, hint] = Layout::vertical([
+        let [top, _, input, mode_row] = Layout::vertical([
             Constraint::Length(want_top.min(room)),
             Constraint::Fill(1),
             Constraint::Length(input_h),
             Constraint::Length(1),
-            Constraint::Length(hint_h),
         ])
         .areas(main);
         let width = main.width;
@@ -659,13 +661,16 @@ impl App {
             );
         }
         self.draw_prompt(frame, centred(input), draft);
-        frame.render_widget(
-            Paragraph::new(watch::mode_line(
-                self.mode.label(),
-                &self.keys.label(keymap::Bind::Mode),
-            )),
-            centred(mode_row),
-        );
+        // With a notice to show, the mode gives up its sentence so the notice
+        // has the row's left side.
+        let mode = if notice.is_some() {
+            watch::mode_line_short(self.mode.label())
+        } else {
+            watch::mode_line(self.mode.label())
+        };
+        let mode_w = mode.width() as u16;
+        let row = centred(mode_row);
+        frame.render_widget(Paragraph::new(mode).alignment(Alignment::Right), row);
         if let Some((found, selected)) = popup {
             commands::draw_popup(frame, main, centred(input), found, selected);
         }
@@ -675,7 +680,10 @@ impl App {
                     watch_clean(notice),
                     Style::new().fg(self.level.color()),
                 )),
-                centred(hint),
+                Rect {
+                    width: row.width.saturating_sub(mode_w + 2),
+                    ..row
+                },
             );
         }
         if side_w > 0 {
@@ -1526,6 +1534,45 @@ mod tests {
     }
 
     #[test]
+    fn the_box_and_the_mode_row_do_not_move_when_the_first_message_opens_the_watch_screen() {
+        use forge::agent::events::EventPayload;
+        use forge::session::EventLog;
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let mut app = fresh_with_model(dir.path(), &rt, Some("m"));
+        let rows = |app: &App, w: u16, h: u16| -> (usize, usize) {
+            let t = render_at(app, w, h);
+            let find = |s: &str| t.lines().position(|l| l.contains(s)).unwrap();
+            let all: Vec<&str> = t.lines().collect();
+            (
+                find("▌"),
+                all.iter().rposition(|l| l.contains('└')).unwrap(),
+            )
+        };
+        let before = [(120, 30), (80, 24)].map(|(w, h)| rows(&app, w, h));
+        let sessions = dir.path().join("sessions");
+        {
+            let mut log = forge::session::store::JsonlSession::create(&sessions, "p1").unwrap();
+            log.append(
+                0,
+                EventPayload::RunStart {
+                    input: "task".into(),
+                    cwd: "/w".into(),
+                    provider: "fake".into(),
+                    model: "m".into(),
+                    context_window: None,
+                    mode: Some("work".into()),
+                },
+            )
+            .unwrap();
+        }
+        app.open("p1").unwrap();
+        app.tick();
+        let after = [(120, 30), (80, 24)].map(|(w, h)| rows(&app, w, h));
+        assert_eq!(before, after, "the box moved when the screen changed");
+    }
+
+    #[test]
     fn a_fresh_start_screen_already_shows_the_model_and_the_machine() {
         let dir = tempfile::tempdir().unwrap();
         let rt = runtime();
@@ -2309,20 +2356,21 @@ mod tests {
         }
         app.tick();
         let screen = render_at(&app, 120, 30);
-        assert!(screen.contains("⚒ 1 sub-agent · 1 working ▸"), "{screen}");
+        assert!(screen.contains("◇ 1 sub-agent · 1 working ▸"), "{screen}");
         let (row, line) = screen
             .lines()
             .enumerate()
-            .find(|(_, l)| l.contains('⚒'))
+            .find(|(_, l)| l.contains('◇'))
             .unwrap();
         assert!(line.contains("▌ work"), "on the mode row: {line}");
         let (row, column) = (
             row as u16,
-            line.chars().position(|c| c == '⚒').unwrap() as u16,
+            line.chars().position(|c| c == '◇').unwrap() as u16,
         );
         // A click elsewhere on the row does nothing; on the button it opens.
-        click(&mut app, 2, row);
+        click(&mut app, 60, row);
         assert!(app.subs.is_none());
+        assert!(column < 4, "the button is at the left end: {line}");
         click(&mut app, column, row);
         assert!(app.subs.is_some());
         let screen = render_at(&app, 120, 30);

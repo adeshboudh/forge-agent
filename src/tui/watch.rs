@@ -1746,7 +1746,7 @@ fn subagent_label(watch: &Watch) -> Option<String> {
     }
     let running = watch.subagents.iter().filter(|s| s.ok.is_none()).count();
     Some(format!(
-        " ⚒ {} sub-agent{}{} ▸ ",
+        " ◇ {} sub-agent{}{} ▸ ",
         watch.subagents.len(),
         if watch.subagents.len() == 1 { "" } else { "s" },
         if running > 0 {
@@ -1757,29 +1757,10 @@ fn subagent_label(watch: &Watch) -> Option<String> {
     ))
 }
 
-/// A button at the right end of the mode row: click it to open the helpers.
-/// Its place is kept for the click (a mouse event has only a position).
-/// Dropped when the row has no room beside the mode's words.
-fn draw_subagent_button(
-    frame: &mut Frame,
-    row: Rect,
-    watch: &Watch,
-    label: Option<String>,
-    used: u16,
-) {
-    watch.button.set(None);
-    let Some(label) = label else { return };
-    let width = label.chars().count() as u16;
-    if used + 2 + width > row.width {
-        return;
-    }
-    let rect = Rect {
-        x: row.x + row.width - width,
-        width,
-        height: 1,
-        ..row
-    };
-    watch.button.set(Some(rect));
+/// The sub-agents button, at the left end of the mode row: click it to open
+/// the helpers. Its place is kept for the click (a mouse event has only a
+/// position), by the caller.
+fn draw_subagent_button(frame: &mut Frame, rect: Rect, watch: &Watch, label: String) {
     frame.render_widget(
         Paragraph::new(Span::styled(
             label,
@@ -1836,17 +1817,30 @@ pub fn draw(
     .areas(left);
     draw_input(frame, input, watch, look.tick);
     let label = watch.mode().unwrap_or("work");
-    let key = watch.keys.label(Bind::Mode);
     let button = subagent_label(watch);
-    let full = mode_line(label, &key);
-    let line = match &button {
-        Some(b) if full.width() + 2 + b.chars().count() > mode_row.width as usize => {
-            mode_line_with(label, &key, false)
-        }
-        _ => full,
+    let full = mode_line(label);
+    // The mode is at the right end; the button, when there is one, takes the
+    // left. The mode's sentence gives way first, then the button.
+    let button_width = button.as_ref().map_or(0, |b| b.chars().count() as u16);
+    let room = (mode_row.width).saturating_sub(button_width + 2);
+    let line = if full.width() as u16 <= room {
+        full
+    } else {
+        mode_line_with(label, false)
     };
-    frame.render_widget(Paragraph::new(line.clone()), mode_row);
-    draw_subagent_button(frame, mode_row, watch, button, line.width() as u16);
+    watch.button.set(None);
+    if let Some(text) = button
+        && line.width() as u16 <= room
+    {
+        let rect = Rect {
+            width: button_width,
+            height: 1,
+            ..mode_row
+        };
+        watch.button.set(Some(rect));
+        draw_subagent_button(frame, rect, watch, text);
+    }
+    frame.render_widget(Paragraph::new(line).alignment(Alignment::Right), mode_row);
     // A column of space each side, as the design has it.
     let inner = Rect {
         x: body.x + 1,
@@ -2395,15 +2389,24 @@ fn mode_about(label: &str) -> &'static str {
     }
 }
 
-/// The row under the input box: `▌ full  edits files without asking · Shift+Tab`.
-pub(super) fn mode_line(label: &str, key: &str) -> Line<'static> {
-    mode_line_with(label, key, true)
+/// The widest of the sentences, in cells. Each is padded to it, so the mode
+/// row does not change width (and the bar does not move) when the mode does.
+const ABOUT_WIDTH: usize = 38;
+
+/// The row under the input box: `▌ full  edits files without asking`, drawn at
+/// the right end. The key that changes it is in `/keybindings`, not here.
+pub(super) fn mode_line(label: &str) -> Line<'static> {
+    mode_line_with(label, true)
 }
 
 /// The mode row, with or without the sentence saying what the mode allows.
 /// The button on the same row is worth more than the sentence when the row is
 /// short, so the sentence is what gives way.
-fn mode_line_with(label: &str, key: &str, about: bool) -> Line<'static> {
+pub(super) fn mode_line_short(label: &str) -> Line<'static> {
+    mode_line_with(label, false)
+}
+
+fn mode_line_with(label: &str, about: bool) -> Line<'static> {
     let color = mode_color(label);
     let mut spans = vec![
         Span::styled("▌", Style::new().fg(color)),
@@ -2414,14 +2417,8 @@ fn mode_line_with(label: &str, key: &str, about: bool) -> Line<'static> {
     ];
     if about {
         spans.push(Span::styled(
-            format!("  {}", mode_about(label)),
+            format!("  {:<ABOUT_WIDTH$}", mode_about(label)),
             Style::new().fg(DIM),
-        ));
-    }
-    if !key.is_empty() {
-        spans.push(Span::styled(
-            format!(" · {key} to change"),
-            Style::new().fg(FAINT),
         ));
     }
     Line::from(spans)
