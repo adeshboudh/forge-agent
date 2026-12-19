@@ -11,7 +11,13 @@ use std::path::{Path, PathBuf};
 
 use crate::security::paths::{is_secret, resolve_in_workspace};
 
-const DIR: &str = ".forge-agent/skills";
+/// Where skills are looked for, under the project and under the user's home,
+/// in the order that wins a clash. `.forge-agent` is forge's own folder.
+/// `.agents/skills` is where `npx skills add ... -a universal` puts files (skills.sh,
+/// checked by installing into a throwaway folder), so one install serves forge and
+/// every other agent that reads it. Both are `<base>/<dir>/<name>/SKILL.md`, four
+/// levels from the base, which `allowed` relies on.
+const DIRS: [&str; 2] = [".forge-agent/skills", ".agents/skills"];
 const FILE: &str = "SKILL.md";
 const MAX_SKILLS: usize = 50;
 const MAX_NAME: usize = 64;
@@ -27,6 +33,10 @@ pub struct Skill {
     pub path: PathBuf,
     /// The text of a skill that is part of forge itself.
     pub builtin: Option<&'static str>,
+    /// `disable-model-invocation: true` in the frontmatter: only the user starts
+    /// it. The model is not told it exists and `load_skill` refuses it by name,
+    /// so this holds even if the model guesses. Same key as Pocock's skills.
+    pub user_only: bool,
 }
 
 /// Skills that come with forge, compiled into the binary so they are there on
@@ -49,6 +59,7 @@ pub fn with_builtin(mut found: Vec<Skill>) -> Vec<Skill> {
                 description: description(text),
                 path: PathBuf::new(),
                 builtin: Some(text),
+                user_only: user_only(text),
             });
         }
     }
@@ -65,7 +76,8 @@ pub(crate) struct SkillFile {
 }
 
 /// Find the skills of the project and of the user. The project wins a clash,
-/// and a project file that is refused does not hide the user's.
+/// `.forge-agent` wins over `.agents` inside either, and a file that is refused
+/// does not hide the next one.
 ///
 /// NAIVE: flat directories, read once per session. pi and Codex search
 /// recursively and report what they skipped; Codex also watches for changes.
@@ -75,16 +87,18 @@ pub fn discover(workspace_root: &Path, home: Option<&Path>) -> Vec<Skill> {
     // Sorted by name, because the manifest is part of the cached prefix.
     let mut candidates: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     for base in [Some(workspace_root), home].into_iter().flatten() {
-        let Ok(entries) = fs::read_dir(base.join(DIR)) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(name) = entry.file_name().into_string() else {
+        for dir in DIRS {
+            let Ok(entries) = fs::read_dir(base.join(dir)) else {
                 continue;
             };
-            if is_name(&name) {
-                let path = entry.path().join(FILE);
-                candidates.entry(name).or_default().push(path);
+            for entry in entries.flatten() {
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if is_name(&name) {
+                    let path = entry.path().join(FILE);
+                    candidates.entry(name).or_default().push(path);
+                }
             }
         }
     }
@@ -98,6 +112,7 @@ pub fn discover(workspace_root: &Path, home: Option<&Path>) -> Vec<Skill> {
                 Some(Skill {
                     name: name.clone(),
                     description: description(&file.text),
+                    user_only: user_only(&file.text),
                     path,
                     builtin: None,
                 })
@@ -107,8 +122,67 @@ pub fn discover(workspace_root: &Path, home: Option<&Path>) -> Vec<Skill> {
         .collect()
 }
 
+/// A skill as the text of a message the user sends: what `/skill <name>` puts
+/// in the conversation. The user chose it by name, so it is theirs to start
+/// even when it is user-only (that flag keeps the *model* from loading it).
+///
+/// It arrives as the user's own message, which carries more weight than a tool
+/// result. A project skill came with the repository, so a project could ship
+/// one that says anything; the user sees the whole text in the transcript.
+/// NAIVE: no confirmation step for project skills yet (Gemini CLI asks first).
+/// A skill over `MAX_BODY` is refused, not cut: half an instruction is worse
+/// than none.
+pub fn start_message(
+    skills: &[Skill],
+    name: &str,
+    workspace_root: &Path,
+) -> Result<String, String> {
+    let Some(skill) = skills.iter().find(|s| s.name == name) else {
+        let known: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+        return Err(format!(
+            "unknown skill {name}. Skills: {}",
+            if known.is_empty() {
+                "none".into()
+            } else {
+                known.join(", ")
+            }
+        ));
+    };
+    let text = match skill.builtin {
+        Some(text) => text.to_owned(),
+        None => {
+            let file = read(&skill.path, workspace_root)?;
+            if file.bytes > MAX_BODY as u64 {
+                return Err(format!(
+                    "skill {name} is over {MAX_BODY} bytes, so it is not started"
+                ));
+            }
+            file.text
+        }
+    };
+    Ok(format!(
+        "Follow the skill `{name}`, which I am starting myself.\n\n{}",
+        body(&text)
+    ))
+}
+
+/// The text after a closed frontmatter block; all of it when there is none.
+fn body(text: &str) -> &str {
+    let Some(rest) = text.strip_prefix("---\n") else {
+        return text;
+    };
+    match rest.find("\n---\n") {
+        Some(end) => rest[end + 5..].trim_start_matches('\n'),
+        None => text,
+    }
+}
+
 /// The part of the system prompt that says which skills exist.
+///
+/// A user-only skill is left out: a model that is never told about it cannot
+/// ask for it, and `load_skill` refuses it if it asks anyway.
 pub fn manifest(skills: &[Skill]) -> Option<String> {
+    let skills: Vec<&Skill> = skills.iter().filter(|s| !s.user_only).collect();
     if skills.is_empty() {
         return None;
     }
@@ -145,7 +219,7 @@ pub(crate) fn read(path: &Path, workspace_root: &Path) -> Result<SkillFile, Stri
 
 /// Where `path` really leads, or why it is refused.
 fn allowed(path: &Path, workspace_root: &Path) -> Result<PathBuf, String> {
-    // `<base>/.forge-agent/skills/<name>/SKILL.md`, so the base is 4 levels up.
+    // `<base>/<.forge-agent|.agents>/skills/<name>/SKILL.md`: the base is 4 levels up.
     let base = path.ancestors().nth(4).ok_or("not a skill path")?;
     let real = |p: &Path| p.canonicalize().map_err(|e| e.to_string());
 
@@ -170,6 +244,31 @@ pub(crate) fn is_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
+/// True when the frontmatter says `disable-model-invocation: true`.
+///
+/// Only the leading `---` block counts, and only if it closes: the same words in
+/// the body are text, not a setting. NAIVE: not YAML, so `yes` or `on` do not
+/// count; only `true`, with or without quotes, in any case.
+fn user_only(text: &str) -> bool {
+    let mut lines = text.lines();
+    if lines.next().is_none_or(|line| line.trim() != "---") {
+        return false;
+    }
+    let mut flagged = false;
+    for line in lines {
+        if line.trim() == "---" {
+            return flagged;
+        }
+        if let Some(value) = line.strip_prefix("disable-model-invocation:") {
+            flagged = value
+                .trim()
+                .trim_matches(['"', '\''])
+                .eq_ignore_ascii_case("true");
+        }
+    }
+    false
 }
 
 /// `description:` from the frontmatter, else the first line of prose.

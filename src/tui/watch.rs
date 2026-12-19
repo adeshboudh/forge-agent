@@ -229,6 +229,9 @@ pub struct Watch {
     /// nothing open. (`forge attach` needs a memory of answered ids because it
     /// asks the instant it sees a question; this view only shows what is open.)
     asking: Vec<Question>,
+    /// The questions of the last `ask_user` call, until the person's next
+    /// message (their answer, or anything else they type) closes them.
+    ask: Option<(String, Vec<forge::tools::ask_user::AskQuestion>)>,
     ended: Option<StopReason>,
     /// What the agent changed, from the log, for the side panel.
     changes: Changes,
@@ -321,6 +324,7 @@ impl Watch {
             draft: Draft::default(),
             queued: Vec::new(),
             asking: Vec::new(),
+            ask: None,
             ended: None,
             changes: Changes::default(),
             diff_open: false,
@@ -380,8 +384,17 @@ impl Watch {
     }
 
     fn apply(&mut self, payload: &EventPayload) {
+        // Read from the call, not the result: the log is the session, so the
+        // same questions are found by a screen opened after the run ended.
+        if let EventPayload::ToolCall { id, tool, args } = payload
+            && tool == "ask_user"
+            && let Some(questions) = forge::tools::ask_user::parse(args)
+        {
+            self.ask = Some((id.clone(), questions));
+        }
         match payload {
             EventPayload::UserMessage { text } => {
+                self.ask = None;
                 // The model has it now, so it is no longer waiting.
                 if let Some(i) = self.queued.iter().position(|q| q == text) {
                     self.queued.remove(i);
@@ -731,6 +744,16 @@ impl Watch {
     /// Show a mode before the log confirms it, so the key answers at once.
     pub(super) fn show_mode(&mut self, label: &str) {
         self.mode = Some(one_line(label, 12));
+    }
+
+    /// Questions the agent asked and stopped on, not yet answered. Only once
+    /// the run has ended: until then a message would only be queued, and the
+    /// worker is about to exit without reading it.
+    pub fn pending_ask(&self) -> Option<(&str, &[forge::tools::ask_user::AskQuestion])> {
+        match (&self.ask, self.ended) {
+            (Some((id, questions)), Some(StopReason::NeedsInput)) => Some((id, questions)),
+            _ => None,
+        }
     }
 
     pub fn has_question(&self) -> bool {
@@ -1819,6 +1842,7 @@ pub fn draw(
     watch: &Watch,
     look: &Look,
     popup: Option<(&[&Command], usize)>,
+    ask: Option<&super::ask::Form>,
 ) {
     let reading = look.reading;
     let [header, main] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
@@ -1841,13 +1865,35 @@ pub fn draw(
     let [left, side] =
         Layout::horizontal([Constraint::Min(0), Constraint::Length(side_w)]).areas(main);
 
-    let [body, input, mode_row] = Layout::vertical([
+    // The agent's questions sit under the input box, in the rows between it
+    // and the mode line: no frame, and the same height on every tab. They
+    // never take more than three fifths of the column.
+    let ask_rows = ask.map_or(0, |form| {
+        form.height(left.width.saturating_sub(2) as usize)
+            .min(left.height * 3 / 5)
+    });
+    let [body, input, ask_area, mode_row] = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(input_height(watch, left.width)),
+        Constraint::Length(ask_rows),
         Constraint::Length(1),
     ])
     .areas(left);
     draw_input(frame, input, watch, look.tick);
+    if let Some(form) = ask {
+        let inner = Rect {
+            x: ask_area.x + 1,
+            width: ask_area.width.saturating_sub(2),
+            ..ask_area
+        };
+        let (lines, focus) = form.lines(inner.width as usize);
+        // Short of room, keep the focused row on screen.
+        let skip = (focus + 1).saturating_sub(inner.height as usize);
+        frame.render_widget(
+            Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>()),
+            inner,
+        );
+    }
     let label = watch.mode().unwrap_or("work");
     let button = subagent_label(watch);
     let full = mode_line(label);
@@ -2663,6 +2709,7 @@ mod tests {
             draft: Draft::default(),
             queued: Vec::new(),
             asking: Vec::new(),
+            ask: None,
             ended: None,
             changes: Changes::default(),
             diff_open: false,
@@ -2739,6 +2786,7 @@ mod tests {
                         tick: 0,
                     },
                     None,
+                        None,
                 )
             })
             .unwrap();
@@ -3312,6 +3360,7 @@ mod tests {
                         tick,
                     },
                     None,
+                        None,
                 )
             })
             .unwrap();
@@ -3740,7 +3789,7 @@ mod tests {
                     level: Level::Info,
                     tick: 0,
                 };
-                draw(f, f.area(), &w, &look, None)
+                draw(f, f.area(), &w, &look, None, None)
             })
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
@@ -3885,6 +3934,7 @@ mod tests {
                             tick: 0,
                         },
                         None,
+                            None,
                     )
                 })
                 .unwrap();
@@ -3930,6 +3980,7 @@ mod tests {
                         tick: 0,
                     },
                     None,
+                        None,
                 )
             })
             .unwrap();
@@ -4538,6 +4589,7 @@ mod tests {
                         tick,
                     },
                     None,
+                        None,
                 )
             })
             .unwrap();

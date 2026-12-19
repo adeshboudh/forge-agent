@@ -108,16 +108,20 @@ pub fn resolve_for_read(
 
 /// Resolve a path that is about to be changed.
 ///
-/// On top of the read rules, `.git` and `.forge-agent` are off limits. A file
-/// written into `.git/hooks` runs on the next commit without any approval, and
-/// forge's own settings and skills must not be edited by the model they govern.
+/// On top of the read rules, `.git`, `.forge-agent` and `.agents/skills` are off
+/// limits. A file written into `.git/hooks` runs on the next commit without any
+/// approval, and forge's own settings and skills must not be edited by the model
+/// they govern. `.agents/skills` is where `npx skills add` puts skills, which forge
+/// reads too (see `skills`); the rest of `.agents/` is other tools' and stays open.
 pub fn resolve_for_write(input: &str, workspace_root: &Path) -> Result<Resolved, String> {
     let found = resolve_in_workspace(input, workspace_root)?;
     let requested = Path::new(input);
     let protected = [found.relative.as_path(), requested].iter().any(|path| {
-        path.components().any(|c| {
-            let name = c.as_os_str();
+        let names: Vec<_> = path.components().map(|c| c.as_os_str()).collect();
+        names.iter().any(|name| {
             name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".forge-agent")
+        }) || names.windows(2).any(|pair| {
+            pair[0].eq_ignore_ascii_case(".agents") && pair[1].eq_ignore_ascii_case("skills")
         })
     });
     if protected {

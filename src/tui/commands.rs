@@ -21,7 +21,9 @@ pub enum Cmd {
     Connect,
     Model,
     New,
+    Questions,
     Sessions,
+    Skill,
     Subagents,
     Diff,
     Cancel,
@@ -103,10 +105,24 @@ pub const ALL: &[Command] = &[
         in_session: true,
     },
     Command {
+        name: "questions",
+        aliases: &["ask"],
+        help: "show the agent's open questions again",
+        cmd: Cmd::Questions,
+        in_session: true,
+    },
+    Command {
         name: "sessions",
         aliases: &["resume"],
         help: "switch to another session",
         cmd: Cmd::Sessions,
+        in_session: false,
+    },
+    Command {
+        name: "skill",
+        aliases: &[],
+        help: "start a skill yourself: /skill <name>",
+        cmd: Cmd::Skill,
         in_session: false,
     },
     Command {
@@ -120,10 +136,18 @@ pub const ALL: &[Command] = &[
 
 /// What follows the slash, when the draft is a command being typed: starts
 /// with one `/` and has no space yet (after a space it is an argument, and we
-/// have no commands with arguments).
+/// only `/skill` takes one, see `skill_arg`).
 pub fn query(draft: &str) -> Option<&str> {
     let rest = draft.strip_prefix('/')?;
     (!rest.starts_with('/') && !rest.contains(char::is_whitespace)).then_some(rest)
+}
+
+/// The skill name in a finished `/skill <name>` line: one word after the
+/// command, nothing else. This is the one command that takes an argument, so
+/// `query` (which stops at the first space) never sees it.
+pub fn skill_arg(draft: &str) -> Option<&str> {
+    let name = draft.strip_prefix("/skill ")?.trim();
+    (!name.is_empty() && !name.contains(char::is_whitespace)).then_some(name)
 }
 
 /// The commands `query` matches, best first. NAIVE: names (and aliases) that
@@ -231,7 +255,9 @@ mod tests {
                 "keybindings",
                 "model",
                 "new",
+                "questions",
                 "sessions",
+                "skill",
                 "subagents"
             ]
         );
@@ -266,7 +292,8 @@ mod tests {
                 "help",
                 "keybindings",
                 "model",
-                "sessions"
+                "sessions",
+                "skill"
             ]
         );
     }
@@ -278,5 +305,26 @@ mod tests {
         assert_eq!(query("hello /x"), None);
         assert_eq!(query("//literal"), None, "// escapes to a message");
         assert_eq!(query("/tmp/x is broken"), None, "a space ends the command");
+    }
+}
+
+#[cfg(test)]
+mod skill_arg_tests {
+    use super::skill_arg;
+
+    #[test]
+    fn only_a_finished_skill_line_has_an_argument() {
+        assert_eq!(skill_arg("/skill manager"), Some("manager"));
+        assert_eq!(skill_arg("/skill  manager "), Some("manager"));
+        for draft in [
+            "/skill",
+            "/skill ",
+            "/skill a b",
+            "/skills x",
+            "skill x",
+            "//skill x",
+        ] {
+            assert_eq!(skill_arg(draft), None, "{draft}");
+        }
     }
 }

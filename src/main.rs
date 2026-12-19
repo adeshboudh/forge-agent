@@ -94,6 +94,11 @@ struct Cli {
     /// Internal: this process is the detached session with this id.
     #[arg(long, hide = true, value_name = "ID")]
     worker: Option<String>,
+    /// Internal: a person is at a screen that can show `ask_user`'s questions
+    /// (the TUI passes it). Without one the tool is not offered, because a
+    /// script that stopped to ask would never be answered.
+    #[arg(long, hide = true)]
+    ask_user: bool,
     /// Internal: read the prompt from this file, and delete it. A prompt too
     /// long for a command line comes this way (see `detach::start`).
     #[arg(long, hide = true, value_name = "PATH", conflicts_with = "prompt")]
@@ -686,11 +691,17 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     registry.register(Arc::new(WriteFile))?;
     registry.register(Arc::new(Bash))?;
     registry.register(Arc::new(TodoWrite))?;
+    if cli.ask_user {
+        registry.register(Arc::new(forge::tools::ask_user::AskUser))?;
+    }
 
     let home = forge::platform::home_dir().ok_or(NO_HOME)?;
     // The command that detached us chose the id, so it can print it.
     let id = cli.worker.clone().unwrap_or_else(new_session_id);
     let worker = cli.worker.is_some();
+    if !worker && let Some(notice) = forge::project_dir::warning(&workspace) {
+        eprintln!("forge: {notice}");
+    }
     // On Windows the parent starts the worker with no console (see detach.rs).
     #[cfg(unix)]
     if worker {

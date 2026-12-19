@@ -47,8 +47,11 @@ impl TypedTool for LoadSkill {
     }
 
     async fn run(&self, args: LoadSkillArgs, ctx: ToolContext) -> ToolOutcome {
-        let Some(skill) = self.skills.iter().find(|s| s.name == args.name) else {
-            let known: Vec<&str> = self.skills.iter().map(|s| s.name.as_str()).collect();
+        // A user-only skill is answered like one that does not exist, so the
+        // model learns nothing about it and no wording can talk its way in.
+        let open = || self.skills.iter().filter(|s| !s.user_only);
+        let Some(skill) = open().find(|s| s.name == args.name) else {
+            let known: Vec<&str> = open().map(|s| s.name.as_str()).collect();
             return ToolOutcome::fail(format!(
                 "Unknown skill. Available skills: {}",
                 known.join(", ")

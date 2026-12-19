@@ -159,6 +159,8 @@ async fn writes_cannot_reach_protected_places() {
         ".GIT/config",
         "hooks/pre-commit",
         ".forge-agent/config.json",
+        ".agents/skills/plan/SKILL.md",
+        ".AGENTS/Skills/new/SKILL.md",
         ".env",
         "../escape",
         "dangling",
@@ -167,8 +169,18 @@ async fn writes_cannot_reach_protected_places() {
         assert!(!outcome.ok, "{path} was written");
     }
     assert!(!dir.path().join(".git/hooks/pre-commit").exists());
+    assert!(!dir.path().join(".agents").exists());
     assert_eq!(read(&dir, ".env"), "KEY=1\n");
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+/// Only the skills folder is protected: `.agents/` also holds other tools' files.
+#[tokio::test]
+async fn the_rest_of_the_agents_folder_is_still_writable() {
+    let dir = fixture();
+    let outcome = write(&dir, ".agents/notes/x.md", "hello").await;
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(read(&dir, ".agents/notes/x.md"), "hello");
 }
 
 #[tokio::test]

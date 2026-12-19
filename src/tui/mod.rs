@@ -18,6 +18,7 @@
 //! own thread (which `block_on` would deadlock).
 
 mod accounts;
+mod ask;
 mod changes;
 mod commands;
 mod config;
@@ -189,6 +190,12 @@ struct App {
     accounts: accounts::Accounts,
     /// A full-screen-ish list on top of everything (`/help`, `/sessions`).
     overlay: Option<Overlay>,
+    /// The call whose questions were already put on the screen, so a form the
+    /// person closed does not come back on the next tick. `/questions` brings
+    /// it back.
+    ask_shown: Option<String>,
+    /// Where `/skill` looks: the project folder and the user's home.
+    skill_dirs: (PathBuf, Option<PathBuf>),
 }
 
 enum Overlay {
@@ -208,6 +215,8 @@ enum Overlay {
     Account(Box<accounts::Flow>),
     /// `/config`.
     Config(Box<config::Config>),
+    /// The questions the agent stopped on (`ask_user`).
+    Ask(Box<ask::Form>),
 }
 
 impl App {
@@ -267,6 +276,11 @@ impl App {
                 runtime: runtime.clone(),
             },
             overlay: None,
+            ask_shown: None,
+            skill_dirs: (
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                forge::platform::home_dir(),
+            ),
         }
     }
 
@@ -357,6 +371,7 @@ impl App {
         {
             self.account_next(self.accounts.poll(*flow));
         }
+        self.open_questions(false);
         if let (Some(subs), Screen::Watch(watch)) = (&mut self.subs, &self.screen) {
             subs.refresh(watch);
         }
@@ -444,6 +459,10 @@ impl App {
                     // About 12 frames a second: fast enough to read as motion.
                     tick: (self.started.elapsed().as_millis() / 80) as u64,
                 };
+                let ask = match &self.overlay {
+                    Some(Overlay::Ask(form)) => Some(&**form),
+                    _ => None,
+                };
                 match &self.subs {
                     Some(subs) => {
                         subs.draw(frame, body, look.tick, watch.sidebar_width(body.width));
@@ -455,7 +474,7 @@ impl App {
                         }
                     }
                     None => {
-                        watch::draw(frame, body, watch, &look, popup);
+                        watch::draw(frame, body, watch, &look, popup, ask);
                         // After the screen, so the highlight is over its
                         // cells and the text is read from them.
                         if let Some(area) = watch.transcript.get()
@@ -466,6 +485,7 @@ impl App {
                         }
                     }
                 }
+// The shortcuts are behind /keybindings, not on the screen.
                 Vec::new()
             }
         };
@@ -479,7 +499,10 @@ impl App {
                 history: &self.cpu_history,
             }),
         );
-        if let Some(overlay) = &self.overlay {
+        // The questions are drawn inside the watch screen, under the input.
+        if let Some(overlay) = &self.overlay
+            && !matches!(overlay, Overlay::Ask(_))
+        {
             draw_overlay(frame, body, overlay, &self.accounts);
         }
     }
@@ -742,6 +765,10 @@ impl App {
     /// was started with.
     fn args_in(&self, mode: PermissionMode) -> Vec<String> {
         let mut args = self.worker_args.clone();
+        // This screen can show `ask_user`'s questions, so the worker may ask.
+        if !args.iter().any(|a| a == "--ask-user") {
+            args.push("--ask-user".to_owned());
+        }
         match args.iter().position(|a| a == "--mode") {
             Some(at) if at + 1 < args.len() => args[at + 1] = mode.label().to_owned(),
             _ => args.extend(["--mode".to_owned(), mode.label().to_owned()]),
@@ -789,7 +816,7 @@ impl App {
     fn on_key(&mut self, key: KeyEvent, screen: Size) -> Flow {
         // Typing, or any key, ends a selection: it is only for the mouse.
         self.select.clear();
-        let in_form = matches!(self.overlay, Some(Overlay::Account(_)));
+        let in_form = matches!(self.overlay, Some(Overlay::Account(_) | Overlay::Ask(_)));
         let chord = |armed: &mut Option<Instant>| {
             let again = armed.is_some_and(|at| at.elapsed() < CHORD_WINDOW);
             *armed = (!again).then(Instant::now);
@@ -915,7 +942,71 @@ impl App {
             }
             return flow;
         }
+        // `/skill <name>` has a space in it, so the popup never sees it: Enter
+        // on a finished one starts the skill (and is never sent as text).
+        if key.code == KeyCode::Enter
+            && key.modifiers.is_empty()
+            && !matches!(&self.screen, Screen::Watch(w) if w.has_question())
+            && let Some(name) = commands::skill_arg(self.draft())
+        {
+            return self.start_skill(name.to_owned());
+        }
         self.on_screen_key(key, screen)
+    }
+
+    /// Put the agent's questions on the screen when it has stopped on some.
+    /// Not over another overlay, and not again after the person closed them
+    /// (unless `again`, which is `/questions`).
+    fn open_questions(&mut self, again: bool) {
+        // Not under another screen: the form is drawn in the watch screen, so
+        // with the sub-agents screen up it would take the keys unseen.
+        if self.overlay.is_some() || self.subs.is_some() {
+            return;
+        }
+        let Screen::Watch(watch) = &self.screen else {
+            return;
+        };
+        let Some((id, questions)) = watch.pending_ask() else {
+            if again {
+                self.notify_with("the agent has no open questions".into(), Level::Info);
+            }
+            return;
+        };
+        if !again && self.ask_shown.as_deref() == Some(id) {
+            return;
+        }
+        let form = ask::Form::new(questions.to_vec());
+        self.ask_shown = Some(id.to_owned());
+        self.overlay = Some(Overlay::Ask(Box::new(form)));
+    }
+
+    /// `/skill <name>`: the skill's text goes in as the user's own message, to
+    /// start a task from the start screen or to continue the open session.
+    /// The model cannot do this for itself: `load_skill` refuses a user-only
+    /// skill, so this is the only way in (and the transcript shows all of it).
+    fn start_skill(&mut self, name: String) -> Flow {
+        let (workspace, home) = self.skill_dirs.clone();
+        let skills =
+            forge::skills::with_builtin(forge::skills::discover(&workspace, home.as_deref()));
+        let text = match forge::skills::start_message(&skills, &name, &workspace) {
+            Ok(text) => text,
+            Err(why) => {
+                self.notify(why);
+                return Flow::Continue;
+            }
+        };
+        // A failure keeps the draft, so it can be sent again.
+        if matches!(self.screen, Screen::Start { .. }) {
+            if let Err(error) = self.start(text) {
+                self.notify(error);
+            }
+        } else {
+            match self.say(text) {
+                Ok(()) => self.set_draft(String::new()),
+                Err(error) => self.notify(error),
+            }
+        }
+        Flow::Continue
     }
 
     /// A click on a button, or the wheel over the transcript. Only the left
@@ -1008,6 +1099,10 @@ impl App {
                         Size::default(),
                     );
                 }
+                return;
+            }
+            Some(Overlay::Ask(form)) => {
+                form.paste(text);
                 return;
             }
             Some(_) => return,
@@ -1107,6 +1202,10 @@ impl App {
                     ("PgUp PgDn Home End", "scroll the transcript"),
                     ("//", "start a message with a slash"),
                     ("↑ ↓ · Esc", "on /subagents: pick a worker · back"),
+                    (
+                        "← → · ↑ ↓ · Space · Enter · Esc",
+                        "on the agent's questions: tab · move · mark · pick or next · close",
+                    ),
                 ] {
                     rows.push((k.to_owned(), what.to_owned()));
                 }
@@ -1130,6 +1229,21 @@ impl App {
                 Ok(flow) => self.overlay = Some(Overlay::Account(Box::new(flow))),
                 Err(why) => self.notify(why),
             },
+            Cmd::Questions => self.open_questions(true),
+            Cmd::Skill => {
+                let (workspace, home) = self.skill_dirs.clone();
+                let skills = forge::skills::with_builtin(forge::skills::discover(
+                    &workspace,
+                    home.as_deref(),
+                ));
+                let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+                let list = if names.is_empty() {
+                    "none found".into()
+                } else {
+                    names.join(", ")
+                };
+                self.notify_with(format!("type /skill <name>. Skills: {list}"), Level::Info);
+            }
             Cmd::New => {
                 self.subs = None;
                 self.screen = Screen::Start {
@@ -1201,6 +1315,23 @@ impl App {
                 return Flow::Continue;
             };
             self.account_next(self.accounts.on_key(*flow, key));
+            return Flow::Continue;
+        }
+        if let Some(Overlay::Ask(form)) = &mut self.overlay {
+            let next = form.on_key(key);
+            if let Some(notice) = form.take_notice() {
+                self.notify(notice);
+            }
+            match next {
+                ask::Next::Stay => {}
+                ask::Next::Close => self.overlay = None,
+                // The form stays up if the session cannot take the answer, so
+                // nothing the person wrote is lost to a failed send.
+                ask::Next::Send(text) => match self.say(text) {
+                    Ok(()) => self.overlay = None,
+                    Err(error) => self.notify(error),
+                },
+            }
             return Flow::Continue;
         }
         if let Some(Overlay::Config(config)) = &mut self.overlay {
@@ -1375,6 +1506,8 @@ fn draw_overlay(frame: &mut Frame, area: Rect, overlay: &Overlay, accounts: &acc
     let (title, lines, selected): (String, Vec<Line>, Option<usize>) = match overlay {
         Overlay::Account(flow) => accounts::view(flow, accounts),
         Overlay::Config(config) => config.view(),
+        // Drawn by the watch screen, not as a box over it.
+        Overlay::Ask(_) => return,
         Overlay::Help => {
             let lines: Vec<Line> = commands::ALL
                 .iter()
@@ -2343,11 +2476,12 @@ mod tests {
             PermissionMode::Work,
             "plan, full... round to work"
         );
-        // Only the mode is replaced; the rest of what forge was started with stays.
+        // Only the mode is replaced; the rest of what forge was started with
+        // stays. `--ask-user` is added: this screen can show the agent's questions.
         app.mode = PermissionMode::Plan;
         assert_eq!(
             app.args_in(app.mode),
-            ["--mode", "plan", "--model", "m"].map(String::from)
+            ["--mode", "plan", "--model", "m", "--ask-user"].map(String::from)
         );
         // Nothing was typed.
         assert!(app.draft().is_empty());
@@ -2872,6 +3006,186 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(got, ["//etc is odd"]);
+    }
+
+    #[test]
+    fn skill_sends_the_skill_text_as_the_users_message_and_never_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let (server, _approver) = rt
+            .block_on(async { serve(dir.path(), "s1", CancellationToken::new()) })
+            .unwrap();
+        let skills = tempfile::tempdir().unwrap();
+        let folder = skills.path().join(".agents/skills/flow");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("SKILL.md"),
+            "---\ndescription: d\ndisable-model-invocation: true\n---\nDo the flow.\n",
+        )
+        .unwrap();
+        let mut app = watching(dir.path(), &rt);
+        app.skill_dirs = (skills.path().to_owned(), None);
+        let Screen::Watch(w) = &mut app.screen else {
+            panic!()
+        };
+        w.age_questions_for_test();
+        app.on_key(press(KeyCode::Esc), SCREEN);
+
+        // A name that is not there: a notice, nothing sent, the draft stays.
+        type_str(&mut app, "/skill nope");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        assert_eq!(app.draft(), "/skill nope");
+        assert!(server.inbox().drain().is_empty());
+
+        app.set_draft("/skill flow".into());
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        let mut got = Vec::new();
+        for _ in 0..200 {
+            got = server.inbox().drain();
+            if !got.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].starts_with("Follow the skill `flow`"), "{}", got[0]);
+        assert!(got[0].ends_with("Do the flow.\n"), "{}", got[0]);
+        assert!(!got[0].contains("/skill"), "the command itself is not sent");
+        assert!(app.draft().is_empty());
+    }
+
+    #[test]
+    fn skill_on_the_start_screen_tries_to_start_a_task_and_keeps_the_draft_if_it_cannot() {
+        let rt = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let skills = tempfile::tempdir().unwrap();
+        let folder = skills.path().join(".agents/skills/flow");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("SKILL.md"), "Do the flow.\n").unwrap();
+        let mut app = App::new(
+            &dir.path().join("s"),
+            rt.handle().clone(),
+            vec!["--bad".into()],
+        );
+        app.skill_dirs = (skills.path().to_owned(), None);
+
+        type_str(&mut app, "/skill nope");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        let Screen::Start { draft, notice } = &app.screen else {
+            panic!("left the start screen")
+        };
+        assert_eq!(draft, "/skill nope");
+        assert!(
+            notice
+                .as_deref()
+                .is_some_and(|n| n.contains("unknown skill nope"))
+        );
+
+        app.set_draft("/skill flow".into());
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        let Screen::Start { draft, notice } = &app.screen else {
+            panic!("a start that fails stays on the start screen")
+        };
+        // It got as far as starting the worker (which the bad flag fails).
+        assert_eq!(draft, "/skill flow");
+        assert!(
+            notice
+                .as_deref()
+                .is_some_and(|n| !n.contains("unknown skill")),
+            "{notice:?}"
+        );
+    }
+
+    /// A finished session whose last act was an `ask_user` call.
+    fn asked_log(dir: &Path, id: &str) {
+        let line = |seq, payload| {
+            serde_json::to_string(&LogEvent {
+                seq,
+                ts: "2026-12-14T10:00:00Z".into(),
+                turn: 1,
+                payload,
+            })
+            .unwrap()
+        };
+        let args = serde_json::json!({"questions": [
+            {"header": "Size", "question": "How big?", "options": [
+                {"label": "Small", "description": "one file"},
+                {"label": "Big", "description": "a feature"}]},
+        ]});
+        let text = [
+            line(
+                0,
+                EventPayload::RunStart {
+                    input: "build it".into(),
+                    cwd: "/w".into(),
+                    provider: "p".into(),
+                    model: "m".into(),
+                    context_window: None,
+                    mode: None,
+                },
+            ),
+            line(1, EventPayload::UserMessage { text: "build it".into() }),
+            line(2, EventPayload::ToolCall { id: "a1".into(), tool: "ask_user".into(), args }),
+            line(
+                3,
+                EventPayload::RunEnd {
+                    reason: forge::agent::events::StopReason::NeedsInput,
+                },
+            ),
+        ]
+        .join("\n");
+        std::fs::write(dir.join(format!("{id}.jsonl")), text + "\n").unwrap();
+    }
+
+    #[test]
+    fn a_session_that_stopped_on_questions_shows_them_once_and_a_failed_send_keeps_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        asked_log(dir.path(), "s1");
+        let mut app = App::new(dir.path(), rt.handle().clone(), vec!["--bad".into()]);
+        app.open("s1").unwrap();
+        app.tick();
+        assert!(matches!(app.overlay, Some(Overlay::Ask(_))), "opened by itself");
+        let shown = render_at(&app, 120, 30);
+        assert!(shown.contains("How big?") && shown.contains("one file"), "{shown}");
+        // Docked under the input box, with no frame of its own: input box,
+        // then tabs, question and options, and the mode line.
+        let rows: Vec<&str> = shown.lines().collect();
+        let at = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap();
+        let input_bottom = rows.iter().rposition(|r| r.contains('└')).unwrap();
+        assert!(input_bottom < at("Size"), "{shown}");
+        assert!(at("Size") < at("How big?") && at("How big?") < at("▌ work"), "{shown}");
+        // No keys on the screen: they are behind /keybindings.
+        assert!(!shown.contains("Esc") && !shown.contains("Space"), "{shown}");
+        assert!(!shown.contains("questions ·"), "no title bar: {shown}");
+        // And nothing breaks on a small screen.
+        let tiny = render_at(&app, 50, 14);
+        assert!(!tiny.is_empty());
+
+        // Closing is for good: the next tick does not bring it back.
+        app.on_key(press(KeyCode::Esc), SCREEN);
+        app.tick();
+        assert!(app.overlay.is_none());
+        // ...but the command does.
+        type_str(&mut app, "/questions");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        assert!(matches!(app.overlay, Some(Overlay::Ask(_))));
+
+        // Answer and send: the worker cannot start here (the bad flag), so the
+        // form must still be open for another try, with a notice.
+        app.on_key(press(KeyCode::Enter), SCREEN); // Small, on to review
+        app.on_key(press(KeyCode::Enter), SCREEN); // send
+        assert!(matches!(app.overlay, Some(Overlay::Ask(_))), "kept after a failed send");
+        let Screen::Watch(w) = &app.screen else { panic!() };
+        assert!(w.notice.is_some(), "the failure is said");
+    }
+
+    #[test]
+    fn a_session_that_stopped_for_another_reason_opens_no_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let app = watching(dir.path(), &rt);
+        assert!(app.overlay.is_none());
     }
 
     #[test]

@@ -5,6 +5,7 @@ pub mod agents;
 pub mod brand;
 pub mod platform;
 pub mod private_file;
+pub mod project_dir;
 pub mod providers;
 pub mod security;
 pub mod session;
