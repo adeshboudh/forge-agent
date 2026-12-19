@@ -23,6 +23,10 @@ use forge::session::terminals::{TerminalInfo, TerminalRead};
 use forge::tools::todo_write::{TodoItem, TodoStatus};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use forge::security::permissions::PermissionMode;
+
+use super::keymap::{Bind, Keymap};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -32,7 +36,7 @@ use serde_json::Value;
 use super::changes::{Changes, FileChange, Hunk, Kind};
 use super::commands::{self, Command};
 use super::draft::Draft;
-use super::metrics::{Reading, format_ram};
+use super::metrics::{Reading, format_cpu, format_ram};
 use super::status::Level;
 use super::workspace::Place;
 use crate::attach::keep_latest_run;
@@ -47,12 +51,12 @@ const DIALOG_TEXT: usize = DIALOG_WIDTH as usize - 4;
 /// The sidebar is a share of the screen, as in the Stitch mocks: about 30%
 /// normally, and 5 of 12 columns while a diff is open (the diff mock's
 /// `col-span-5`). Never narrower than the floor, so its rows still read.
-/// Alt+Left / Alt+Right move it from there by `SIDEBAR_STEP` columns a press,
+/// Alt+Left / Alt+Right (or Alt+Shift+[ / ]) move it from there by `SIDEBAR_STEP` columns a press,
 /// within `SIDEBAR_MIN`..60% of the screen. Below `SIDEBAR_MIN_SCREEN`
 /// columns there is no sidebar at all.
 const SIDEBAR_MIN: u16 = 30;
 const SIDEBAR_FLOOR: u16 = 40;
-const SIDEBAR_STEP: i16 = 4;
+pub(super) const SIDEBAR_STEP: i16 = 4;
 const SIDEBAR_MIN_SCREEN: u16 = 100;
 /// Enter allows a question, so a question that appears while Enter is being
 /// pressed for something else must not be allowed by that press. Ignored for
@@ -64,17 +68,17 @@ const ALLOW_GUARD: Duration = Duration::from_millis(500);
 /// what is typed. NAIVE: a fixed window, as with `ALLOW_GUARD`.
 pub(super) const DOUBLE_ESC: Duration = Duration::from_millis(500);
 
-const AMBER: Color = Color::Rgb(0xf0, 0xa0, 0x4b);
+pub(super) const AMBER: Color = Color::Rgb(0xf0, 0xa0, 0x4b);
 /// The logo's spark colour (docs/brand/BRAND.md).
-const GLOW: Color = Color::Rgb(0xff, 0xb3, 0x47);
-const BLUE: Color = Color::Rgb(0x7f, 0xb0, 0xd6);
-const GREEN: Color = Color::Rgb(0x8f, 0xbf, 0x7f);
-const RED: Color = Color::Rgb(0xe0, 0x6c, 0x5a);
-const DIM: Color = Color::Rgb(0x9a, 0x8e, 0x80);
-const FAINT: Color = Color::Rgb(0x6f, 0x65, 0x5a);
+pub(super) const GLOW: Color = Color::Rgb(0xff, 0xb3, 0x47);
+pub(super) const BLUE: Color = Color::Rgb(0x7f, 0xb0, 0xd6);
+pub(super) const GREEN: Color = Color::Rgb(0x8f, 0xbf, 0x7f);
+pub(super) const RED: Color = Color::Rgb(0xe0, 0x6c, 0x5a);
+pub(super) const DIM: Color = Color::Rgb(0x9a, 0x8e, 0x80);
+pub(super) const FAINT: Color = Color::Rgb(0x6f, 0x65, 0x5a);
 /// The mock's raised surface, for the input box.
 pub(super) const RAISED: Color = Color::Rgb(0x1c, 0x18, 0x15);
-const ME_BG: Color = Color::Rgb(0x2a, 0x24, 0x1f);
+pub(super) const ME_BG: Color = Color::Rgb(0x2a, 0x24, 0x1f);
 const ADD_BG: Color = Color::Rgb(0x1f, 0x33, 0x20);
 const DEL_BG: Color = Color::Rgb(0x3a, 0x20, 0x1d);
 
@@ -168,6 +172,12 @@ pub enum Action {
         id: u32,
         text: String,
     },
+    /// Switch the permission mode to this one (a label).
+    SetMode {
+        mode: String,
+    },
+    /// Open the sub-agents screen (Enter on the selected button).
+    OpenSubagents,
 }
 
 /// Rows the terminal strip takes, border included.
@@ -197,6 +207,18 @@ pub(super) fn tail_chars(text: &str, n: usize) -> String {
     let mut tail: Vec<char> = text.chars().rev().take(n).collect();
     tail.reverse();
     tail.into_iter().collect()
+}
+
+/// A sub-agent this session started, from `subagent.start` and the result of
+/// the same call.
+#[derive(Debug, Clone)]
+pub(super) struct Sub {
+    pub call_id: String,
+    pub session: String,
+    pub profile: String,
+    pub brief: String,
+    /// `None` while it runs; then whether the call succeeded.
+    pub ok: Option<bool>,
 }
 
 pub struct Watch {
@@ -244,7 +266,7 @@ pub struct Watch {
     pub(super) spaced: bool,
     /// How far the person has moved the sidebar from its automatic width, in
     /// columns (Alt+Left widens, Alt+Right narrows). Kept for this screen only.
-    side_delta: i16,
+    pub(super) side_delta: i16,
     sel_hunk: usize,
     diff_scroll: usize,
     /// The model's task list: the latest `todo_write` that succeeded, as the
@@ -268,6 +290,21 @@ pub struct Watch {
     mode: Option<String>,
     /// When Esc was last pressed, for telling a double-Esc from two single ones.
     last_esc: Option<Instant>,
+    /// Which key does what (`keybindings.json`).
+    pub(super) keys: Keymap,
+    /// The sub-agents this session has started, oldest first.
+    pub(super) subagents: Vec<Sub>,
+    /// Where the sub-agents button was drawn this frame, for a click to find.
+    pub(super) button: std::cell::Cell<Option<Rect>>,
+    /// The messages sent in this session, oldest first, for Up to bring back
+    /// (as a shell's history does).
+    history: Vec<String>,
+    /// Which of them the box is showing, while the person is browsing.
+    hist_at: Option<usize>,
+    /// What was typed before browsing began, for Down to give back.
+    hist_stash: String,
+    /// The sub-agents button is selected (Down from the box): Enter opens it.
+    pub(super) button_focus: bool,
     /// Where the latest run works, from the log. The app reads the branch
     /// for it on its refresh timer and hands the result back as `place`.
     cwd: Option<String>,
@@ -333,6 +370,13 @@ impl Watch {
             model: None,
             mode: None,
             last_esc: None,
+            keys: Keymap::default(),
+            subagents: Vec::new(),
+            history: Vec::new(),
+            hist_at: None,
+            hist_stash: String::new(),
+            button_focus: false,
+            button: std::cell::Cell::new(None),
             cwd: None,
             place: None,
             window: None,
@@ -369,6 +413,9 @@ impl Watch {
                 // The model has it now, so it is no longer waiting.
                 if let Some(i) = self.queued.iter().position(|q| q == text) {
                     self.queued.remove(i);
+                }
+                if self.history.last() != Some(text) {
+                    self.history.push(text.clone());
                 }
                 self.push(Tone::You, text);
             }
@@ -435,6 +482,20 @@ impl Watch {
                 self.rows[last].mark = Mark::Running;
                 self.call_rows.insert(id.clone(), last);
             }
+            EventPayload::SubagentStart {
+                call_id,
+                session,
+                profile,
+                brief,
+            } => {
+                self.subagents.push(Sub {
+                    call_id: call_id.clone(),
+                    session: session.clone(),
+                    profile: one_line(profile, 40),
+                    brief: one_line(brief, 400),
+                    ok: None,
+                });
+            }
             EventPayload::ToolResult {
                 id,
                 ok,
@@ -442,6 +503,9 @@ impl Watch {
                 site,
                 ..
             } => {
+                if let Some(sub) = self.subagents.iter_mut().find(|s| &s.call_id == id) {
+                    sub.ok = Some(*ok);
+                }
                 if let Some((call, items)) = self.todo_call.take() {
                     if &call == id {
                         if *ok {
@@ -534,6 +598,11 @@ impl Watch {
                     }
                 }
             }
+            // The mode the log now names. The note row comes from `describe`.
+            EventPayload::ModeChange { to, .. } => {
+                self.mode = Some(one_line(to, 12));
+                self.push(Tone::Note, &format!("mode: {}", one_line(to, 12)));
+            }
             EventPayload::RunEnd { reason } => {
                 self.ended = Some(*reason);
                 self.asking.clear();
@@ -579,6 +648,11 @@ impl Watch {
         }
     }
 
+    /// The wheel: three rows a notch, as the arrow keys would have gone.
+    pub(super) fn scroll_wheel(&mut self, up: bool) -> Action {
+        self.scroll(up, 3)
+    }
+
     fn scroll(&mut self, up: bool, rows: usize) -> Action {
         self.back = if up {
             (self.back + rows).min(self.rows.len().saturating_sub(1))
@@ -600,7 +674,57 @@ impl Watch {
                 self.term_line
                     .extend(text.replace('\n', " ").chars().take(room));
             }
-            None => self.draft.paste(&text),
+            None => {
+                self.edited();
+                self.draft.paste(&text)
+            }
+        }
+    }
+
+    /// The box was changed by hand: it is no longer a message from history,
+    /// and the button is no longer what the keys are on.
+    fn edited(&mut self) {
+        self.hist_at = None;
+        self.button_focus = false;
+    }
+
+    /// Up: an older message from history, but only into an empty box or one
+    /// already showing history, so Up never throws away what is half-typed.
+    fn history_back(&mut self) {
+        if self.button_focus {
+            self.button_focus = false;
+            return;
+        }
+        if self.history.is_empty() || !(self.draft.is_empty() || self.hist_at.is_some()) {
+            return;
+        }
+        let at = match self.hist_at {
+            None => {
+                self.hist_stash = self.draft.raw().to_owned();
+                self.history.len() - 1
+            }
+            Some(i) => i.saturating_sub(1),
+        };
+        self.hist_at = Some(at);
+        self.draft.set(self.history[at].clone());
+    }
+
+    /// Down: a newer message; past the newest, what was being typed; and from
+    /// an empty box, onto the sub-agents button.
+    fn history_forward(&mut self) {
+        match self.hist_at {
+            Some(i) if i + 1 < self.history.len() => {
+                self.hist_at = Some(i + 1);
+                self.draft.set(self.history[i + 1].clone());
+            }
+            Some(_) => {
+                self.hist_at = None;
+                self.draft.set(std::mem::take(&mut self.hist_stash));
+            }
+            None if self.draft.is_empty() && !self.subagents.is_empty() => {
+                self.button_focus = true;
+            }
+            None => {}
         }
     }
 
@@ -745,26 +869,26 @@ impl Watch {
     }
 
     /// Typing into a terminal, as opposed to a message to the session.
+    pub(super) fn mode(&self) -> Option<&str> {
+        self.mode.as_deref()
+    }
+
+    /// Show a mode before the log confirms it, so the key answers at once.
+    pub(super) fn show_mode(&mut self, label: &str) {
+        self.mode = Some(one_line(label, 12));
+    }
+
     pub fn typing_to_terminal(&self) -> bool {
         self.typing_to.is_some()
     }
 
+    #[cfg(test)]
     pub fn has_terminals(&self) -> bool {
         !self.terms.is_empty()
     }
 
     pub fn has_question(&self) -> bool {
         !self.asking.is_empty()
-    }
-
-    /// Whether a diff is on screen (opened by hand, or the preview of a
-    /// question), for the key bar.
-    pub fn diff_open(&self) -> bool {
-        self.view_open()
-    }
-
-    pub fn has_changes(&self) -> bool {
-        !self.changes.files().is_empty()
     }
 
     #[cfg(test)]
@@ -893,31 +1017,43 @@ impl Watch {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
-            KeyCode::Char('c') if ctrl => Action::Back,
+            _ if self.keys.is(Bind::Quit, &key) => Action::Back,
+            // The next mode in the ring. From the mode the log last named; a
+            // session whose log names none (an old one) is read as `work`,
+            // the default it ran in.
+            _ if self.keys.is(Bind::Mode, &key) => {
+                let now = self
+                    .mode
+                    .as_deref()
+                    .and_then(PermissionMode::from_label)
+                    .unwrap_or_default();
+                Action::SetMode {
+                    mode: now.next().label().to_owned(),
+                }
+            }
             // The side panel's keys all carry Alt, so no plain key is a command
             // and the input never has to guess whether a letter is text.
-            KeyCode::Up if alt => {
+            _ if self.keys.is(Bind::FilePrev, &key) => {
                 self.pick_file(-1);
                 Action::None
             }
-            KeyCode::Down if alt => {
+            _ if self.keys.is(Bind::FileNext, &key) => {
                 self.pick_file(1);
                 Action::None
             }
-            // Wider / narrower sidebar.
-            KeyCode::Left if alt => {
+            _ if self.keys.is(Bind::Wider, &key) => {
                 self.resize_sidebar(SIDEBAR_STEP, screen);
                 Action::None
             }
-            KeyCode::Right if alt => {
+            _ if self.keys.is(Bind::Narrower, &key) => {
                 self.resize_sidebar(-SIDEBAR_STEP, screen);
                 Action::None
             }
-            KeyCode::Char('[') if alt => {
+            _ if self.keys.is(Bind::HunkPrev, &key) => {
                 self.step_hunk(-1);
                 Action::None
             }
-            KeyCode::Char(']') if alt => {
+            _ if self.keys.is(Bind::HunkNext, &key) => {
                 self.step_hunk(1);
                 Action::None
             }
@@ -933,7 +1069,7 @@ impl Watch {
             // double-Esc has already interrupted. Clearing the message while
             // the agent works therefore also stops it. (Claude Code behaves
             // the same way, from its docs, not its source.)
-            KeyCode::Esc => {
+            _ if self.keys.is(Bind::Interrupt, &key) => {
                 let now = Instant::now();
                 let double = self
                     .last_esc
@@ -961,15 +1097,22 @@ impl Watch {
             // A line break in the message, not a send. Alt+Enter works in every
             // terminal; Ctrl+J is the same key as a line feed; Shift+Enter
             // arrives as itself only where the terminal reports it.
-            KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => {
+            _ if self.keys.is(Bind::Clear, &key) => {
+                self.edited();
+                self.draft.clear();
+                Action::None
+            }
+            _ if self.keys.is(Bind::Newline, &key) => {
+                self.edited();
                 self.draft.newline();
                 Action::None
             }
-            KeyCode::Char('j') if ctrl => {
-                self.draft.newline();
-                Action::None
+            KeyCode::Enter if self.button_focus => {
+                self.button_focus = false;
+                Action::OpenSubagents
             }
             KeyCode::Enter => {
+                self.hist_at = None;
                 if !self.draft.expanded().trim().is_empty() {
                     // With a question open, what is typed is the reason for
                     // refusing it.
@@ -997,25 +1140,30 @@ impl Watch {
                 }
             }
             KeyCode::Backspace => {
+                self.edited();
                 self.draft.pop();
                 Action::None
             }
             KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => {
+                self.edited();
                 self.draft.push(c);
                 Action::None
             }
-            KeyCode::F(4) => Action::Cancel,
-            KeyCode::Tab if !self.terms.is_empty() => {
+            _ if self.keys.is(Bind::Cancel, &key) => Action::Cancel,
+            _ if self.keys.is(Bind::TermNext, &key) && !self.terms.is_empty() => {
                 self.term_sel = (self.term_sel + 1) % self.terms.len();
                 Action::None
             }
             // Not while a message is half-typed: the key would silently swap where
             // the next line goes.
-            KeyCode::F(3) if !self.terms.is_empty() && self.draft.is_empty() => {
+            _ if self.keys.is(Bind::TermType, &key)
+                && !self.terms.is_empty()
+                && self.draft.is_empty() =>
+            {
                 self.typing_to = self.terms.get(self.term_sel).map(|t| t.id);
                 Action::None
             }
-            KeyCode::F(2) if !self.terms.is_empty() => {
+            _ if self.keys.is(Bind::TermZoom, &key) && !self.terms.is_empty() => {
                 self.zoom = !self.zoom;
                 Action::None
             }
@@ -1031,8 +1179,17 @@ impl Watch {
                 };
                 Action::None
             }
-            KeyCode::Up => self.scroll(true, 1),
-            KeyCode::Down => self.scroll(false, 1),
+            // Up and Down are for the box, as in a shell: history, and then
+            // the button under it. The transcript scrolls with the page keys,
+            // Home and End, and the wheel.
+            KeyCode::Up if self.asking.is_empty() => {
+                self.history_back();
+                Action::None
+            }
+            KeyCode::Down if self.asking.is_empty() => {
+                self.history_forward();
+                Action::None
+            }
             KeyCode::PageUp => self.scroll(true, page(screen)),
             KeyCode::PageDown => self.scroll(false, page(screen)),
             KeyCode::Home => self.scroll(true, usize::MAX / 2),
@@ -1622,7 +1779,24 @@ pub fn money(cost: f64, unpriced: bool) -> String {
     }
 }
 
-fn kmg(n: u64) -> String {
+/// What a list of sessions shows about one: its state in words and colour, its
+/// tokens, and how long it ran. For the sub-agents screen.
+pub(super) fn gist(watch: &Watch) -> (String, Color, u64, String) {
+    let (state, color) = status(watch);
+    (
+        state,
+        color,
+        watch.total_in + watch.total_out,
+        elapsed(watch).unwrap_or_else(|| "--:--".into()),
+    )
+}
+
+/// Whether the session is still doing something (drives the animation).
+pub(super) fn is_working(watch: &Watch) -> bool {
+    watch.working()
+}
+
+pub(super) fn kmg(n: u64) -> String {
     if n >= 1000 {
         format!("{:.1}k", n as f64 / 1000.0)
     } else {
@@ -1658,6 +1832,28 @@ fn status(watch: &Watch) -> (String, Color) {
         (None, Some(state)) => (state.label().to_owned(), AMBER),
         (None, None) => (String::new(), Color::Reset),
     }
+}
+
+/// The sidebar's width with nothing open and no resize: what the start
+/// screen uses, so the panel does not jump when a run begins.
+pub(super) fn resting_sidebar(total: u16, delta: i16) -> u16 {
+    if total < SIDEBAR_MIN_SCREEN {
+        return 0;
+    }
+    let auto = (i32::from(total) * 3 / 10).max(i32::from(SIDEBAR_FLOOR));
+    (auto + i32::from(delta)).clamp(i32::from(SIDEBAR_MIN), i32::from(total) * 6 / 10) as u16
+}
+
+/// The offset after pressing a resize key on the start screen: the same rule
+/// as `Watch::resize_sidebar`, which stores the width actually reached.
+pub(super) fn resized_sidebar(total: u16, delta: i16, columns: i16) -> i16 {
+    let now = i32::from(resting_sidebar(total, delta));
+    if now == 0 {
+        return delta;
+    }
+    let to = (now + i32::from(columns)).clamp(i32::from(SIDEBAR_MIN), i32::from(total) * 6 / 10);
+    let auto = (i32::from(total) * 3 / 10).max(i32::from(SIDEBAR_FLOOR));
+    (to - auto) as i16
 }
 
 impl Watch {
@@ -1716,6 +1912,102 @@ impl Watch {
     }
 }
 
+/// The transcript: the newest rows anchored to the bottom of `inner`, with the
+/// "working" cue on the last line while the agent is. Also what the sub-agents
+/// screen draws for the sub-agent it is showing.
+pub(super) fn draw_transcript(frame: &mut Frame, inner: Rect, watch: &Watch, tick: u64) {
+    let shown = &watch.rows[..watch.rows.len() - watch.back];
+    // The last line is kept for the "working" cue, so it never covers a row.
+    let working = watch.working() && watch.back == 0 && inner.height > 1;
+    let room = inner.height as usize - usize::from(working);
+    let mut lines = tail(shown, inner.width as usize, room, tick, watch.spaced);
+    if working {
+        let mut cue = vec![Span::styled(
+            format!("{} ", orbit(tick)),
+            Style::new().fg(GREEN),
+        )];
+        cue.extend(shimmer("working", tick));
+        lines.push(Line::from(cue));
+    }
+    // Anchored to the bottom, next to the input box, like a chat: a short
+    // transcript fills from the bottom up instead of hugging the header.
+    let blank = (inner.height as usize).saturating_sub(lines.len());
+    lines.splice(0..0, std::iter::repeat_n(Line::raw(""), blank));
+    frame.render_widget(Paragraph::new(lines), inner);
+    if watch.back > 0 && inner.height > 0 {
+        let note = format!(" {} newer rows below · End follows ", watch.back);
+        frame.render_widget(
+            Paragraph::new(Span::styled(note, Style::new().fg(AMBER))).alignment(Alignment::Right),
+            Rect {
+                y: inner.y + inner.height - 1,
+                height: 1,
+                ..inner
+            },
+        );
+    }
+}
+
+/// The sub-agents button's words, once the agent has started helpers.
+fn subagent_label(watch: &Watch) -> Option<String> {
+    if watch.subagents.is_empty() {
+        return None;
+    }
+    let running = watch.subagents.iter().filter(|s| s.ok.is_none()).count();
+    Some(format!(
+        " ⚒ {} sub-agent{}{} ▸ ",
+        watch.subagents.len(),
+        if watch.subagents.len() == 1 { "" } else { "s" },
+        if running > 0 {
+            format!(" · {running} working")
+        } else {
+            String::new()
+        }
+    ))
+}
+
+/// A button at the right end of the mode row: click it to open the helpers.
+/// Its place is kept for the click (a mouse event has only a position).
+/// Dropped when the row has no room beside the mode's words.
+fn draw_subagent_button(
+    frame: &mut Frame,
+    row: Rect,
+    watch: &Watch,
+    label: Option<String>,
+    used: u16,
+) {
+    watch.button.set(None);
+    let Some(label) = label else { return };
+    let width = label.chars().count() as u16;
+    if used + 2 + width > row.width {
+        return;
+    }
+    let rect = Rect {
+        x: row.x + row.width - width,
+        width,
+        height: 1,
+        ..row
+    };
+    watch.button.set(Some(rect));
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            label,
+            if watch.button_focus {
+                // Selected: reversed, so it is plain that Enter will open it.
+                Style::new()
+                    .fg(Color::Rgb(0x14, 0x11, 0x0f))
+                    .bg(AMBER)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::new()
+                    .fg(AMBER)
+                    .bg(RAISED)
+                    .add_modifier(Modifier::BOLD)
+            },
+        )),
+        rect,
+    );
+}
+
 pub fn draw(
     frame: &mut Frame,
     area: Rect,
@@ -1744,12 +2036,25 @@ pub fn draw(
     let [left, side] =
         Layout::horizontal([Constraint::Min(0), Constraint::Length(side_w)]).areas(main);
 
-    let [body, input] = Layout::vertical([
+    let [body, input, mode_row] = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(input_height(watch, left.width)),
+        Constraint::Length(1),
     ])
     .areas(left);
     draw_input(frame, input, watch, look.tick);
+    let label = watch.mode().unwrap_or("work");
+    let key = watch.keys.label(Bind::Mode);
+    let button = subagent_label(watch);
+    let full = mode_line(label, &key);
+    let line = match &button {
+        Some(b) if full.width() + 2 + b.chars().count() > mode_row.width as usize => {
+            mode_line_with(label, &key, false)
+        }
+        _ => full,
+    };
+    frame.render_widget(Paragraph::new(line.clone()), mode_row);
+    draw_subagent_button(frame, mode_row, watch, button, line.width() as u16);
     let body = if watch.terms.is_empty() {
         body
     } else {
@@ -1783,35 +2088,7 @@ pub fn draw(
         },
         None => inner,
     };
-    let shown = &watch.rows[..watch.rows.len() - watch.back];
-    // The last line is kept for the "working" cue, so it never covers a row.
-    let working = watch.working() && watch.back == 0 && inner.height > 1;
-    let room = inner.height as usize - usize::from(working);
-    let mut lines = tail(shown, inner.width as usize, room, look.tick, watch.spaced);
-    if working {
-        let mut cue = vec![Span::styled(
-            format!("{} ", orbit(look.tick)),
-            Style::new().fg(GREEN),
-        )];
-        cue.extend(shimmer("working", look.tick));
-        lines.push(Line::from(cue));
-    }
-    // Anchored to the bottom, next to the input box, like a chat: a short
-    // transcript fills from the bottom up instead of hugging the header.
-    let blank = (inner.height as usize).saturating_sub(lines.len());
-    lines.splice(0..0, std::iter::repeat_n(Line::raw(""), blank));
-    frame.render_widget(Paragraph::new(lines), inner);
-    if watch.back > 0 && inner.height > 0 {
-        let note = format!(" {} newer rows below · End follows ", watch.back);
-        frame.render_widget(
-            Paragraph::new(Span::styled(note, Style::new().fg(AMBER))).alignment(Alignment::Right),
-            Rect {
-                y: inner.y + inner.height - 1,
-                height: 1,
-                ..inner
-            },
-        );
-    }
+    draw_transcript(frame, inner, watch, look.tick);
     if side_w > 0 {
         draw_sidebar(frame, side, watch);
     }
@@ -1860,12 +2137,7 @@ pub(super) fn figures_line(
     part("", model.unwrap_or("--").to_owned());
     part("ctx", context.to_owned());
     part("cost", cost.to_owned());
-    part(
-        "cpu",
-        reading
-            .cpu_percent
-            .map_or("--".to_owned(), |p| format!("{p}%")),
-    );
+    part("cpu", format_cpu(reading.cpu_percent));
     part("ram", reading.ram.map_or("--".to_owned(), format_ram));
     // Keep to the width: drop whole parts from the right, never half of one.
     let mut used = 0usize;
@@ -1923,13 +2195,6 @@ fn draw_sidebar(frame: &mut Frame, area: Rect, watch: &Watch) {
         stats.push(Line::from(vec![
             Span::styled("◆ ", Style::new().fg(AMBER)),
             Span::styled(one_line(model, width.saturating_sub(10)), hi),
-            Span::styled(
-                watch
-                    .mode
-                    .as_deref()
-                    .map_or(String::new(), |m| format!(" · {m}")),
-                dim,
-            ),
         ]));
     }
     stats.push(Line::from(done));
@@ -2371,6 +2636,63 @@ fn input_height(watch: &Watch, width: u16) -> u16 {
     watch.draft.height(text_width, INPUT_MAX_ROWS) as u16 + 2
 }
 
+/// Each mode has its own colour, so the state of the permission layer can be
+/// read from across the room: plan (looks only) is blue, work (asks first) is
+/// the brand amber, full (edits without asking) is red, because it is the one
+/// to notice, and sandbox (asks nothing) is violet. An unknown label gets the
+/// dim ink.
+pub(super) fn mode_color(label: &str) -> Color {
+    match label {
+        "plan" => BLUE,
+        "work" => AMBER,
+        "full" => RED,
+        "sandbox" => Color::Rgb(0xb4, 0x8e, 0xd9),
+        _ => DIM,
+    }
+}
+
+fn mode_about(label: &str) -> &'static str {
+    match label {
+        "plan" => "reads only, changes nothing",
+        "work" => "asks before it changes anything",
+        "full" => "edits files without asking",
+        "sandbox" => "edits and runs commands without asking",
+        _ => "",
+    }
+}
+
+/// The row under the input box: `▌ full  edits files without asking · Shift+Tab`.
+pub(super) fn mode_line(label: &str, key: &str) -> Line<'static> {
+    mode_line_with(label, key, true)
+}
+
+/// The mode row, with or without the sentence saying what the mode allows.
+/// The button on the same row is worth more than the sentence when the row is
+/// short, so the sentence is what gives way.
+fn mode_line_with(label: &str, key: &str, about: bool) -> Line<'static> {
+    let color = mode_color(label);
+    let mut spans = vec![
+        Span::styled("▌", Style::new().fg(color)),
+        Span::styled(
+            format!(" {label}"),
+            Style::new().fg(color).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if about {
+        spans.push(Span::styled(
+            format!("  {}", mode_about(label)),
+            Style::new().fg(DIM),
+        ));
+    }
+    if !key.is_empty() {
+        spans.push(Span::styled(
+            format!(" · {key} to change"),
+            Style::new().fg(FAINT),
+        ));
+    }
+    Line::from(spans)
+}
+
 fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch, tick: u64) {
     // The raised surface of the mock (#1c1815): the box is a filled block, not
     // only an outline.
@@ -2379,7 +2701,7 @@ fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch, tick: u64) {
         Block::bordered()
             .title(title)
             .style(surface)
-            .border_style(Style::new().fg(AMBER))
+            .border_style(Style::new().fg(mode_color(watch.mode().unwrap_or("work"))))
     };
     if let Some(id) = watch.typing_to {
         let block = block(Line::raw(format!(
@@ -2403,7 +2725,8 @@ fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch, tick: u64) {
     } else {
         "message the agent while it works"
     };
-    let block = block(status_line(watch, tick));
+    // Status sits on the top edge at the right, clear of the typing.
+    let block = block(status_line(watch, tick).right_aligned());
     let inner = block.inner(area);
     let mut lines = watch.draft.lines(
         (inner.width as usize).saturating_sub(2),
@@ -2440,12 +2763,13 @@ fn draw_header(frame: &mut Frame, area: Rect, watch: &Watch, level: Level, tick:
     // last, so it is always the item at the corner. The spend and the mode
     // are in the sidebar now.
     let fence = || Span::styled("  │ ", Style::new().fg(FAINT));
-    let left = Line::from(vec![
+    let left_spans = vec![
         Span::styled(spark(mood), Style::new().fg(GLOW)),
         Span::styled("forge", Style::new().fg(AMBER).add_modifier(Modifier::BOLD)),
         Span::styled("  session ", dim),
         Span::raw(one_line(&watch.id, 40)),
-    ]);
+    ];
+    let left = Line::from(left_spans);
     let mut room = (area.width as usize).saturating_sub(left.width() + 2);
     let mut stack: Vec<Vec<Span>> = Vec::new();
     // Where the agent works. Kept even when tight: the directory is cut
@@ -2618,6 +2942,13 @@ mod tests {
             model: None,
             mode: None,
             last_esc: None,
+            keys: Keymap::default(),
+            subagents: Vec::new(),
+            history: Vec::new(),
+            hist_at: None,
+            hist_stash: String::new(),
+            button_focus: false,
+            button: std::cell::Cell::new(None),
             cwd: None,
             place: None,
             window: None,
@@ -3279,15 +3610,99 @@ mod tests {
     }
 
     #[test]
+    fn up_brings_back_sent_messages_down_returns_and_then_selects_the_subagents_button() {
+        let mut w = watch();
+        let size = Size::new(100, 30);
+        for text in ["first", "second"] {
+            w.apply(&EventPayload::UserMessage { text: text.into() });
+        }
+        // Up from an empty box: the newest, then the one before, then it stays.
+        w.on_key(press(KeyCode::Up), size);
+        assert_eq!(w.draft, "second");
+        w.on_key(press(KeyCode::Up), size);
+        assert_eq!(w.draft, "first");
+        w.on_key(press(KeyCode::Up), size);
+        assert_eq!(w.draft, "first");
+        // Down walks forward, and past the newest gives back the empty box.
+        w.on_key(press(KeyCode::Down), size);
+        assert_eq!(w.draft, "second");
+        w.on_key(press(KeyCode::Down), size);
+        assert!(w.draft.is_empty() && !w.button_focus);
+        // No sub-agents: Down does nothing more.
+        w.on_key(press(KeyCode::Down), size);
+        assert!(!w.button_focus);
+        // Half-typed text is never replaced by history.
+        w.on_key(press(KeyCode::Char('x')), size);
+        w.on_key(press(KeyCode::Up), size);
+        assert_eq!(w.draft, "x");
+        w.draft.clear();
+        // With a helper started, Down from the empty box selects the button.
+        w.apply(&EventPayload::SubagentStart {
+            call_id: "c".into(),
+            session: "s-sub-1".into(),
+            profile: "explorer".into(),
+            brief: "look".into(),
+        });
+        w.on_key(press(KeyCode::Down), size);
+        assert!(w.button_focus);
+        // Typing leaves the button; Up does too; Enter on it opens the screen.
+        w.on_key(press(KeyCode::Up), size);
+        assert!(!w.button_focus && w.draft.is_empty());
+        w.on_key(press(KeyCode::Down), size);
+        assert!(matches!(
+            w.on_key(press(KeyCode::Enter), size),
+            Action::OpenSubagents
+        ));
+        w.on_key(press(KeyCode::Down), size);
+        w.on_key(press(KeyCode::Char('h')), size);
+        assert!(!w.button_focus && w.draft == "h");
+        // A recalled message that is then edited is an ordinary draft.
+        w.draft.clear();
+        w.on_key(press(KeyCode::Up), size);
+        w.on_key(press(KeyCode::Char('!')), size);
+        assert_eq!(w.draft, "second!");
+        w.on_key(press(KeyCode::Up), size);
+        assert_eq!(w.draft, "second!");
+    }
+
+    #[test]
+    fn ctrl_l_clears_the_box_and_ctrl_arrows_pick_files_as_claude_codes_do() {
+        let mut w = watch();
+        let size = Size::new(100, 30);
+        w.on_key(press(KeyCode::Char('h')), size);
+        w.on_key(press(KeyCode::Char('i')), size);
+        assert_eq!(w.draft, "hi");
+        w.on_key(
+            KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+            size,
+        );
+        assert!(w.draft.is_empty());
+        assert!(w.keys.is(
+            Bind::FileNext,
+            &KeyEvent::new(KeyCode::Down, KeyModifiers::CONTROL)
+        ));
+        assert!(w.keys.is(
+            Bind::FilePrev,
+            &KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL)
+        ));
+        // Alt still works, and a plain arrow is not a file key.
+        assert!(w.keys.is(
+            Bind::FileNext,
+            &KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)
+        ));
+        assert!(!w.keys.is(Bind::FileNext, &press(KeyCode::Down)));
+    }
+
+    #[test]
     fn scrolling_stops_at_both_ends() {
         let mut w = numbered(5);
         let size = Size::new(60, 10);
         for _ in 0..20 {
-            w.on_key(press(KeyCode::Up), size);
+            w.on_key(press(KeyCode::PageUp), size);
         }
         assert_eq!(w.back, 4, "the oldest row stays in view");
         for _ in 0..20 {
-            w.on_key(press(KeyCode::Down), size);
+            w.on_key(press(KeyCode::PageDown), size);
         }
         assert_eq!(w.back, 0);
         w.on_key(press(KeyCode::PageUp), size);
@@ -3938,6 +4353,146 @@ mod tests {
     }
 
     #[test]
+    fn alt_shift_brackets_resize_the_sidebar_like_alt_arrows_and_plain_alt_brackets_still_step_hunks()
+     {
+        let screen = Size {
+            width: 160,
+            height: 40,
+        };
+        let key = |code, mods| KeyEvent::new(code, mods);
+        let alt = KeyModifiers::ALT;
+        let both = KeyModifiers::ALT | KeyModifiers::SHIFT;
+        for (wide, narrow) in [
+            (key(KeyCode::Char('{'), alt), key(KeyCode::Char('}'), alt)),
+            (key(KeyCode::Char('{'), both), key(KeyCode::Char('}'), both)),
+            (key(KeyCode::Char('['), both), key(KeyCode::Char(']'), both)),
+        ] {
+            let mut w = watch();
+            let start = w.sidebar_width(160);
+            w.on_key(wide, screen);
+            assert_eq!(w.sidebar_width(160), start + SIDEBAR_STEP as u16);
+            w.on_key(narrow, screen);
+            assert_eq!(w.sidebar_width(160), start);
+        }
+        // Without Shift the same keys still step through hunks: no resize.
+        let mut w = watch();
+        let start = w.sidebar_width(160);
+        w.on_key(key(KeyCode::Char('['), alt), screen);
+        w.on_key(key(KeyCode::Char(']'), alt), screen);
+        assert_eq!(w.sidebar_width(160), start);
+    }
+
+    #[test]
+    fn the_mode_sits_under_the_input_box_and_each_mode_has_its_own_colour() {
+        let mut w = watch();
+        let colour_of = |w: &Watch, needle: &str| {
+            let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+            terminal
+                .draw(|f| {
+                    draw(
+                        f,
+                        f.area(),
+                        w,
+                        &Look {
+                            reading: &Reading::default(),
+                            level: Level::Info,
+                            tick: 0,
+                        },
+                        None,
+                    )
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let rows: Vec<String> = (0..24u16)
+                .map(|y| (0..120u16).map(|x| buffer[(x, y)].symbol()).collect())
+                .collect();
+            let row = rows.iter().position(|r| r.contains(needle)).unwrap();
+            let x = rows[row].chars().position(|c| c == '▌').unwrap() as u16;
+            // The row under the box, and the box's own top-left corner.
+            let top = rows.iter().position(|r| r.contains('┌')).unwrap();
+            (
+                row,
+                rows.len() - 1,
+                buffer[(x, row as u16)].fg,
+                buffer[(0, top as u16)].fg,
+            )
+        };
+        let mut seen = Vec::new();
+        for (label, want) in [
+            ("plan", BLUE),
+            ("work", AMBER),
+            ("full", RED),
+            ("sandbox", Color::Rgb(0xb4, 0x8e, 0xd9)),
+        ] {
+            w.mode = Some(label.into());
+            let (row, _, colour, _) = colour_of(&w, &format!("▌ {label}"));
+            assert_eq!(colour, want, "{label}");
+            seen.push((label, row));
+        }
+        // Below the box, not above or beside it.
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        w.mode = Some("full".into());
+        terminal
+            .draw(|f| {
+                draw(
+                    f,
+                    f.area(),
+                    &w,
+                    &Look {
+                        reading: &Reading::default(),
+                        level: Level::Info,
+                        tick: 0,
+                    },
+                    None,
+                )
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let line = |y: u16| -> String { (0..120u16).map(|x| buffer[(x, y)].symbol()).collect() };
+        let mode = (0..24u16).find(|&y| line(y).contains("▌ full")).unwrap();
+        assert!(
+            line(mode - 1).contains('└'),
+            "the box's bottom edge is right above: {}",
+            line(mode - 1)
+        );
+    }
+
+    #[test]
+    fn shift_tab_asks_for_the_next_mode_and_the_log_confirms_it() {
+        let size = Size {
+            width: 160,
+            height: 40,
+        };
+        let mut w = watch();
+        w.mode = Some("work".into());
+        let shift_tab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert!(matches!(
+            w.on_key(shift_tab, size),
+            Action::SetMode { mode } if mode == "full"
+        ));
+        // A session whose log names no mode is read as work.
+        w.mode = None;
+        assert!(matches!(
+            w.on_key(shift_tab, size),
+            Action::SetMode { mode } if mode == "full"
+        ));
+        // Sandbox goes nowhere.
+        w.mode = Some("sandbox".into());
+        assert!(matches!(
+            w.on_key(shift_tab, size),
+            Action::SetMode { mode } if mode == "sandbox"
+        ));
+        // The log's word is final: the sidebar shows it, and a note says so.
+        w.apply(&EventPayload::ModeChange {
+            from: "work".into(),
+            to: "plan".into(),
+        });
+        assert_eq!(w.mode(), Some("plan"));
+        assert!(w.rows.iter().any(|r| r.text == "mode: plan"));
+        assert!(screen(&w, 160, 30).contains("plan"));
+    }
+
+    #[test]
     fn the_sidebar_is_a_share_of_the_screen_and_alt_arrows_move_it_within_limits() {
         let mut w = watch();
         let side = |w: &Watch, total| w.sidebar_width(total);
@@ -4378,7 +4933,15 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(side.contains("◈ 12.4k tokens"), "{side}");
-        assert!(side.contains("◆ glm-5 · work"), "{side}");
+        assert!(
+            side.contains("◆ glm-5") && !side.contains("glm-5 · work"),
+            "{side}"
+        );
+        // The mode is under the input box now, in its own colour.
+        assert!(
+            shown.contains("▌ work  asks before it changes anything"),
+            "{shown}"
+        );
         // Tight: git and pwd stay, the notice gives way first.
         let tight = screen_sized(&w, 0, 60, 20);
         let head = tight.lines().next().unwrap();

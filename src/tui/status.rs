@@ -6,7 +6,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::metrics::{Reading, format_ram, sparkline};
+use super::metrics::{Reading, format_cpu, format_ram, sparkline};
 
 /// The machine's load as the footer shows it.
 pub struct Telemetry<'a> {
@@ -45,10 +45,7 @@ pub fn draw(frame: &mut Frame, area: Rect, keys: &[(&str, &str)], load: Option<T
 
     let Some(load) = load else { return };
     let hi = Style::new().fg(TEXT);
-    let cpu = load
-        .reading
-        .cpu_percent
-        .map_or("--".to_owned(), |p| format!("{p}%"));
+    let cpu = format_cpu(load.reading.cpu_percent);
     let ram = load.reading.ram.map_or("--".to_owned(), format_ram);
     let graph = sparkline(load.history);
     let with_graph = !graph.is_empty();
@@ -154,7 +151,7 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("▂▄▇"), "{line}");
-        assert!(line.trim_end().ends_with("ram 5.7/15.3G"), "{line}");
+        assert!(line.trim_end().ends_with("ram  5.7/15.3G"), "{line}");
     }
 
     #[test]
@@ -162,7 +159,7 @@ mod tests {
         let keys_width = 32;
         // Room for the figures, not the graph.
         let mid = footer(keys_width + 26, &KEYS, &[10, 40, 90]);
-        assert!(mid.contains("cpu 12%") && !mid.contains('▂'), "{mid}");
+        assert!(mid.contains("cpu  12%") && !mid.contains('▂'), "{mid}");
         // No room for either: the keys alone.
         let tight = footer(keys_width + 4, &KEYS, &[10, 40, 90]);
         assert!(

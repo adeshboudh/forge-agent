@@ -16,11 +16,13 @@ use ratatui::widgets::{Clear, Paragraph};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cmd {
     Help,
+    Keybindings,
     Config,
     Connect,
     Model,
     New,
     Sessions,
+    Subagents,
     Diff,
     Cancel,
     Exit,
@@ -80,6 +82,13 @@ pub const ALL: &[Command] = &[
         in_session: false,
     },
     Command {
+        name: "keybindings",
+        aliases: &["keys", "shortcuts"],
+        help: "keyboard shortcuts",
+        cmd: Cmd::Keybindings,
+        in_session: false,
+    },
+    Command {
         name: "model",
         aliases: &["models"],
         help: "choose another model from the connected provider",
@@ -99,6 +108,13 @@ pub const ALL: &[Command] = &[
         help: "switch to another session",
         cmd: Cmd::Sessions,
         in_session: false,
+    },
+    Command {
+        name: "subagents",
+        aliases: &["agents", "workers"],
+        help: "the sub-agents this session started",
+        cmd: Cmd::Subagents,
+        in_session: true,
     },
 ];
 
@@ -206,7 +222,17 @@ mod tests {
         assert_eq!(
             names("", true),
             [
-                "cancel", "config", "connect", "diff", "exit", "help", "model", "new", "sessions"
+                "cancel",
+                "config",
+                "connect",
+                "diff",
+                "exit",
+                "help",
+                "keybindings",
+                "model",
+                "new",
+                "sessions",
+                "subagents"
             ]
         );
     }
@@ -233,7 +259,15 @@ mod tests {
     fn commands_that_need_a_session_are_hidden_without_one() {
         assert_eq!(
             names("", false),
-            ["config", "connect", "exit", "help", "model", "sessions"]
+            [
+                "config",
+                "connect",
+                "exit",
+                "help",
+                "keybindings",
+                "model",
+                "sessions"
+            ]
         );
     }
 

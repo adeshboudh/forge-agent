@@ -85,10 +85,22 @@ pub fn parse_ram(meminfo: &str) -> Option<Ram> {
     })
 }
 
-/// "6.1/15.6G": gigabytes, one decimal, because the bar is a glance.
+/// "6.1/15.6G": gigabytes, one decimal, because the bar is a glance. The used
+/// figure is padded to the width of the total, so it is the same length from
+/// 0.0 to the total and the text beside it never moves.
 pub fn format_ram(ram: Ram) -> String {
     let gb = |kb: u64| kb as f64 / 1024.0 / 1024.0;
-    format!("{:.1}/{:.1}G", gb(ram.used_kb), gb(ram.total_kb))
+    let total = format!("{:.1}", gb(ram.total_kb));
+    format!("{:>w$.1}/{total}G", gb(ram.used_kb), w = total.len())
+}
+
+/// "  7%", " 42%", "100%": always four cells, so a one-digit reading does not
+/// pull the figures next to it over. No reading is "  --".
+pub fn format_cpu(percent: Option<u8>) -> String {
+    match percent {
+        Some(p) => format!("{:>4}", format!("{p}%")),
+        None => "  --".to_owned(),
+    }
 }
 
 /// How many CPU readings the footer's sparkline remembers.
@@ -228,6 +240,23 @@ mod tests {
     }
 
     #[test]
+    fn cpu_and_ram_keep_one_width_from_the_smallest_reading_to_the_largest() {
+        let widths: Vec<usize> = [Some(0), Some(7), Some(42), Some(100), None]
+            .into_iter()
+            .map(|p| format_cpu(p).chars().count())
+            .collect();
+        assert!(widths.iter().all(|w| *w == 4), "{widths:?}");
+        assert_eq!(format_cpu(Some(7)), "  7%");
+        let at = |used_gb: f64| {
+            format_ram(Ram {
+                used_kb: (used_gb * 1024.0 * 1024.0) as u64,
+                total_kb: (15.3 * 1024.0 * 1024.0) as u64,
+            })
+        };
+        assert_eq!(at(9.9).len(), at(10.1).len(), "{} {}", at(9.9), at(10.1));
+    }
+
+    #[test]
     fn ram_in_use_is_total_minus_available() {
         let meminfo = "MemTotal:       16000000 kB\nMemFree:          100000 kB\nMemAvailable:   10000000 kB\n";
         let ram = parse_ram(meminfo).unwrap();
@@ -238,7 +267,7 @@ mod tests {
                 total_kb: 16_000_000
             }
         );
-        assert_eq!(format_ram(ram), "5.7/15.3G");
+        assert_eq!(format_ram(ram), " 5.7/15.3G");
     }
 
     /// The fixtures above are what I believe `/proc` looks like; this is the

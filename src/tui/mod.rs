@@ -22,8 +22,11 @@ mod changes;
 mod commands;
 mod config;
 mod draft;
+mod graphics;
+mod keymap;
 mod metrics;
 mod status;
+mod subagents;
 mod watch;
 mod workspace;
 
@@ -31,13 +34,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use forge::security::permissions::PermissionMode;
 use forge::session::control::{Reply, Request, ask, send};
 use forge::session::state::session_state;
 use ratatui::DefaultTerminal;
 use ratatui::Frame;
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::{Alignment, Constraint, Layout, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
@@ -93,12 +97,22 @@ pub fn run(
     } else if let Some(prompt) = prompt {
         app.start(prompt).map_err(io::Error::other)?;
     }
+    app.graphics = graphics::detect(|name| std::env::var(name).ok());
     let mut terminal = ratatui::init();
     // Without this a pasted line break arrives as an Enter keypress and sends
     // the message half-pasted. With it the terminal wraps a paste in markers
     // and it comes as one `Event::Paste`.
     let _ = ratatui::crossterm::execute!(io::stdout(), EnableBracketedPaste);
+    // Clicks. While this is on the terminal's own text selection needs Shift
+    // held, which is the price of a clickable button; and the wheel, which a
+    // terminal in the alternate screen turns into arrow keys, arrives here as
+    // events instead (see `on_mouse`).
+    let _ = ratatui::crossterm::execute!(io::stdout(), EnableMouseCapture);
     let result = event_loop(&mut terminal, &mut app);
+    // Take the picture down before the screen is given back.
+    app.logo_want.set(None);
+    let _ = app.sync_graphics(terminal.backend_mut());
+    let _ = ratatui::crossterm::execute!(io::stdout(), DisableMouseCapture);
     let _ = ratatui::crossterm::execute!(io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     result.map(|()| app.last)
@@ -139,6 +153,23 @@ struct App {
     /// `CHORD_WINDOW` is the real one; the first only warns.
     quit_armed: Option<Instant>,
     kill_armed: Option<Instant>,
+    /// How far the person moved the side panel from its default width. Shared
+    /// by the start screen and the screen a run opens.
+    side_delta: i16,
+    /// The sub-agents screen, drawn over the session while it is open.
+    subs: Option<subagents::Subs>,
+    /// Which key does what, and what was wrong with `keybindings.json`.
+    keys: keymap::Keymap,
+    key_problems: Vec<String>,
+    /// The permission mode a new session, or a resumed one, starts in.
+    mode: PermissionMode,
+    /// The picture protocol this terminal speaks, if any. Found in `run`, so a
+    /// test's screen is always the character version.
+    graphics: Option<graphics::Protocol>,
+    /// Where the logo image should be after this frame, set while drawing...
+    logo_want: std::cell::Cell<Option<Rect>>,
+    /// ...and where the terminal has it now.
+    logo_shown: Option<Rect>,
     /// Branch and directory for the start screen's header, read on the
     /// refresh timer. `None` when turned off in /config.
     start_place: Option<workspace::Place>,
@@ -161,6 +192,12 @@ struct App {
 
 enum Overlay {
     Help,
+    /// Every key with what it does, built from the keymap when opened.
+    Keybindings {
+        rows: Vec<(String, String)>,
+        problems: Vec<String>,
+        file: String,
+    },
     /// (id, one line about it); Enter opens the highlighted one.
     Sessions {
         items: Vec<(String, String)>,
@@ -174,13 +211,29 @@ enum Overlay {
 
 impl App {
     fn new(sessions: &Path, runtime: Handle, worker_args: Vec<String>) -> Self {
+        let (keys, key_problems) = keymap::Keymap::load(sessions.parent().unwrap_or(sessions));
+        // The mode forge was started with is in the arguments it passes on.
+        let mode = worker_args
+            .windows(2)
+            .find(|w| w[0] == "--mode")
+            .and_then(|w| PermissionMode::from_label(&w[1]))
+            .unwrap_or_default();
         Self {
+            mode,
+            graphics: None,
+            logo_want: std::cell::Cell::new(None),
+            logo_shown: None,
+            keys,
+            key_problems: key_problems.clone(),
             sessions: sessions.to_owned(),
             runtime: runtime.clone(),
             worker_args,
             screen: Screen::Start {
                 draft: Draft::default(),
-                notice: None,
+                // A bad keybindings.json is said once, where it is seen.
+                notice: key_problems
+                    .first()
+                    .map(|p| format!("{p} (see /keybindings)")),
             },
             last: None,
             reading: Reading::default(),
@@ -189,6 +242,8 @@ impl App {
             start_esc: None,
             quit_armed: None,
             kill_armed: None,
+            side_delta: 0,
+            subs: None,
             cwd_path: std::env::current_dir()
                 .ok()
                 .map(|d| workspace::tidy(&d, forge::platform::home_dir().as_deref()))
@@ -253,7 +308,11 @@ impl App {
 
     /// Watch an existing session.
     fn open(&mut self, id: &str) -> Result<(), String> {
-        let watch = Watch::new(&self.sessions, id).map_err(|e| e.to_string())?;
+        let mut watch = Watch::new(&self.sessions, id).map_err(|e| e.to_string())?;
+        // Another session: the old one's workers are not this one's.
+        self.subs = None;
+        watch.side_delta = self.side_delta;
+        watch.keys = self.keys.clone();
         self.last = Some(id.to_owned());
         self.screen = Screen::Watch(Box::new(watch));
         Ok(())
@@ -266,7 +325,7 @@ impl App {
     /// shows.
     fn start(&mut self, prompt: String) -> Result<(), String> {
         let id = crate::new_session_id();
-        let args = self.worker_args.clone();
+        let args = self.args_in(self.mode);
         self.runtime.block_on(crate::detach::start(
             &self.sessions,
             &id,
@@ -296,6 +355,9 @@ impl App {
             self.account_next(self.accounts.poll(*flow));
         }
         self.poll_terminals();
+        if let (Some(subs), Screen::Watch(watch)) = (&mut self.subs, &self.screen) {
+            subs.refresh(watch);
+        }
         if Instant::now() < self.next_refresh {
             return;
         }
@@ -375,30 +437,38 @@ impl App {
         }
     }
 
+    /// Bring the terminal's picture to where the last frame wanted it: nothing
+    /// when it is already there. Written after the frame, because ratatui
+    /// writes only the cells that changed and would never mention a picture.
+    fn sync_graphics(&mut self, out: &mut impl io::Write) -> io::Result<()> {
+        let want = self.logo_want.get();
+        let Some(protocol) = self.graphics else {
+            return Ok(());
+        };
+        if want == self.logo_shown {
+            return Ok(());
+        }
+        if self.logo_shown.is_some() {
+            out.write_all(&graphics::clear(protocol))?;
+        }
+        if let Some(at) = want {
+            out.write_all(&graphics::place(protocol, at.x, at.y, at.width, at.height))?;
+        }
+        self.logo_shown = want;
+        out.flush()
+    }
+
     fn draw(&self, frame: &mut Frame) {
+        self.logo_want.set(None);
         let [body, bar] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
         let found = self.popup();
         let popup = found.as_deref().map(|f| (f, self.cmd_sel));
-        let keys: &[(&str, &str)] = match &self.screen {
+        let keys: Vec<(String, &str)> = match &self.screen {
             Screen::Start { draft, notice } => {
                 self.draw_start(frame, body, draft, notice.as_deref(), popup);
-                if popup.is_some() {
-                    &[
-                        ("↑↓", "pick"),
-                        ("Tab", "complete"),
-                        ("Enter", "run"),
-                        ("Esc", "close"),
-                    ]
-                } else {
-                    &[
-                        ("Enter", "start"),
-                        ("/", "commands"),
-                        ("Esc Esc", "clear"),
-                        ("Ctrl+C ×2", "quit"),
-                        ("Ctrl+K ×2", "kill"),
-                    ]
-                }
+                // The shortcuts are behind /keybindings, not on the screen.
+                Vec::new()
             }
             Screen::Watch(watch) => {
                 let look = watch::Look {
@@ -407,76 +477,27 @@ impl App {
                     // About 12 frames a second: fast enough to read as motion.
                     tick: (self.started.elapsed().as_millis() / 80) as u64,
                 };
-                watch::draw(frame, body, watch, &look, popup);
-                if popup.is_some() {
-                    &[
-                        ("↑↓", "pick"),
-                        ("Tab", "complete"),
-                        ("Enter", "run"),
-                        ("Esc", "close"),
-                    ]
-                } else if watch.typing_to_terminal() {
-                    &[
-                        ("Enter", "send line"),
-                        ("Ctrl-C", "interrupt"),
-                        ("Esc", "stop typing"),
-                        ("F4", "cancel session"),
-                    ]
-                } else if watch.has_question() {
-                    &[
-                        ("Enter", "allow"),
-                        ("Esc", "deny"),
-                        ("Alt ↑↓", "pick file"),
-                        ("F4", "cancel run"),
-                        ("Ctrl+C ×2", "quit"),
-                        ("Ctrl+K ×2", "kill"),
-                    ]
-                } else if watch.has_terminals() {
-                    &[
-                        ("Enter", "send"),
-                        ("Tab", "next pty"),
-                        ("F2", "zoom pty"),
-                        ("F3", "type to pty"),
-                        ("Esc", "interrupt"),
-                        ("Ctrl+C ×2", "quit"),
-                        ("Ctrl+K ×2", "kill"),
-                    ]
-                } else if watch.diff_open() {
-                    &[
-                        ("Enter", "send"),
-                        ("Alt ↑↓", "pick file"),
-                        ("Alt [ ]", "hunk"),
-                        ("Alt ←→", "panel width"),
-                        ("PgUp PgDn", "scroll diff"),
-                        ("Esc", "close diff"),
-                        ("Ctrl+C ×2", "quit"),
-                        ("Ctrl+K ×2", "kill"),
-                    ]
-                } else if watch.has_changes() {
-                    &[
-                        ("Enter", "send"),
-                        ("↑↓", "scroll"),
-                        ("Alt ↑↓", "show diff"),
-                        ("Esc", "interrupt"),
-                        ("Ctrl+C ×2", "quit"),
-                        ("Ctrl+K ×2", "kill"),
+                match &self.subs {
+                    Some(subs) => subs.draw(frame, body, look.tick),
+                    None => watch::draw(frame, body, watch, &look, popup),
+                }
+                if watch.typing_to_terminal() {
+                    vec![
+                        ("Enter".to_owned(), "send line"),
+                        (self.keys.label(keymap::Bind::Quit), "leave"),
+                        (self.keys.label(keymap::Bind::Interrupt), "stop typing"),
+                        (self.keys.label(keymap::Bind::Cancel), "cancel session"),
                     ]
                 } else {
-                    &[
-                        ("Enter", "send"),
-                        ("↑↓", "scroll"),
-                        ("Esc", "interrupt"),
-                        ("Esc Esc", "clear"),
-                        ("Ctrl+C ×2", "quit"),
-                        ("Ctrl+K ×2", "kill"),
-                    ]
+                    Vec::new()
                 }
             }
         };
+        let keys: Vec<(&str, &str)> = keys.iter().map(|(k, w)| (k.as_str(), *w)).collect();
         status::draw(
             frame,
             bar,
-            keys,
+            &keys,
             Some(status::Telemetry {
                 reading: &self.reading,
                 history: &self.cpu_history,
@@ -521,54 +542,40 @@ impl App {
     ///
     /// NAIVE: one row, scrolled sideways, as before. The mock's box grows with
     /// the text; that needs wrapping, a taller layout and up/down keys.
+    /// The input box, built like the working screen's (`watch::draw_input`):
+    /// a raised block, a `› ` prompt, and a line of status on the top edge at
+    /// the right. Here there is no run yet, so the status is "ready".
     fn draw_prompt(&self, frame: &mut Frame, area: Rect, draft: &Draft) {
-        let amber = Color::Rgb(0xf0, 0xa0, 0x4b);
         let dim = Style::new().fg(Color::Rgb(0x9a, 0x8e, 0x80));
-        let ink = Color::Rgb(0xe8, 0xe0, 0xd4);
-        let block = Block::bordered()
-            .style(Style::new().bg(watch::RAISED))
-            .border_style(Style::new().fg(amber));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        let (head, line) = if inner.height >= 2 {
-            (
-                Some(Rect { height: 1, ..inner }),
-                Rect {
-                    y: inner.y + 1,
-                    height: inner.height - 1,
-                    ..inner
-                },
-            )
-        } else {
-            (None, inner)
-        };
-        if let Some(head) = head {
-            let bar = Style::new().bg(Color::Rgb(0x24, 0x1f, 0x1b));
+        let surface = Style::new().bg(watch::RAISED);
+        let mut status = vec![
+            Span::styled("● ", Style::new().fg(Color::Rgb(0x8f, 0xbf, 0x7f))),
+            Span::styled("ready", dim),
+            Span::styled(" · new session", dim),
+        ];
+        if !draft.is_empty() {
             let (count, lines) = draft.size();
-            let size = if lines > 1 {
-                format!("{count} chars · {lines} lines ")
-            } else {
-                format!("{count} chars ")
-            };
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(" session: ", dim),
-                    Span::styled("new", Style::new().fg(ink)),
-                ]))
-                .style(bar),
-                head,
-            );
-            frame.render_widget(
-                Paragraph::new(Span::styled(size, dim)).alignment(Alignment::Right),
-                head,
-            );
+            status.push(Span::styled(
+                if lines > 1 {
+                    format!(" · {count} chars · {lines} lines")
+                } else {
+                    format!(" · {count} chars")
+                },
+                dim,
+            ));
         }
-        let base = Style::new().bg(watch::RAISED);
+        status.push(Span::raw(" "));
+        status.insert(0, Span::raw(" "));
+        let block = Block::bordered()
+            .title(Line::from(status).right_aligned())
+            .style(surface)
+            .border_style(Style::new().fg(watch::mode_color(self.mode.label())));
+        let inner = block.inner(area);
         let mut rows = draft.lines(
-            (line.width as usize).saturating_sub(3),
+            (inner.width as usize).saturating_sub(2),
             INPUT_ROWS,
-            base,
-            Span::styled(" › ", base.fg(amber)),
+            surface,
+            Span::styled("› ", surface.fg(Color::Rgb(0xf0, 0xa0, 0x4b))),
         );
         if draft.is_empty()
             && let Some(first) = rows.first_mut()
@@ -580,7 +587,7 @@ impl App {
                     .bg(watch::RAISED),
             ));
         }
-        frame.render_widget(Paragraph::new(rows), line);
+        frame.render_widget(Paragraph::new(rows).block(block), area);
     }
 
     /// The first screen: a title, one input line, and the machine's load on
@@ -603,7 +610,8 @@ impl App {
         } else {
             area
         };
-        let side_w = if area.width >= 100 { 38 } else { 0 };
+        // The same width the working screen gives its sidebar at rest.
+        let side_w = watch::resting_sidebar(area.width, self.side_delta);
         // No sidebar to hold the figures: one line above the box, as on the
         // watch screen, so the start screen is never without them.
         let area = if side_w == 0 && area.height >= 8 {
@@ -630,20 +638,22 @@ impl App {
         // bottom. NAIVE: this is still its own screen with no session behind
         // it; the first message starts one and the watch screen takes over.
         let hint_h = 1;
-        // The box grows with what is typed, up to INPUT_ROWS, and has its
-        // header line only where there is room for one.
-        let tall = main.height >= 14;
-        let typed = if tall {
-            draft.height((main.width as usize).saturating_sub(5), INPUT_ROWS)
-        } else {
-            1
-        } as u16;
-        let input_h =
-            (typed + if tall { 3 } else { 2 }).min(main.height.saturating_sub(hint_h + 4).max(3));
-        let [top, _, input, hint] = Layout::vertical([
-            Constraint::Length(5.min(main.height.saturating_sub(input_h + hint_h))),
+        // The box grows with what is typed, up to INPUT_ROWS, as the working
+        // screen's does.
+        let typed = draft.height((main.width as usize).saturating_sub(4), INPUT_ROWS) as u16;
+        let input_h = (typed + 2).min(main.height.saturating_sub(hint_h + 4).max(3));
+        // A picture wants more room than the four-row glyph: twice the size,
+        // 16 by 8 cells (a cell is about twice as tall as it is wide, so that
+        // is a square). It asks for its height whether or not an overlay is
+        // open, so the text does not jump when one opens.
+        let room = main.height.saturating_sub(input_h + hint_h + 1);
+        let big = self.graphics.is_some() && room >= graphics::LOGO_ROWS;
+        let want_top = if big { graphics::LOGO_ROWS } else { 5 };
+        let [top, _, input, mode_row, hint] = Layout::vertical([
+            Constraint::Length(want_top.min(room)),
             Constraint::Fill(1),
             Constraint::Length(input_h),
+            Constraint::Length(1),
             Constraint::Length(hint_h),
         ])
         .areas(main);
@@ -657,19 +667,34 @@ impl App {
             let rows = forge::brand::glyph();
             let spark = Style::new().fg(Color::Rgb(0xff, 0xb3, 0x47));
             let anvil = Style::new().fg(amber);
+            let art_w = if big { graphics::LOGO_COLS + 2 } else { 9 };
             let [art, text] =
-                Layout::horizontal([Constraint::Length(9), Constraint::Min(0)]).areas(top);
-            let lines: Vec<Line> = rows
-                .iter()
-                .enumerate()
-                .map(|(i, r)| Line::styled(format!(" {r}"), if i == 0 { spark } else { anvil }))
-                .collect();
-            frame.render_widget(Paragraph::new(lines), art);
+                Layout::horizontal([Constraint::Length(art_w), Constraint::Min(0)]).areas(top);
+            // With a terminal that can draw a picture, the cells stay empty and
+            // the picture goes over them (after the frame: `sync_graphics`).
+            // Not under an overlay: it would show through the cleared cells.
+            if big && self.overlay.is_none() {
+                self.logo_want.set(Some(Rect {
+                    x: art.x + 1,
+                    width: graphics::LOGO_COLS,
+                    height: graphics::LOGO_ROWS,
+                    ..art
+                }));
+            } else {
+                let lines: Vec<Line> = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| Line::styled(format!(" {r}"), if i == 0 { spark } else { anvil }))
+                    .collect();
+                frame.render_widget(Paragraph::new(lines), art);
+            }
             // One row lower than the logo's top: the spark sits alone above
             // them, and the three lines read beside the anvil.
+            // With the big picture, in the middle of its height instead.
+            let drop = if big { 3 } else { 1 };
             let text = Rect {
-                y: text.y + 1,
-                height: text.height.saturating_sub(1),
+                y: text.y + drop,
+                height: text.height.saturating_sub(drop),
                 ..text
             };
             frame.render_widget(
@@ -688,6 +713,13 @@ impl App {
             );
         }
         self.draw_prompt(frame, centred(input), draft);
+        frame.render_widget(
+            Paragraph::new(watch::mode_line(
+                self.mode.label(),
+                &self.keys.label(keymap::Bind::Mode),
+            )),
+            centred(mode_row),
+        );
         if let Some((found, selected)) = popup {
             commands::draw_popup(frame, main, centred(input), found, selected);
         }
@@ -701,14 +733,6 @@ impl App {
             );
         }
         if side_w > 0 {
-            let cpu = self
-                .reading
-                .cpu_percent
-                .map_or("--".to_owned(), |p| format!("{p}%"));
-            let ram = self
-                .reading
-                .ram
-                .map_or("--".to_owned(), metrics::format_ram);
             frame.render_widget(
                 Paragraph::new(vec![
                     Line::from(vec![
@@ -718,12 +742,6 @@ impl App {
                     // Nothing has run: there is no context in use and nothing spent.
                     Line::from(vec![Span::styled("ctx ", dim), Span::raw("--")]),
                     Line::from(vec![Span::styled("cost ", dim), Span::raw("$0.0000")]),
-                    Line::from(vec![
-                        Span::styled("cpu ", dim),
-                        Span::raw(cpu),
-                        Span::styled(" · ram ", dim),
-                        Span::raw(ram),
-                    ]),
                 ])
                 .block(
                     Block::new()
@@ -733,6 +751,41 @@ impl App {
                 ),
                 side,
             );
+        }
+    }
+
+    /// The arguments for a worker, with this mode in place of the one forge
+    /// was started with.
+    fn args_in(&self, mode: PermissionMode) -> Vec<String> {
+        let mut args = self.worker_args.clone();
+        match args.iter().position(|a| a == "--mode") {
+            Some(at) if at + 1 < args.len() => args[at + 1] = mode.label().to_owned(),
+            _ => args.extend(["--mode".to_owned(), mode.label().to_owned()]),
+        }
+        args
+    }
+
+    /// Switch mode: now for a session that is running, else for the next run.
+    /// Never to or from sandbox (see `PermissionMode::next`).
+    fn set_mode(&mut self, label: &str) {
+        let Some(mode) = PermissionMode::from_label(label) else {
+            return;
+        };
+        match &mut self.screen {
+            Screen::Start { .. } => self.mode = mode,
+            Screen::Watch(watch) => {
+                let running = !watch.over();
+                watch.show_mode(label);
+                self.mode = mode;
+                if running {
+                    let result = self.send(Request::SetMode {
+                        mode: label.to_owned(),
+                    });
+                    if let Err(error) = result {
+                        self.note(Err(error));
+                    }
+                }
+            }
         }
     }
 
@@ -750,25 +803,27 @@ impl App {
     /// takes the warning back. Not while an account form is open: there Ctrl-C
     /// means "cancel this form" and the form handles it.
     fn on_key(&mut self, key: KeyEvent, screen: Size) -> Flow {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let in_form = matches!(self.overlay, Some(Overlay::Account(_)));
         let chord = |armed: &mut Option<Instant>| {
             let again = armed.is_some_and(|at| at.elapsed() < CHORD_WINDOW);
             *armed = (!again).then(Instant::now);
             again
         };
-        if ctrl && !in_form && key.code == KeyCode::Char('c') {
+        if !in_form && self.keys.is(keymap::Bind::Quit, &key) {
             self.kill_armed = None;
             if chord(&mut self.quit_armed) {
                 return Flow::Quit;
             }
             self.notify_with(
-                "Ctrl+C again to quit · the agent keeps running".into(),
+                format!(
+                    "{} again to quit · the agent keeps running",
+                    self.keys.label(keymap::Bind::Quit)
+                ),
                 Level::Info,
             );
             return Flow::Continue;
         }
-        if ctrl && !in_form && key.code == KeyCode::Char('k') {
+        if !in_form && self.keys.is(keymap::Bind::Kill, &key) {
             self.quit_armed = None;
             if chord(&mut self.kill_armed) {
                 // Nothing to stop on the start screen, or when it already
@@ -780,7 +835,13 @@ impl App {
                 }
                 return Flow::Quit;
             }
-            self.notify_with("Ctrl+K again to stop the agent and quit".into(), Level::Bad);
+            self.notify_with(
+                format!(
+                    "{} again to stop the agent and quit",
+                    self.keys.label(keymap::Bind::Kill)
+                ),
+                Level::Bad,
+            );
             return Flow::Continue;
         }
         self.disarm();
@@ -801,9 +862,16 @@ impl App {
         if self.overlay.is_some() {
             return self.on_overlay_key(key);
         }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // The sub-agents screen takes the keys while it is open: select a
+        // worker, or leave. Ctrl+C and Ctrl+K were handled before this.
+        if let Some(subs) = &mut self.subs {
+            if matches!(subs.on_key(key), subagents::Next::Close) {
+                self.subs = None;
+            }
+            return Flow::Continue;
+        }
         // Ctrl+P is opencode's palette key; here it just types the slash.
-        if ctrl && key.code == KeyCode::Char('p') && self.draft().is_empty() {
+        if self.keys.is(keymap::Bind::Palette, &key) && self.draft().is_empty() {
             self.set_draft("/".into());
             self.cmd_sel = 0;
             return Flow::Continue;
@@ -849,6 +917,38 @@ impl App {
         self.on_screen_key(key, screen)
     }
 
+    /// A click on a button, or the wheel over the transcript. Only the left
+    /// button, and only while nothing is covering the screen.
+    fn on_mouse(&mut self, mouse: MouseEvent) {
+        if self.overlay.is_some() {
+            return;
+        }
+        let (column, row) = (mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(subs) = &self.subs {
+                    if matches!(subs.on_click(column, row), subagents::Next::Close) {
+                        self.subs = None;
+                    }
+                } else if let Screen::Watch(watch) = &self.screen
+                    && let Some(r) = watch.button.get()
+                    && column >= r.x
+                    && column < r.x + r.width
+                    && row >= r.y
+                    && row < r.y + r.height
+                {
+                    self.subs = Some(subagents::Subs::open(&self.sessions, watch));
+                }
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if self.subs.is_none() => {
+                if let Screen::Watch(watch) = &mut self.screen {
+                    let _ = watch.scroll_wheel(mouse.kind == MouseEventKind::ScrollUp);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// A paste, delivered whole. Never a command and never an Enter: a line
     /// break inside it is part of the text.
     fn on_paste(&mut self, text: &str) {
@@ -882,11 +982,17 @@ impl App {
 
     fn on_screen_key(&mut self, key: KeyEvent, screen: Size) -> Flow {
         let action = match &mut self.screen {
-            Screen::Start { .. } => return self.on_start_key(key),
+            Screen::Start { .. } => return self.on_start_key(key, screen),
             Screen::Watch(watch) => watch.on_key(key, screen),
         };
         match action {
             Action::None => {}
+            Action::SetMode { mode } => self.set_mode(&mode),
+            Action::OpenSubagents => {
+                if let Screen::Watch(watch) = &self.screen {
+                    self.subs = Some(subagents::Subs::open(&self.sessions, watch));
+                }
+            }
             // With no list to go back to, leaving the watch pane leaves forge.
             // The session keeps running.
             Action::Back => return Flow::Quit,
@@ -944,6 +1050,33 @@ impl App {
         match cmd {
             Cmd::Exit => return Flow::Quit,
             Cmd::Help => self.overlay = Some(Overlay::Help),
+            Cmd::Keybindings => {
+                // The configurable keys come from the keymap; the plain ones
+                // (typing, Enter, scrolling) are fixed and listed after them.
+                let mut rows: Vec<(String, String)> = self
+                    .keys
+                    .rows()
+                    .into_iter()
+                    .map(|(k, what)| (k, what.to_owned()))
+                    .collect();
+                for (k, what) in [
+                    ("Enter", "send; with a question open, allow"),
+                    (
+                        "↑ ↓",
+                        "earlier / later message; ↓ again selects the sub-agents button, Enter opens it",
+                    ),
+                    ("PgUp PgDn Home End", "scroll the transcript"),
+                    ("//", "start a message with a slash"),
+                    ("↑ ↓ · Esc", "on /subagents: pick a worker · back"),
+                ] {
+                    rows.push((k.to_owned(), what.to_owned()));
+                }
+                self.overlay = Some(Overlay::Keybindings {
+                    rows,
+                    problems: self.key_problems.clone(),
+                    file: self.accounts.dir.join(keymap::FILE).display().to_string(),
+                });
+            }
             Cmd::Config => {
                 self.overlay = Some(Overlay::Config(Box::new(config::Config::open(
                     &config::search_dirs(),
@@ -959,10 +1092,16 @@ impl App {
                 Err(why) => self.notify(why),
             },
             Cmd::New => {
+                self.subs = None;
                 self.screen = Screen::Start {
                     draft: Draft::default(),
                     notice: None,
                 };
+            }
+            Cmd::Subagents => {
+                if let Screen::Watch(watch) = &self.screen {
+                    self.subs = Some(subagents::Subs::open(&self.sessions, watch));
+                }
             }
             Cmd::Cancel => {
                 let result = self.send(Request::Cancel);
@@ -1052,37 +1191,54 @@ impl App {
         Flow::Continue
     }
 
-    fn on_start_key(&mut self, key: KeyEvent) -> Flow {
+    fn on_start_key(&mut self, key: KeyEvent, screen: Size) -> Flow {
         // Esc on this screen has nothing to interrupt, so it is only half of a
         // double-Esc, which clears the line. Leaving is Ctrl-C.
-        let double = key.code == KeyCode::Esc
+        let interrupt = self.keys.is(keymap::Bind::Interrupt, &key);
+        let double = interrupt
             && self
                 .start_esc
                 .is_some_and(|before| before.elapsed() < watch::DOUBLE_ESC);
-        if key.code == KeyCode::Esc {
+        if interrupt {
             self.start_esc = Some(Instant::now());
         }
+        for (bind, columns) in [
+            (keymap::Bind::Wider, watch::SIDEBAR_STEP),
+            (keymap::Bind::Narrower, -watch::SIDEBAR_STEP),
+        ] {
+            if self.keys.is(bind, &key) {
+                self.side_delta = watch::resized_sidebar(screen.width, self.side_delta, columns);
+                return Flow::Continue;
+            }
+        }
+        if self.keys.is(keymap::Bind::Mode, &key) {
+            let next = self.mode.next().label();
+            self.set_mode(next);
+            return Flow::Continue;
+        }
+        let newline = self.keys.is(keymap::Bind::Newline, &key);
+        let clear = self.keys.is(keymap::Bind::Clear, &key);
         let Screen::Start { draft, notice } = &mut self.screen else {
             return Flow::Continue;
         };
         match key.code {
-            KeyCode::Esc if double => {
+            _ if interrupt && double => {
                 draft.clear();
-                // Used up: a third Esc is the first of the next pair.
+                // Used up: a third press is the first of the next pair.
                 self.start_esc = None;
             }
-            KeyCode::Esc => {}
+            _ if interrupt => {}
+            _ if clear => draft.clear(),
             // A line break in the message, not a send (see `Watch::on_key`).
-            KeyCode::Enter
+            _ if newline => {
+                draft.newline();
+            }
+            // A Ctrl or Alt chord is a command, never text, even one that is
+            // bound to nothing (Ctrl+C after it was rebound).
+            KeyCode::Char(_)
                 if key
                     .modifiers
-                    .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
-            {
-                draft.newline();
-            }
-            KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                draft.newline();
-            }
+                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) => {}
             KeyCode::Char(c) => draft.push(c),
             KeyCode::Backspace => {
                 draft.pop();
@@ -1137,7 +1293,12 @@ impl App {
         // It must be started from the session's own directory: the worker
         // refuses otherwise, and its reason shows in the notice.
         if watch.over() {
-            let mut args = self.worker_args.clone();
+            // The mode the log last named, which a key may have changed since.
+            let mode = watch
+                .mode()
+                .and_then(PermissionMode::from_label)
+                .unwrap_or(self.mode);
+            let mut args = self.args_in(mode);
             args.extend(["--resume".into(), watch.id.clone()]);
             return self.runtime.block_on(crate::detach::start(
                 &self.sessions,
@@ -1198,7 +1359,7 @@ fn draw_overlay(frame: &mut Frame, area: Rect, overlay: &Overlay, accounts: &acc
         Overlay::Account(flow) => accounts::view(flow, accounts),
         Overlay::Config(config) => config.view(),
         Overlay::Help => {
-            let mut lines: Vec<Line> = commands::ALL
+            let lines: Vec<Line> = commands::ALL
                 .iter()
                 .map(|c| {
                     Line::from(vec![
@@ -1207,28 +1368,44 @@ fn draw_overlay(frame: &mut Frame, area: Rect, overlay: &Overlay, accounts: &acc
                     ])
                 })
                 .collect();
+            (
+                " help · /keybindings lists the shortcuts · any key closes ".to_owned(),
+                lines,
+                None,
+            )
+        }
+        Overlay::Keybindings {
+            rows,
+            problems,
+            file,
+        } => {
+            let width = rows
+                .iter()
+                .map(|(k, _)| k.chars().count())
+                .max()
+                .unwrap_or(0)
+                + 2;
+            let mut lines: Vec<Line> = rows
+                .iter()
+                .map(|(k, what)| {
+                    Line::from(vec![
+                        Span::styled(format!("{k:<width$}"), Style::new().fg(amber)),
+                        Span::styled(what.clone(), dim),
+                    ])
+                })
+                .collect();
             lines.push(Line::raw(""));
-            for (k, what) in [
-                ("Enter", "send; with a question open, allow"),
-                (
-                    "Esc",
-                    "stop: deny a question, close the diff, or interrupt the run",
-                ),
-                ("Esc Esc", "clear what you typed"),
-                ("Ctrl-C Ctrl-C", "quit (the agent keeps running)"),
-                ("Ctrl-K Ctrl-K", "stop the agent and quit"),
-                ("Ctrl-P", "open the command list"),
-                ("Alt ↑↓", "pick a changed file, Alt [ ] its hunks"),
-                ("Alt ←→", "make the side panel wider / narrower"),
-                ("F4", "cancel the run (same as Esc)"),
-                ("//", "start a message with a slash"),
-            ] {
-                lines.push(Line::from(vec![
-                    Span::styled(format!("{k:<10}"), Style::new().fg(amber)),
-                    Span::styled(what, dim),
-                ]));
+            lines.push(Line::styled(
+                format!("Change them in {file} (read at start; restart to apply)"),
+                dim,
+            ));
+            for problem in problems {
+                lines.push(Line::styled(
+                    crate::render::one_line(problem, 200),
+                    Style::new().fg(Color::Rgb(0xe0, 0x6c, 0x5a)),
+                ));
             }
-            (" help · any key closes ".to_owned(), lines, None)
+            (" keybindings · any key closes ".to_owned(), lines, None)
         }
         Overlay::Sessions { items, sel } => (
             " sessions · ↑↓ pick · Enter open · Esc close ".to_owned(),
@@ -1278,6 +1455,7 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
     loop {
         app.tick();
         terminal.draw(|frame| app.draw(frame))?;
+        app.sync_graphics(terminal.backend_mut())?;
         // Wakes on a key, a resize, or when something is due.
         if event::poll(app.wait())? {
             match event::read()? {
@@ -1288,6 +1466,9 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                     return Ok(());
                 }
                 Event::Paste(text) => app.on_paste(&text),
+                Event::Mouse(mouse) => app.on_mouse(mouse),
+                // A resize clears the screen, and with it perhaps the picture.
+                Event::Resize(..) => app.logo_shown = None,
                 _ => {}
             }
         }
@@ -1442,6 +1623,11 @@ mod tests {
                 );
             }
             assert!(shown.contains("what should the agent do?"), "{shown}");
+            // The load is in the footer (and the narrow strip), never in the sidebar.
+            assert!(
+                !shown.lines().any(|l| l.contains('│') && l.contains("cpu")),
+                "{shown}"
+            );
         }
     }
 
@@ -1508,12 +1694,18 @@ mod tests {
         let rt = runtime();
         let mut app = fresh_with_model(dir.path(), &rt, Some("m"));
         let shown = render_at(&app, 120, 30);
-        assert!(shown.contains("session: new"), "{shown}");
+        // The status is on the box's top edge, at the right, like the working
+        // screen's; there is no header row inside the box.
+        let edge = shown
+            .lines()
+            .find(|l| l.contains("ready · new session"))
+            .unwrap();
+        assert!(edge.contains('┌') && edge.contains('┐'), "{edge}");
+        assert!(edge.find("ready").unwrap() > edge.len() / 2, "{edge}");
         assert!(
             !shown.contains("cwd:"),
             "the header has the directory: {shown}"
         );
-        assert!(shown.contains("0 chars"), "{shown}");
         // Empty or not, the cursor is a lit cell right after the text.
         let cursor = Some(Color::Rgb(0xe8, 0xe0, 0xd4));
         assert_eq!(cell_after(&app, 120, 30, "› "), cursor);
@@ -1524,12 +1716,9 @@ mod tests {
             "{shown}"
         );
         assert_eq!(cell_after(&app, 120, 30, "› fix --qx now"), cursor);
-        // Too short for the header line: the box shrinks, the prompt stays.
+        // A short screen keeps the prompt.
         let tiny = render_at(&app, 120, 12);
-        assert!(
-            !tiny.contains("session: new") && tiny.contains("› fix --qx now"),
-            "{tiny}"
-        );
+        assert!(tiny.contains("› fix --qx now"), "{tiny}");
     }
 
     #[test]
@@ -1720,7 +1909,11 @@ mod tests {
         // Typed text replaces the placeholder.
         assert!(!shown.contains("what should the agent do?"), "{shown}");
         assert!(shown.contains("› fix i"), "{shown}");
-        assert!(shown.contains(" Enter  start"));
+        assert!(!shown.contains("/keys"), "{shown}");
+        assert!(
+            !shown.contains("Ctrl+C ×2"),
+            "no key list in the footer: {shown}"
+        );
     }
 
     #[test]
@@ -2101,6 +2294,275 @@ mod tests {
             "the first warns"
         );
         assert_eq!(app.on_key(ctrl_c, SCREEN), Flow::Quit);
+    }
+
+    #[test]
+    fn the_start_screen_resizes_its_panel_with_alt_shift_brackets_and_never_types_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let mut app = fresh_with_model(dir.path(), &rt, Some("m"));
+        let width = |app: &App| watch::resting_sidebar(160, app.side_delta);
+        let start = width(&app);
+        let key = |code, mods| KeyEvent::new(code, mods);
+        let both = KeyModifiers::ALT | KeyModifiers::SHIFT;
+        let screen = Size {
+            width: 160,
+            height: 40,
+        };
+        app.on_key(key(KeyCode::Char('{'), KeyModifiers::ALT), screen);
+        assert_eq!(width(&app), start + 4);
+        app.on_key(key(KeyCode::Char(']'), both), screen);
+        assert_eq!(width(&app), start);
+        app.on_key(key(KeyCode::Right, KeyModifiers::ALT), screen);
+        assert_eq!(width(&app), start - 4);
+        assert!(app.draft().is_empty(), "no chord reaches the input box");
+        // Any other Alt chord is not text either.
+        app.on_key(key(KeyCode::Char('x'), KeyModifiers::ALT), screen);
+        assert!(app.draft().is_empty());
+    }
+
+    #[test]
+    fn keybindings_lists_the_shortcuts_and_help_lists_only_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let mut app = fresh_with_model(dir.path(), &rt, Some("m"));
+        app.run_command(Cmd::Keybindings);
+        let shown = render_at(&app, 120, 30);
+        for want in [
+            "Ctrl+C",
+            "Alt+Up",
+            "Alt+Left / Alt+Shift+[",
+            "Esc",
+            "keybindings.json",
+        ] {
+            assert!(shown.contains(want), "{want}: {shown}");
+        }
+        app.overlay = None;
+        app.run_command(Cmd::Help);
+        let shown = render_at(&app, 120, 30);
+        assert!(
+            shown.contains("/keybindings") && !shown.contains("Alt+Up"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn keybindings_json_rebinds_quit_and_the_old_key_stops_working() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("keybindings.json"),
+            r#"{"quit": ["Ctrl+Q"], "sidebar_wider": "Alt+W"}"#,
+        )
+        .unwrap();
+        let rt = runtime();
+        let mut app = App::new(
+            &dir.path().join("sessions"),
+            rt.handle().clone(),
+            Vec::new(),
+        );
+        let screen = Size {
+            width: 160,
+            height: 40,
+        };
+        let key = |c, m| KeyEvent::new(KeyCode::Char(c), m);
+        // Ctrl+C no longer quits, however often it is pressed.
+        for _ in 0..3 {
+            assert_eq!(
+                app.on_key(key('c', KeyModifiers::CONTROL), screen),
+                Flow::Continue
+            );
+        }
+        assert_eq!(
+            app.on_key(key('q', KeyModifiers::CONTROL), screen),
+            Flow::Continue,
+            "the first press warns"
+        );
+        assert!(
+            render_at(&app, 160, 30).contains("Ctrl+Q again to quit"),
+            "the warning names the new key"
+        );
+        assert_eq!(
+            app.on_key(key('q', KeyModifiers::CONTROL), screen),
+            Flow::Quit
+        );
+        // The width key too.
+        let before = watch::resting_sidebar(160, app.side_delta);
+        app.on_key(key('w', KeyModifiers::ALT), screen);
+        assert!(watch::resting_sidebar(160, app.side_delta) > before);
+        app.on_key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT), screen);
+        assert!(app.draft().is_empty());
+    }
+
+    #[test]
+    fn a_broken_keybindings_json_is_said_at_start_and_on_the_page() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("keybindings.json"), r#"{"flap": "F9"}"#).unwrap();
+        let rt = runtime();
+        let mut app = App::new(
+            &dir.path().join("sessions"),
+            rt.handle().clone(),
+            Vec::new(),
+        );
+        assert!(render_at(&app, 160, 30).contains("no action called"));
+        app.run_command(Cmd::Keybindings);
+        assert!(render_at(&app, 160, 30).contains("no action called"));
+    }
+
+    #[test]
+    fn shift_tab_cycles_the_mode_on_the_start_screen_and_the_next_session_gets_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let mut app = App::new(
+            &dir.path().join("sessions"),
+            rt.handle().clone(),
+            vec!["--mode".into(), "work".into(), "--model".into(), "m".into()],
+        );
+        let screen = Size {
+            width: 160,
+            height: 40,
+        };
+        let back_tab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert!(render_at(&app, 160, 30).contains("▌ work"));
+        app.on_key(back_tab, screen);
+        assert!(render_at(&app, 160, 30).contains("▌ full"));
+        app.on_key(back_tab, screen);
+        app.on_key(back_tab, screen);
+        assert_eq!(
+            app.mode,
+            PermissionMode::Work,
+            "plan, full... round to work"
+        );
+        // Only the mode is replaced; the rest of what forge was started with stays.
+        app.mode = PermissionMode::Plan;
+        assert_eq!(
+            app.args_in(app.mode),
+            ["--mode", "plan", "--model", "m"].map(String::from)
+        );
+        // Nothing was typed.
+        assert!(app.draft().is_empty());
+    }
+
+    #[test]
+    fn a_terminal_with_pictures_gets_the_logo_once_and_it_goes_when_the_start_screen_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let mut app = fresh_with_model(dir.path(), &rt, Some("m"));
+        // Characters when the terminal cannot draw pictures.
+        let plain = render_at(&app, 120, 30);
+        assert!(plain.contains("██████▙"), "{plain}");
+        assert!(app.logo_want.get().is_none());
+        app.graphics = Some(graphics::Protocol::Kitty);
+        let shown = render_at(&app, 120, 30);
+        assert!(
+            !shown.contains("██████▙") && shown.contains("forge v"),
+            "the cells are left empty for the picture: {shown}"
+        );
+        let at = app.logo_want.get().expect("a place for the logo");
+        assert_eq!((at.width, at.height), (16, 8), "twice the glyph's size");
+        // First sync draws it; the second, with nothing moved, writes nothing.
+        let mut sent = Vec::new();
+        app.sync_graphics(&mut sent).unwrap();
+        assert!(String::from_utf8_lossy(&sent).contains("a=T,f=100,i=7,c=16,r=8"));
+        let mut again = Vec::new();
+        app.sync_graphics(&mut again).unwrap();
+        assert!(again.is_empty(), "no repeat while it has not moved");
+        // A resize forgets it, so it is drawn again.
+        app.logo_shown = None;
+        let mut redraw = Vec::new();
+        app.sync_graphics(&mut redraw).unwrap();
+        assert!(!redraw.is_empty());
+        // An overlay (here /keybindings) takes it down, so it cannot show
+        // through; closing the overlay brings it back.
+        app.run_command(Cmd::Keybindings);
+        render_at(&app, 120, 30);
+        assert!(app.logo_want.get().is_none());
+        let mut gone = Vec::new();
+        app.sync_graphics(&mut gone).unwrap();
+        assert!(String::from_utf8_lossy(&gone).contains("a=d,d=i,i=7"));
+        app.overlay = None;
+        render_at(&app, 120, 30);
+        assert!(app.logo_want.get().is_some());
+    }
+
+    #[test]
+    fn a_button_on_the_mode_row_opens_the_subagents_screen_and_another_goes_back() {
+        use forge::agent::events::EventPayload;
+        use forge::session::EventLog;
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let mut app = fresh_with_model(dir.path(), &rt, Some("m"));
+        let sessions = dir.path().join("sessions");
+        {
+            let mut log = forge::session::store::JsonlSession::create(&sessions, "p1").unwrap();
+            log.append(
+                0,
+                EventPayload::RunStart {
+                    input: "task".into(),
+                    cwd: "/w".into(),
+                    provider: "fake".into(),
+                    model: "m".into(),
+                    context_window: None,
+                    mode: Some("work".into()),
+                },
+            )
+            .unwrap();
+        }
+        app.open("p1").unwrap();
+        app.tick();
+        let click = |app: &mut App, column, row| {
+            app.on_mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            });
+        };
+        // No helpers yet: no button, and a click on the header does nothing.
+        assert!(!render_at(&app, 120, 30).contains("sub-agent"));
+        click(&mut app, 30, 0);
+        assert!(app.subs.is_none());
+        // The agent starts one: the button appears.
+        {
+            let mut log = forge::session::store::JsonlSession::open(&sessions, "p1").unwrap();
+            log.append(
+                1,
+                EventPayload::SubagentStart {
+                    call_id: "c1".into(),
+                    session: "p1-sub-1".into(),
+                    profile: "explorer".into(),
+                    brief: "look".into(),
+                },
+            )
+            .unwrap();
+        }
+        app.tick();
+        let screen = render_at(&app, 120, 30);
+        assert!(screen.contains("⚒ 1 sub-agent · 1 working ▸"), "{screen}");
+        let (row, line) = screen
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains('⚒'))
+            .unwrap();
+        assert!(line.contains("▌ work"), "on the mode row: {line}");
+        let (row, column) = (
+            row as u16,
+            line.chars().position(|c| c == '⚒').unwrap() as u16,
+        );
+        // A click elsewhere on the row does nothing; on the button it opens.
+        click(&mut app, 2, row);
+        assert!(app.subs.is_none());
+        click(&mut app, column, row);
+        assert!(app.subs.is_some());
+        let screen = render_at(&app, 120, 30);
+        assert!(
+            screen.contains("SUBAGENTS (1)") && screen.contains("◂ main"),
+            "{screen}"
+        );
+        // The back button leaves; so does a click that misses it not.
+        click(&mut app, 60, 10);
+        assert!(app.subs.is_some());
+        click(&mut app, 2, 0);
+        assert!(app.subs.is_none());
     }
 
     #[test]
