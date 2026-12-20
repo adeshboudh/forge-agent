@@ -1200,14 +1200,14 @@ impl App {
                     ("Enter", "send; with a question open, allow"),
                     (
                         "↑ ↓",
-                        "earlier / later message; ↓ again selects the sub-agents button, Enter opens it",
+                        "earlier / later message; ↓ again picks the sub-agents button",
                     ),
                     ("PgUp PgDn Home End", "scroll the transcript"),
                     ("//", "start a message with a slash"),
                     ("↑ ↓ · Esc", "on /subagents: pick a worker · back"),
                     (
                         "← → · ↑ ↓ · Space · Enter · Esc",
-                        "on the agent's questions: tab · move · mark · pick or next · close",
+                        "on the questions: tab · move · mark · pick or next · close",
                     ),
                     (
                         "↑ ↓ · Enter · d · Esc",
@@ -2997,6 +2997,27 @@ mod tests {
         type_str(&mut app, "/keybindings");
         app.on_key(press(KeyCode::Enter), SCREEN);
         assert!(render(&app).contains("on /plugins"), "{}", render(&app));
+    }
+
+    /// The box is at most 100 columns; a row longer than it was cut off at the
+    /// edge, so "Enter opens it" and "close" never reached the screen.
+    #[test]
+    fn every_keybinding_row_fits_inside_the_box() {
+        let rt = runtime();
+        let mut app = App::new(Path::new("/nonexistent"), rt.handle().clone(), Vec::new());
+        type_str(&mut app, "/keybindings");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        let Some(Overlay::Keybindings { rows, .. }) = &app.overlay else {
+            panic!("keybindings did not open");
+        };
+        let key_width = rows.iter().map(|(k, _)| k.chars().count()).max().unwrap() + 2;
+        for (k, what) in rows {
+            // 2 border columns; `draw_overlay` caps the box at 100.
+            assert!(
+                key_width + what.chars().count() <= 100 - 2,
+                "row is cut off at the box edge: {k} | {what}"
+            );
+        }
     }
 
     #[test]
