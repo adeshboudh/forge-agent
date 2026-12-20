@@ -30,6 +30,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Deserialize;
 
@@ -318,6 +319,373 @@ fn walk(
     Ok(())
 }
 
+/// A repository cloned into a scratch folder, waiting to be looked at and
+/// installed with `preview` and `install` (pass `dir` and `Some(&name)`).
+/// Dropping it deletes the clone, so a cancelled or finished install leaves
+/// nothing behind, however the screen was left.
+#[derive(Debug)]
+pub struct Fetched {
+    pub name: String,
+    pub dir: PathBuf,
+    /// The commit that was cloned, so what was read is what is named.
+    pub commit: String,
+    pub url: String,
+    root: PathBuf,
+}
+
+impl Drop for Fetched {
+    fn drop(&mut self) {
+        // Only ever a folder this module made under ~/.forge-agent/tmp.
+        if self.root.parent().is_some_and(|p| p.ends_with(".forge-agent/tmp")) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+pub struct Limits {
+    pub seconds: u64,
+    /// Size of the clone on disk, `.git` included.
+    pub bytes: u64,
+}
+
+pub const LIMITS: Limits = Limits {
+    seconds: 90,
+    bytes: 60 * 1024 * 1024,
+};
+
+/// The last part of a URL, as the plugin's default name.
+pub fn repo_name(url: &str) -> String {
+    let last = url.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let last = last.strip_suffix(".git").unwrap_or(last);
+    let clean: String = last
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' })
+        .collect();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        "plugin".into()
+    } else {
+        clean
+    }
+}
+
+/// Which commit of a repository to read. A `Sha` is the exact thing a
+/// marketplace author pinned; a `Branch` can move after it was reviewed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rev {
+    Head,
+    Branch(String),
+    Sha(String),
+}
+
+pub(crate) fn check_url(url: &str, protocols: &[&str]) -> Result<(), String> {
+    let bad = |why: &str| Err(format!("not a usable URL ({why}); give a plain https:// address"));
+    if url.is_empty() || url.len() > 500 {
+        return bad("empty or too long");
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return bad("it has spaces or control characters");
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return bad("it has no scheme://");
+    };
+    if !protocols.contains(&scheme) {
+        return Err(format!(
+            "\"{scheme}\" is not allowed here; only {} URLs are fetched",
+            protocols.join(", ")
+        ));
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if scheme != "file" && authority.is_empty() {
+        return bad("no host");
+    }
+    // A login in the URL would be shown on screen and kept in the clone's config.
+    if authority.contains('@') {
+        return bad("it has a login in it");
+    }
+    if rest.trim_matches('/').is_empty() && scheme != "file" {
+        return bad("no repository");
+    }
+    Ok(())
+}
+
+/// The `-c` settings every git step gets: only the named protocols (git's
+/// `ext::` transport runs commands), no links materialised, no hooks. The list
+/// is my own; I did not read how Claude Code or Codex clone.
+fn safe_config(protocols: &[&str]) -> Vec<String> {
+    let mut args: Vec<String> = vec!["-c".into(), "protocol.allow=never".into()];
+    for p in protocols {
+        args.push("-c".into());
+        args.push(format!("protocol.{p}.allow=always"));
+    }
+    for config in ["core.symlinks=false", "core.hooksPath=/dev/null"] {
+        args.push("-c".into());
+        args.push(config.into());
+    }
+    args
+}
+
+/// The arguments to `git clone`. The URL is the last thing but one and comes
+/// after `--`, so nothing the person types can be read as an option. No
+/// templates, no submodules, no history.
+pub fn clone_args(url: &str, dest: &Path, protocols: &[&str]) -> Vec<String> {
+    clone_args_at(url, dest, protocols, None)
+}
+
+/// `clone_args`, on a named branch or tag. `--branch=X` is one argument, and
+/// `check_rev` has already refused an `X` that starts with `-`.
+pub fn clone_args_at(url: &str, dest: &Path, protocols: &[&str], branch: Option<&str>) -> Vec<String> {
+    let mut args = safe_config(protocols);
+    for flag in ["clone", "--quiet", "--depth=1", "--single-branch", "--no-tags", "--template=", "--no-recurse-submodules"] {
+        args.push(flag.into());
+    }
+    if let Some(branch) = branch {
+        args.push(format!("--branch={branch}"));
+    }
+    args.push("--".into());
+    args.push(url.to_owned());
+    args.push(dest.display().to_string());
+    args
+}
+
+/// The arguments to fetch one exact commit into a repository made with
+/// `git init`. A `--branch` clone cannot name a sha, so a pinned commit takes
+/// init, fetch, checkout. Needs the server to hand out a commit by hash (GitHub
+/// does; some servers do not, and then this fails with git's message).
+pub fn fetch_sha_args(url: &str, sha: &str, protocols: &[&str]) -> Vec<String> {
+    let mut args = safe_config(protocols);
+    for flag in ["fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules", "--"] {
+        args.push(flag.into());
+    }
+    args.push(url.to_owned());
+    args.push(sha.to_owned());
+    args
+}
+
+/// What a person or a marketplace file may ask `git` to check out. Checked
+/// again here, whoever built the value: a ref starting with `-` would be read
+/// by git as an option.
+pub(crate) fn check_rev(rev: &Rev) -> Result<(), String> {
+    match rev {
+        Rev::Head => Ok(()),
+        Rev::Sha(sha) if sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()) => Ok(()),
+        Rev::Sha(_) => Err("the sha is not 40 hex characters".into()),
+        Rev::Branch(r)
+            if !r.is_empty()
+                && !r.starts_with(['-', '/', '.'])
+                && !r.contains("..")
+                && r.chars().all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c)) =>
+        {
+            Ok(())
+        }
+        Rev::Branch(_) => Err("the ref is not a plain branch or tag name".into()),
+    }
+}
+
+/// Clone a public https repository into a scratch folder. Blocks (a clone can
+/// take seconds), so the screen runs it on a thread. `cancel` stops it.
+///
+/// NAIVE: https only, public repositories only: the clone runs with no
+/// credentials and with the person's own git config left out (`HOME` is the
+/// scratch folder), so a private repository fails instead of prompting or
+/// reaching for a stored login.
+pub fn fetch(home: &Path, url: &str, cancel: &AtomicBool) -> Result<Fetched, String> {
+    fetch_from(home, url, cancel, &["https"], &LIMITS)
+}
+
+/// `fetch` with the protocols and limits named. Tests clone local repositories
+/// with `["file"]`; the program uses `["https"]`.
+pub fn fetch_from(
+    home: &Path,
+    url: &str,
+    cancel: &AtomicBool,
+    protocols: &[&str],
+    limits: &Limits,
+) -> Result<Fetched, String> {
+    fetch_rev(home, url, &Rev::Head, None, cancel, protocols, limits)
+}
+
+/// The whole thing: a commit or branch, and optionally one folder of the
+/// repository as the plugin (`Fetched::dir` is then that folder, and the name
+/// is its last part). A `Sha` is verified: if what was checked out is not that
+/// commit, it is an error, since the pin is the reason for asking.
+pub fn fetch_rev(
+    home: &Path,
+    url: &str,
+    rev: &Rev,
+    path: Option<&Path>,
+    cancel: &AtomicBool,
+    protocols: &[&str],
+    limits: &Limits,
+) -> Result<Fetched, String> {
+    check_url(url, protocols)?;
+    check_rev(rev)?;
+    if let Some(path) = path
+        && !path.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err("the path goes outside the repository".into());
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = home
+        .join(".forge-agent/tmp")
+        .join(format!("fetch-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&root).map_err(|e| format!("cannot create {}: {e}", root.display()))?;
+    let repo = root.join("repo");
+    // From here on, every way out drops this and deletes the clone.
+    let mut fetched = Fetched {
+        dir: repo.clone(),
+        name: repo_name(url),
+        commit: String::new(),
+        url: url.to_owned(),
+        root: root.clone(),
+    };
+    let run = Run { root: &root, protocols, cancel, limits, started: std::time::Instant::now(), watch: &repo };
+    match rev {
+        Rev::Head => run.git(clone_args(url, &repo, protocols), "clone")?,
+        Rev::Branch(b) => run.git(clone_args_at(url, &repo, protocols, Some(b)), "clone")?,
+        Rev::Sha(sha) => {
+            fs::create_dir_all(&repo).map_err(|e| e.to_string())?;
+            let mut init = safe_config(protocols);
+            init.extend(["init", "--quiet", "--template="].map(String::from));
+            init.push(repo.display().to_string());
+            run.git(init, "init")?;
+            let mut fetch = vec!["-C".to_owned(), repo.display().to_string()];
+            fetch.extend(fetch_sha_args(url, sha, protocols));
+            run.git(fetch, "fetch")?;
+            let mut checkout = vec!["-C".to_owned(), repo.display().to_string()];
+            checkout.extend(safe_config(protocols));
+            checkout.extend(["checkout", "--quiet", "--detach", "FETCH_HEAD"].map(String::from));
+            run.git(checkout, "checkout")?;
+        }
+    }
+    if dir_size(&repo) > limits.bytes {
+        return Err(format!("too big (over {} MB)", limits.bytes / 1024 / 1024));
+    }
+    let out = git_command(&root, protocols)
+        .args(["-C"])
+        .arg(&repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    fetched.commit = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if let Rev::Sha(sha) = rev
+        && !fetched.commit.eq_ignore_ascii_case(sha)
+    {
+        return Err(format!("got commit {} but {sha} was asked for", fetched.commit));
+    }
+    if let Some(path) = path {
+        fetched.dir = crate::marketplace::inside(&repo, path)?;
+        if let Some(last) = path.file_name().and_then(|n| n.to_str()) {
+            fetched.name = last.to_owned();
+        }
+    }
+    Ok(fetched)
+}
+
+/// What one git step needs to be bounded: it is stopped when cancelled, when
+/// the time for the whole fetch runs out, or when the clone grows past the limit.
+struct Run<'a> {
+    root: &'a Path,
+    protocols: &'a [&'a str],
+    cancel: &'a AtomicBool,
+    limits: &'a Limits,
+    started: std::time::Instant,
+    watch: &'a Path,
+}
+
+impl Run<'_> {
+    fn git(&self, args: Vec<String>, what: &str) -> Result<(), String> {
+        let errfile = self.root.join("git.err");
+        let mut git = git_command(self.root, self.protocols);
+        git.args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(
+                fs::File::create(&errfile)
+                    .map(std::process::Stdio::from)
+                    .map_err(|e| e.to_string())?,
+            );
+        let mut child = git.spawn().map_err(|e| format!("cannot start git ({e}); is it installed?"))?;
+        let stop = |child: &mut std::process::Child, why: String| {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(why)
+        };
+        let status = loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                return stop(&mut child, "cancelled".into());
+            }
+            if self.started.elapsed() > std::time::Duration::from_secs(self.limits.seconds) {
+                return stop(&mut child, format!("took too long (over {} s); stopped", self.limits.seconds));
+            }
+            if dir_size(self.watch) > self.limits.bytes {
+                return stop(&mut child, format!("too big (over {} MB); stopped", self.limits.bytes / 1024 / 1024));
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(40)),
+                Err(e) => return Err(format!("git: {e}")),
+            }
+        };
+        if !status.success() {
+            let said = fs::read_to_string(&errfile).unwrap_or_default();
+            let line = said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no message");
+            return Err(format!("git {what} failed: {}", line.trim()));
+        }
+        Ok(())
+    }
+}
+
+/// `git` with a bare environment: the person's global config (rewrite rules,
+/// credential helpers, filters) is not read, and nothing may prompt.
+fn git_command(root: &Path, protocols: &[&str]) -> std::process::Command {
+    let mut git = std::process::Command::new("git");
+    git.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()))
+        .env("HOME", root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ALLOW_PROTOCOL", protocols.join(":"))
+        .env("LC_ALL", "C");
+    // Proxy and certificate settings are how a network is reached, not git config.
+    for var in [
+        "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy",
+        "SSL_CERT_FILE", "SSL_CERT_DIR",
+    ] {
+        if let Some(value) = std::env::var_os(var) {
+            git.env(var, value);
+        }
+    }
+    git
+}
+
+fn dir_size(dir: &Path) -> u64 {
+    let mut total = 0;
+    let mut stack = vec![dir.to_owned()];
+    let mut seen = 0usize;
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&d) else { continue };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > 100_000 {
+                return u64::MAX;
+            }
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else { continue };
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}
+
 /// Copy a folder in as `~/.forge-agent/plugins/<name>`. Runs `preview` first, so
 /// every refusal there applies; it never overwrites. The copy is built beside
 /// the final place under a name `scan` ignores and renamed into position, so a
@@ -389,11 +757,11 @@ pub fn uninstall(home: &Path, name: &str) -> Result<(), String> {
         .map_err(|e| format!("cannot remove {}: {e}", plugin.root.display()))?;
     // Forget that it was switched off, so one put back later starts on. A file
     // that cannot be read is left alone, as `set_enabled` leaves it.
-    if let Ok(mut settings) = read_settings(home) {
-        if settings.disabled.iter().any(|n| n == name) {
-            settings.disabled.retain(|n| n != name);
-            write_settings(home, &settings)?;
-        }
+    if let Ok(mut settings) = read_settings(home)
+        && settings.disabled.iter().any(|n| n == name)
+    {
+        settings.disabled.retain(|n| n != name);
+        write_settings(home, &settings)?;
     }
     Ok(())
 }

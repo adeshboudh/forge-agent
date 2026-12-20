@@ -96,4 +96,61 @@ Not verified by reading the sites or their code; counts are the projects' own cl
   It would also be where trust gets decided: these catalogues are aggregators of other people's text, and a skill is
   instructions to the model. Not started.
 
-**Not built yet:** fetching (git URL or a marketplace catalogue), search in `/plugins`, and updates.
+**Install from a git URL (built).** Typing `https://...` at the `i` prompt clones the repository on a thread (the screen
+stays alive; Esc cancels), then goes through the same look-first-then-copy as a folder; the confirmation shows the address
+and the commit. `plugins::fetch` is the careful part, because `git clone` is a program run on a string the person typed:
+
+- Only `https://` with a host and no login in it. `ext::` (runs commands), `ssh`, `git@host:path`, `file`, `http`, spaces,
+  control characters and anything starting with `-` are refused before git starts. The URL goes after `--`, so it can never
+  be read as an option.
+- `git -c protocol.allow=never -c protocol.https.allow=always -c core.symlinks=false -c core.hooksPath=/dev/null clone
+  --depth=1 --single-branch --no-tags --template= --no-recurse-submodules -- URL DEST`. The environment is cleared except
+  `PATH`, proxy and certificate variables; `HOME` is the scratch folder and `GIT_CONFIG_NOSYSTEM=1`, so the person's git
+  config (rewrite rules, credential helpers) is not read, and `GIT_TERMINAL_PROMPT=0`. Public repositories only: a private
+  one fails instead of prompting.
+- 90 seconds and 60 MB on disk (`.git` included); both are checked while it runs, and the clone is killed.
+- The clone lives in `~/.forge-agent/tmp/fetch-*`. Dropping the `Fetched` value deletes it, so Esc, finishing, closing the
+  screen or an error all clean up (tested). A symlink in the repository arrives as a plain file (`core.symlinks=false`).
+- Checked once against a real public repository over https (`octocat/Hello-World`): it cloned, gave a commit, the preview
+  refused it for having no skills, and nothing was left behind. That check is not a test in the repository (it needs the
+  network); the tests clone local repositories through `fetch_from` with `["file"]`.
+
+**Marketplace file and pinned fetch (built, not on the screen yet).** `marketplace::read` parses
+`.claude-plugin/marketplace.json` (shape read from three real files in `~/.claude/plugins/marketplaces/`; all 316 entries of the
+largest parsed: 55 in the same repo, 260 in other repos, 1 `command` source refused). Each entry is checked before it can become
+a path or URL and a failing one stays listed as refused, with the reason. `plugins::fetch_rev(url, rev, path, ...)` is what an
+entry turns into:
+
+- `Rev::Head` is the plain clone. `Rev::Branch` is `clone --branch=X` (branch or tag). `Rev::Sha` cannot use `--branch`, so it is
+  `git init`, `git fetch --depth=1 URL SHA`, `git checkout --detach FETCH_HEAD`, then `rev-parse HEAD` must equal the sha or the
+  fetch is an error. That check is the reason for pinning: a branch can move after someone reviewed the plugin, a sha cannot.
+- Checked against github.com: a pinned sha, a branch, and a made-up sha (refused: "not our ref"). A server that does not hand
+  out commits by hash fails the same way, with git's message. I did not test other hosts.
+- `path` makes one folder of the repository the plugin (`Fetched::dir`), named after its last part; it is resolved and must stay
+  inside the clone. Refs are re-checked in `fetch_rev` itself (a ref starting with `-` would be read as a git option).
+- One 90 s / 60 MB budget covers all the git steps together.
+
+**The marketplace screen (`m`, built).** `m` asks for a marketplace: an https address (cloned, then read) or a folder (read in
+place). The list shows name, owner, count, and each entry's description; typing filters by name or description (316 entries
+need it), Esc clears the filter, then leaves. Enter on an entry:
+
+- refused entry: stays on the list and says why (nothing is fetched);
+- entry inside the marketplace's own folder: read in place, confirm;
+- entry in another repository: cloned at the pinned sha (or branch), then the same look-first-then-copy.
+
+The confirmation is the trust step. It names the marketplace, the repository, the folder, and the commit, and says whether the
+commit is "pinned by the marketplace" (a sha) or "not pinned: main can change" (a branch or the default). The plugin is
+installed under the name the marketplace gave it, not the repository's. Esc steps back one level at a time (confirm → list →
+`/plugins`), and every clone made on the way is deleted (marketplace clone when the list is left; entry clone when its confirm
+is left). Checked against the real `claude-plugins-official` file on this machine: all 316 listed; picking
+`adobe-for-creativity` really cloned `adobe/skills` at the file's sha and showed 15 skills; Esc left nothing behind.
+
+What it does not do: remember marketplaces (the address is typed each time), show an entry's skills before cloning it (the
+file does not list them), update, or search the web. A marketplace is only an index: the skills come from whichever
+repository the author named, so the pin shows who and what, not that it is safe.
+
+Not recorded: where an installed plugin came from, so there is nothing to update from yet.
+
+**Not built yet:** a repository that holds several plugins (needs `marketplace.json` support, then picking one), search in
+`/plugins`, updates, private repositories.
+

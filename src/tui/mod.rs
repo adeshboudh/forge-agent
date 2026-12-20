@@ -363,6 +363,9 @@ impl App {
         if stale(self.quit_armed) || stale(self.kill_armed) {
             self.disarm();
         }
+        if let Some(Overlay::Plugins(screen)) = &mut self.overlay {
+            screen.tick();
+        }
         if let Screen::Watch(watch) = &mut self.screen
             && let Err(error) = watch.poll()
         {
@@ -1210,8 +1213,8 @@ impl App {
                         "on the questions: tab · move · mark · pick or next · close",
                     ),
                     (
-                        "↑ ↓ · Enter · d · u · i · Esc",
-                        "on /plugins: pick · details · on/off · uninstall · install",
+                        "↑ ↓ · Enter · d · u · i · m",
+                        "on /plugins: pick · details · on/off · remove · install · market",
                     ),
                 ] {
                     rows.push((k.to_owned(), what.to_owned()));
