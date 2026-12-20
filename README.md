@@ -88,6 +88,44 @@ environment variable is used in preference to a stored one.
 | `forge cancel <id>` | Stop a running session |
 | `forge agents` | List other agent programs installed here. Nothing on your PATH is run to find them |
 | `forge update` | Replace this forge with the latest release |
+| `forge plugin install <target>` | Add skills from a plugin: `owner/repo` (GitHub), an `https://` git address, or a folder |
+| `forge skill install <target>` | Add single skills, like `npx skills add`: `-s NAME` picks, `--list` shows, `-g` is global |
+| `forge plugin list` | What is installed, whether it is on, and what will not load |
+| `forge plugin remove <name>` | Delete an installed plugin's folder (asks first; no undo) |
+
+### Plugins
+
+A plugin is a folder of skills. One line installs one from GitHub:
+
+```bash
+forge plugin install adeshboudh/workflow
+```
+
+It looks first: it clones the repository, prints the skills it holds, what will not load (hooks, MCP
+servers: they run programs, so forge lists them and never starts them) and what it left out (links,
+files that look like secrets), then asks `Install workflow? [y/N]`. Nothing is copied before the `y`, and
+nothing in the plugin is ever run. With no terminal (a script) it refuses unless you add `--yes`, and it
+refuses before it downloads anything. `--as NAME` names it. It never overwrites: an installed name must
+be removed first. Only public `https://` repositories are cloned. `forge plugin list` shows what you have; `forge plugin remove NAME` deletes one after a `[y/N]` (or `--yes`),
+and to update a plugin you remove it and install it again. The same things are in the TUI: `/plugins`,
+then `i` (install) or `m` (a marketplace).
+
+### Skills
+
+One skill is a folder with a `SKILL.md`. This works like `npx skills add` from skills.sh:
+
+```bash
+forge skill install adeshboudh/workflow --list          # what is in it, nothing copied
+forge skill install adeshboudh/workflow -s clarify      # one skill, asks [y/N] first
+forge skill install adeshboudh/workflow -s '*' -g       # all of them, for every project
+```
+
+It looks in the folder itself, `skills/`, `.agents/skills`, `.forge-agent/skills` and `.claude/skills`
+(and in `--path FOLDER` if you name one). Skills go to `.agents/skills/<name>/` in this project, or
+`~/.agents/skills/` with `-g`, where forge and other agents that share that folder read them. Like
+`plugin install`, it shows the repository and commit first, asks before copying, refuses with no
+terminal unless `--yes`, never overwrites, and never copies links or files that look like secrets.
+There is no `list`, `remove` or `update` for skills yet: delete the folder.
 
 Chat commands: `/help`, `/connect`, `/model`, `/config`, `/sessions`, `/new`, `/logout`, `/exit`.
 Ctrl-C stops the current run; Ctrl-D leaves.

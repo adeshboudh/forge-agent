@@ -145,6 +145,74 @@ enum Command {
     Agents,
     /// Replace this forge with the latest release.
     Update,
+    /// Add skills from a plugin: a git repository or a folder.
+    Plugin {
+        #[command(subcommand)]
+        action: PluginAction,
+    },
+    /// Add single skills from a git repository or a folder.
+    Skill {
+        #[command(subcommand)]
+        action: SkillAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillAction {
+    /// Install skills, like `npx skills add`. It looks first: it clones the
+    /// repository, shows the skills it holds, and asks before copying. They go
+    /// to .agents/skills in this project, or in your home folder with -g.
+    Install {
+        /// owner/repo (GitHub), an https:// git address, or a folder.
+        #[arg(allow_hyphen_values = false)]
+        target: String,
+        /// Install this skill (repeat for more; '*' for all of them).
+        #[arg(short, long = "skill", value_name = "NAME")]
+        skills: Vec<String>,
+        /// Only list the skills the source holds.
+        #[arg(short, long)]
+        list: bool,
+        /// Look for skills only inside this folder of the source.
+        #[arg(long, value_name = "FOLDER")]
+        path: Option<String>,
+        /// Install into ~/.agents/skills instead of this project's.
+        #[arg(short, long)]
+        global: bool,
+        /// Name for a single skill (default: its folder's name).
+        #[arg(long = "as", value_name = "NAME")]
+        name: Option<String>,
+        /// Install without asking. Needed when there is no terminal.
+        #[arg(short, long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PluginAction {
+    /// Install a plugin. It looks first: it clones the repository, prints the
+    /// skills it holds and what will not load, and asks before copying
+    /// anything. Nothing in a plugin is run.
+    Install {
+        /// owner/repo (GitHub), an https:// git address, or a folder.
+        #[arg(allow_hyphen_values = false)]
+        target: String,
+        /// Name to install it under (default: the repository or folder name).
+        #[arg(long = "as", value_name = "NAME")]
+        name: Option<String>,
+        /// Install without asking. Needed when there is no terminal.
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// List what is installed, whether it is on, and what will not load.
+    List,
+    /// Delete an installed plugin's folder. It asks first; there is no undo.
+    Remove {
+        /// The name `forge plugin list` shows.
+        name: String,
+        /// Remove without asking. Needed when there is no terminal.
+        #[arg(short, long)]
+        yes: bool,
+    },
 }
 
 /// How long one run may go. The defaults (30 turns, 100 tool calls) are for
@@ -224,6 +292,8 @@ async fn main() -> ExitCode {
         Some(Command::Cancel { id }) => return cancel(id).await,
         Some(Command::Update) => return update::update().await,
         Some(Command::Agents) => return agents(),
+        Some(Command::Plugin { action }) => return plugin(action).await,
+        Some(Command::Skill { action }) => return skill(action).await,
         None => {}
     }
 
@@ -624,6 +694,114 @@ async fn tui(worker: Vec<String>, prompt: Option<String>, session: Option<String
             ExitCode::FAILURE
         }
     }
+}
+
+/// `forge plugin ...`. The work is in `forge::plugin_cli`; this only gathers
+/// what it needs from the process (home, cwd, whether a person is there) and
+/// turns Ctrl-C into a cancel, so a clone in progress is deleted, not left behind.
+async fn plugin(action: &PluginAction) -> ExitCode {
+    let Some(home) = forge::platform::home_dir() else {
+        eprintln!("forge plugin: {NO_HOME}");
+        return ExitCode::from(USAGE);
+    };
+    let (target, name, yes) = match action {
+        PluginAction::List => {
+            let code = forge::plugin_cli::list(&home, &mut std::io::stdout(), &mut std::io::stderr());
+            return ExitCode::from(code);
+        }
+        PluginAction::Remove { name, yes } => {
+            let code = forge::plugin_cli::remove(
+                &home,
+                name,
+                *yes,
+                std::io::stdin().is_terminal(),
+                &mut std::io::stdin().lock(),
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+            );
+            return ExitCode::from(code);
+        }
+        PluginAction::Install { target, name, yes } => (target.clone(), name.clone(), *yes),
+    };
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let interactive = std::io::stdin().is_terminal();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = cancel.clone();
+    let work = tokio::task::spawn_blocking(move || {
+        let stdin = std::io::stdin();
+        forge::plugin_cli::install(
+            &forge::plugin_cli::Install {
+                home: &home,
+                cwd: &cwd,
+                target: &target,
+                name: name.as_deref(),
+                yes,
+                interactive,
+                protocols: &["https"],
+            },
+            &mut stdin.lock(),
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+            &flag,
+        )
+    });
+    tokio::pin!(work);
+    let code = tokio::select! {
+        done = &mut work => done,
+        _ = tokio::signal::ctrl_c() => {
+            // The clone stops and deletes itself; wait for that to finish.
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            work.await
+        }
+    };
+    ExitCode::from(code.unwrap_or(1))
+}
+
+/// `forge skill ...`. Same shape as `plugin`: the work is in `forge::skill_cli`,
+/// and Ctrl-C cancels a clone in progress so it is deleted, not left behind.
+async fn skill(action: &SkillAction) -> ExitCode {
+    let Some(home) = forge::platform::home_dir() else {
+        eprintln!("forge skill: {NO_HOME}");
+        return ExitCode::from(USAGE);
+    };
+    let SkillAction::Install { target, skills, list, path, global, name, yes } = action;
+    let (target, skills, list, path, global, name, yes) =
+        (target.clone(), skills.clone(), *list, path.clone(), *global, name.clone(), *yes);
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let interactive = std::io::stdin().is_terminal();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = cancel.clone();
+    let work = tokio::task::spawn_blocking(move || {
+        let stdin = std::io::stdin();
+        forge::skill_cli::install(
+            &forge::skill_cli::Install {
+                home: &home,
+                cwd: &cwd,
+                target: &target,
+                skills: &skills,
+                path: path.as_deref(),
+                name: name.as_deref(),
+                list,
+                global,
+                yes,
+                interactive,
+                protocols: &["https"],
+            },
+            &mut stdin.lock(),
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+            &flag,
+        )
+    });
+    tokio::pin!(work);
+    let code = tokio::select! {
+        done = &mut work => done,
+        _ = tokio::signal::ctrl_c() => {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            work.await
+        }
+    };
+    ExitCode::from(code.unwrap_or(1))
 }
 
 fn agents() -> ExitCode {

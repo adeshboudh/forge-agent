@@ -149,8 +149,63 @@ What it does not do: remember marketplaces (the address is typed each time), sho
 file does not list them), update, or search the web. A marketplace is only an index: the skills come from whichever
 repository the author named, so the pin shows who and what, not that it is safe.
 
+**`forge plugin install <target>` (built).** Superpowers' README (read: `~/.claude/plugins/cache/claude-plugins-official/superpowers/
+7.0.2/README.md`) gives every agent one line: `devin plugins install obra/superpowers`, `agy plugin install https://github.com/obra/
+superpowers`, `pi install git:github.com/obra/superpowers`, and says updating is "somewhat coding-agent dependent". We copy the one
+line; `src/plugin_cli.rs` is a front for the same `fetch_from`, `preview` and `install` as the screen, so no guard is duplicated.
+
+- Target: an `https://` address; a folder that exists (it wins); a path starting `.` or `/` (must exist); `~/x`; or `owner/repo`,
+  which means `https://github.com/owner/repo.git` only when no such folder exists. Anything else is refused with exit 2 before
+  anything runs. Letters, digits, `-` for the owner and `._-` for the repo; no whitespace.
+- Consent: prints the preview, then `Install X? [y/N]`; only `y` or `yes` counts, EOF is no. With no terminal and no `--yes` it exits 2
+  before downloading. A name already installed is refused before cloning (the name comes from the address or `--as`).
+- Text from a repository that reaches the terminal (names of files that were left out) has control characters replaced, so a file
+  named with an escape code cannot move your cursor or rewrite the screen.
+- Ctrl-C sets the cancel flag the clone watches: git is killed and the scratch clone deleted. Checked by hand with `timeout -s INT`.
+- Exit codes: 0 installed; 1 not installed (declined, refused, failed); 2 invoked wrongly (bad target, nobody to ask).
+- Checked against github.com with a throwaway `HOME`: `forge plugin install adeshboudh/workflow` in a pseudo-terminal, answering `n`
+  (nothing installed) and `y` (6 skills, no `.git`, no scratch left); with no terminal (exit 2, no `.forge-agent` created); twice
+  (already installed).
+
+**`forge plugin list` and `remove` (built).** `list` prints NAME / VERSION / SKILLS / STATUS (on or off), with "hooks not loaded" after
+a row, sorted by name, read from disk each time; control characters in a manifest's version are replaced. `remove NAME` asks
+`Remove X (N skills) from <folder>? It deletes that folder and cannot be undone. [y/N]`, and with no terminal and no `--yes` it exits 2.
+The name must be one `scan` returns (a real folder directly under the plugins folder, never a link), so no path can be typed in; a
+name that is not installed exits 1 and lists what is. It then calls `plugins::uninstall`, which checks the same again and also drops
+the name from `plugins.json`. Checked in the real binary with a throwaway `HOME`: list empty and with two plugins (one off, one with
+hooks), remove with no terminal (exit 2), `n` and `y` in a pseudo-terminal, an unknown name and `../..` (exit 1).
+
+Not shown by a break-it: the traversal and link tests passed the first time they ran, and I did not remove a guard to watch them fail
+(the earlier attempt to do that to `uninstall` was blocked, and I did not retry it another way). `uninstall` has its own check as
+well, so the command's check is not the only one.
+
+Not built: `update` (needs a record of where a plugin came from); `forge plugin enable/disable`; a marketplace entry from the command line; confirming over a pipe; stale scratch folders left
+by a killed process (SIGKILL) are not cleaned up.
+
 Not recorded: where an installed plugin came from, so there is nothing to update from yet.
 
 **Not built yet:** a repository that holds several plugins (needs `marketplace.json` support, then picking one), search in
 `/plugins`, updates, private repositories.
 
+
+## `forge skill install` (2026-12-20)
+
+Source of the design: the skills.sh CLI (`npx skills add owner/repo`, `-s`, `--list`, `-g`), read from
+README mirrors found by web search, not from its code. Where the paths differ from what I know of it, I
+have said so below.
+
+- A skill is one folder with a `SKILL.md`; a plugin is a whole repository. This command finds the skill
+  folders inside a source (the folder itself, `skills/`, `.agents/skills`, `.forge-agent/skills`,
+  `.claude/skills`, up to two levels down so `skills/.curated/x` is found) and copies only the chosen ones.
+  The search list is my own; I did not check it against skills.sh.
+- Destination: `.agents/skills/<name>/` (project) or `~/.agents/skills/` (`-g`). `skills.rs` already
+  records that skills.sh writes there for agents that share the folder, and `discover` reads it.
+- The name is the folder's name (that is what `discover` uses), not the `name:` in the frontmatter.
+- NAIVE: no lock file, so no `update` and no record of where a skill came from. skills.sh keeps one.
+- Same guards as `plugin install`: https only, no credentials, nothing run, consent before any download,
+  never overwrite, links and secret-looking files not copied, text from the repository cleaned.
+- Evidence: 16 tests in `tests/skill_cli.rs`; break-it checks (consent off, cleaning off, secrets copied,
+  overwrite check off) each failed a test. Links copied: no test failed, because a link is also refused by
+  the "not a regular file" branch and by the check at copy time; three layers, so no single one is proven.
+- Real run on `adeshboudh/workflow` with a throwaway HOME: `--list` (6 skills), no terminal (exit 2),
+  `-s clarify -s review --yes` (two folders), a second install (exit 1, already installed).
