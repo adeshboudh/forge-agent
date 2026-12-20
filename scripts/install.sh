@@ -6,6 +6,7 @@
 # Options (environment):
 #   FORGE_VERSION      tag to install, e.g. v0.1.0 (default: latest release)
 #   FORGE_INSTALL_DIR  where to put the binary (default: ~/.local/bin)
+#   FORGE_TARGET       build to fetch instead of the detected one, e.g. x86_64-unknown-linux-musl
 #   FORGE_RELEASE_URL  base URL holding forge-<target>.tar.gz (for testing; file:// works)
 #
 # This is the toy version of an installer: it trusts GitHub over HTTPS and
@@ -31,7 +32,18 @@ case "$(uname -m)" in
   aarch64|arm64) arch=aarch64 ;;
   *) fail "unsupported CPU '$(uname -m)'" ;;
 esac
-target="$arch-$os"
+# Alpine and other musl systems cannot run the glibc build: the dynamic loader
+# it asks for does not exist there. `ldd --version` names musl on stderr (and
+# exits non-zero, so the status is ignored); the loader file is the fallback.
+if [ "$os" = unknown-linux-gnu ]; then
+  if (ldd --version 2>&1 || true) | grep -qi musl; then os=unknown-linux-musl
+  else
+    for loader in /lib/ld-musl-*.so.1; do
+      [ -e "$loader" ] && { os=unknown-linux-musl; break; }
+    done
+  fi
+fi
+target="${FORGE_TARGET:-$arch-$os}"
 
 if [ -n "${FORGE_RELEASE_URL:-}" ]; then
   base="$FORGE_RELEASE_URL"

@@ -5,6 +5,7 @@
 # Options (environment variables):
 #   FORGE_VERSION      tag to install, e.g. v0.1.2 (default: latest release)
 #   FORGE_INSTALL_DIR  where to put forge.exe (default: %LOCALAPPDATA%\Programs\forge)
+#   FORGE_TARGET       build to fetch instead of the detected one
 #   FORGE_RELEASE_URL  base URL holding forge-<target>.zip (for testing; file:// and paths work)
 #
 # Same trust model as install.sh: HTTPS from GitHub plus a sha256 published next
@@ -22,9 +23,17 @@ function Fail($message) {
     exit 1
 }
 
-# One Windows target for now. ARM Windows runs the x64 build under emulation.
 if (-not [Environment]::Is64BitOperatingSystem) { Fail 'a 64-bit Windows is required' }
-$target = 'x86_64-pc-windows-msvc'
+# PROCESSOR_ARCHITECTURE is the machine's CPU as this process sees it: ARM64 on
+# an ARM PC (a 32-bit-ARM or x86 PowerShell would say otherwise, but a 64-bit
+# Windows has just been checked for).
+$arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+switch ($arch) {
+    'AMD64' { $target = 'x86_64-pc-windows-msvc' }
+    'ARM64' { $target = 'aarch64-pc-windows-msvc' }
+    default { Fail "unsupported CPU '$arch'" }
+}
+if ($env:FORGE_TARGET) { $target = $env:FORGE_TARGET }
 
 if ($env:FORGE_RELEASE_URL) { $base = $env:FORGE_RELEASE_URL.TrimEnd('/') }
 elseif ($env:FORGE_VERSION) { $base = "https://github.com/$Repo/releases/download/$($env:FORGE_VERSION)" }

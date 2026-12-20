@@ -1,0 +1,21 @@
+{
+  "name": "forge-agent",
+  "version": "0.0.0",
+  "description": "An educational reimplementation of a production coding-agent harness",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/adeshboudh/forge-agent.git"
+  },
+  "bin": { "forge": "bin/forge.js" },
+  "files": ["bin/forge.js", "README.md"],
+  "engines": { "node": ">=18" },
+  "optionalDependencies": {
+    "forge-agent-linux-x64": "0.0.0",
+    "forge-agent-linux-arm64": "0.0.0",
+    "forge-agent-darwin-x64": "0.0.0",
+    "forge-agent-darwin-arm64": "0.0.0",
+    "forge-agent-win32-x64": "0.0.0",
+    "forge-agent-win32-arm64": "0.0.0"
+  }
+}

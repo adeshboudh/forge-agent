@@ -62,18 +62,43 @@ Windows (PowerShell). The same, into `%LOCALAPPDATA%\Programs\forge`, which it a
 irm https://raw.githubusercontent.com/adeshboudh/forge-agent/main/scripts/install.ps1 | iex
 ```
 
+Homebrew (macOS and Linux), once the tap exists: `brew install adeshboudh/forge/forge-agent`. Each release
+attaches `forge-agent.rb`; it is copied into the tap repository `adeshboudh/homebrew-forge` as
+`Formula/forge-agent.rb`.
+
+Windows package managers, Arch and Nix: each release attaches the file for each, and a person puts it where
+that manager reads it (see `docs/notes/distribution.md`). None of those is published yet:
+
+```powershell
+scoop bucket add forge https://github.com/adeshboudh/scoop-forge; scoop install forge-agent
+winget install adeshboudh.forge
+```
+
+```bash
+yay -S forge-agent-bin      # Arch (AUR)
+```
+
+From npm or bun (Linux, macOS and Windows x64; Linux and macOS arm64). The package only starts the right
+prebuilt binary, which comes in a package of its own, so no install script runs:
+
+```bash
+npm install -g forge-agent
+bun add -g forge-agent
+```
+
 Or build it: `cargo install --git https://github.com/adeshboudh/forge-agent` (Rust 1.91 or newer).
 
 Read a script before piping it to a shell. The checksum catches a corrupted download, not a
-compromised release. To update later, run `forge update`. It leaves a cargo-installed or
-development build alone and says so.
+compromised release. To update later, run `forge update`. It leaves a cargo-installed, npm- or bun-installed, or
+development build alone and says which command to use instead.
 
 ## Quick start
 
 ```bash
 forge                      # start a chat; the first time, type /connect
 forge "read Cargo.toml and explain what this project does"
-forge tui                  # the full-screen view: type a task, watch the agent, answer its questions
+forge                      # the full-screen view: type a task, watch the agent, answer its questions
+forge --plain              # the same, as a plain line chat
 ```
 
 `/connect` asks for a provider, a key (not shown) and a model. A key set in the provider's
@@ -82,11 +107,12 @@ environment variable is used in preference to a stored one.
 | Command | What it does |
 |---|---|
 | `forge [PROMPT]` | One run for a prompt, or a chat without one |
-| `forge tui` | Type a task and watch the agent; `--session <id>` reopens one |
+| `forge` (or `forge tui`) | Type a task and watch the agent; `forge tui --session <id>` reopens one |
 | `forge ps` | List sessions and what each is doing |
 | `forge attach <id>` | Watch a running session and answer its approvals |
 | `forge cancel <id>` | Stop a running session |
 | `forge agents` | List other agent programs installed here. Nothing on your PATH is run to find them |
+| `forge rename <id> <name>` | Name a finished session (`forge ps` shows it; the default is its first message) |
 | `forge update` | Replace this forge with the latest release |
 | `forge plugin install <target>` | Add skills from a plugin: `owner/repo` (GitHub), an `https://` git address, or a folder |
 | `forge skill install <target>` | Add single skills, like `npx skills add`: `-s NAME` picks, `--list` shows, `-g` is global |
@@ -128,7 +154,7 @@ It looks in the folder itself, `skills/`, `.agents/skills`, `.forge-agent/skills
 terminal unless `--yes`, never overwrites, and never copies links or files that look like secrets.
 `/skills` in the TUI lists them, `u` removes the highlighted one (press it twice), and `i` installs (a folder, `owner/repo` or an https URL; Space marks, `g` flips project/global, Enter looks, Enter copies). `forge skill list` shows what loads and where; `forge skill remove NAME` deletes a skill's folder after a `[y/N]` (`-g` for the home one). There is no `update` yet: remove it and install it again.
 
-Chat commands: `/help`, `/connect`, `/model`, `/config`, `/sessions`, `/new`, `/skills`, `/logout`, `/exit`.
+Chat commands: `/help`, `/connect`, `/model`, `/config`, `/sessions`, `/new`, `/rename`, `/skills`, `/logout`, `/exit`.
 Ctrl-C stops the current run; Ctrl-D leaves.
 
 ### Modes

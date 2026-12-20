@@ -21,15 +21,24 @@ jobs:
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
           - { target: aarch64-apple-darwin,      os: macos-15 }
           - { target: x86_64-apple-darwin,       os: macos-15-intel }
+          # musl: static, for Alpine and other systems without glibc. Built on
+          # the same runners, with musl-tools for the C compiler `ring` needs.
+          - { target: x86_64-unknown-linux-musl,  os: ubuntu-22.04,     musl: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-22.04-arm, musl: true }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal
-      - run: cargo build --release --locked
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+      - if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
       - name: package
         run: |
           name=forge-${{ matrix.target }}.tar.gz
-          tar -czf "$name" -C target/release forge
+          tar -czf "$name" -C target/${{ matrix.target }}/release forge
           if command -v sha256sum >/dev/null; then sha256sum "$name" > "$name.sha256"
           else shasum -a 256 "$name" > "$name.sha256"; fi
       - uses: actions/upload-artifact@v4
@@ -38,33 +47,89 @@ jobs:
           path: forge-${{ matrix.target }}.tar.gz*
 
   build-windows:
-    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-pc-windows-msvc,  os: windows-2022 }
+          # Built natively: the arm64 runner has the arm64 MSVC tools `ring` needs.
+          - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal
-      - run: cargo build --release --locked
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
       - name: package
         shell: pwsh
         run: |
-          $name = "forge-x86_64-pc-windows-msvc.zip"
-          Compress-Archive -Path target/release/forge.exe -DestinationPath $name
+          $name = "forge-${{ matrix.target }}.zip"
+          Compress-Archive -Path target/${{ matrix.target }}/release/forge.exe -DestinationPath $name
           $hash = (Get-FileHash -Algorithm SHA256 $name).Hash.ToLower()
           # Same layout as sha256sum: "<hash>  <file>", no BOM.
           [IO.File]::WriteAllText("$name.sha256", "$hash  $name`n")
       - uses: actions/upload-artifact@v4
         with:
-          name: forge-x86_64-pc-windows-msvc
-          path: forge-x86_64-pc-windows-msvc.zip*
+          name: forge-${{ matrix.target }}
+          path: forge-${{ matrix.target }}.zip*
 
   publish:
     needs: [build, build-windows]
     runs-on: ubuntu-22.04
     steps:
+      # Before the download: checkout cleans the workspace, which would delete dist.
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      # The Homebrew formula for this release, attached so it can be copied into
+      # the tap (adeshboudh/homebrew-forge, Formula/forge-agent.rb).
+      - run: node scripts/brew-formula.mjs "${GITHUB_REF_NAME#v}" dist > dist/forge-agent.rb
+      # The Scoop manifest and the three winget files, attached the same way: a
+      # person copies them into the bucket repo / opens the winget-pkgs pull request.
+      # pkgver cannot hold a "-", so a pre-release tag has no AUR package.
+      - if: ${{ !contains(github.ref_name, '-') }}
+        run: node scripts/aur-pkgbuild.mjs "${GITHUB_REF_NAME#v}" dist > dist/PKGBUILD
+      - run: node scripts/nix-expr.mjs "${GITHUB_REF_NAME#v}" dist > dist/forge-agent.nix
+      - run: node scripts/scoop-manifest.mjs "${GITHUB_REF_NAME#v}" dist > dist/forge-agent.json
+      - run: node scripts/winget-manifest.mjs "${GITHUB_REF_NAME#v}" dist winget-out
       - uses: softprops/action-gh-release@v2
         with:
-          files: dist/*
+          files: |
+            dist/*
+            winget-out/*
           generate_release_notes: true
+
+  # npm and bun both install from the npm registry. The platform packages go
+  # first, so the launcher is never live while the package it needs is missing.
+  # Skipped (not failed) when the NPM_TOKEN secret is not set, so a fork or a
+  # first release without an npm account still ships the GitHub archives.
+  npm:
+    needs: [build, build-windows]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      id-token: write # lets `npm publish --provenance` say which workflow built it
+    env:
+      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: build the packages
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          crate="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          test "$version" = "$crate" || { echo "tag $GITHUB_REF_NAME does not match Cargo.toml $crate"; exit 1; }
+          node scripts/npm-build.mjs "$version" dist npm-out
+      - name: publish
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then echo "NPM_TOKEN is not set: skipping npm"; exit 0; fi
+          for dir in npm-out/forge-agent-*; do npm publish "$dir" --provenance --access public; done
+          npm publish npm-out/forge-agent --provenance --access public

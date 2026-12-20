@@ -83,6 +83,19 @@ fn managed_elsewhere(exe: &Path) -> Option<&'static str> {
             "this forge was installed with cargo. Update it with: \
              cargo install --git https://github.com/adeshboudh/forge-agent --force",
         )
+    } else if has("Cellar") || has(".linuxbrew") {
+        // Homebrew keeps each version in <prefix>/Cellar/<formula>/<version>/ and
+        // links it into bin; `current_exe` + canonicalize lands in the Cellar.
+        Some("this forge was installed with Homebrew. Update it with: brew upgrade forge-agent")
+    } else if has("node_modules") {
+        // npm and bun both lay a global package out under a node_modules
+        // folder; the binary sits in forge-agent-<os>-<cpu>/bin/. Replacing it
+        // here would leave the package manager's record out of date, and the
+        // next `npm install` would undo it.
+        Some(
+            "this forge was installed with npm or bun. Update it with: \
+             npm install -g forge-agent@latest (or: bun add -g forge-agent@latest)",
+        )
     } else if has("target") {
         Some("this is a development build. Rebuild it with cargo instead.")
     } else {
@@ -227,6 +240,17 @@ mod tests {
                 .contains("cargo install")
         );
         assert!(note("/work/forge-agent/target/debug/forge").is_some());
+        assert!(
+            note("/opt/homebrew/Cellar/forge-agent/0.2.0/bin/forge")
+                .unwrap()
+                .contains("brew upgrade forge-agent")
+        );
+        for npm in [
+            "/usr/lib/node_modules/forge-agent-linux-x64/bin/forge",
+            "/home/a/.bun/install/global/node_modules/forge-agent-darwin-arm64/bin/forge",
+        ] {
+            assert!(note(npm).unwrap().contains("npm install -g forge-agent"), "{npm}");
+        }
         assert_eq!(note("/home/a/.local/bin/forge"), None);
         assert_eq!(note("/usr/local/bin/forge"), None);
     }
