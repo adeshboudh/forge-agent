@@ -213,6 +213,10 @@ pub fn unfinished(history: &[Event]) -> Vec<String> {
     // None: no test run yet. Some(true): the last one passed.
     let mut last_test: Option<bool> = None;
     let mut edited_since = false;
+    // Red then green: a test file written in this run, and whether a test run
+    // failed after it was first written.
+    let mut test_written = false;
+    let mut red_seen = false;
     for event in history {
         match &event.payload {
             EventPayload::ToolCall { id, tool, args } => {
@@ -223,12 +227,24 @@ pub fn unfinished(history: &[Event]) -> Vec<String> {
                     continue;
                 };
                 match *tool {
-                    "edit_file" | "write_file" if *ok => edited_since = true,
+                    "edit_file" | "write_file" if *ok => {
+                        edited_since = true;
+                        // NAIVE: a path with "test" in it is a test file. It
+                        // misses `spec/` and `check.py`, and hits `latest.rs`.
+                        let path = args["path"].as_str().unwrap_or("").to_lowercase();
+                        if path.contains("test") && !test_written {
+                            test_written = true;
+                            red_seen = false;
+                        }
+                    }
                     "bash" => {
                         let command = args["command"].as_str().unwrap_or("").to_lowercase();
                         if TEST_WORDS.iter().any(|w| command.contains(w)) {
                             last_test = Some(*ok);
                             edited_since = false;
+                            if test_written && !*ok {
+                                red_seen = true;
+                            }
                         }
                     }
                     _ => {}
@@ -243,6 +259,16 @@ pub fn unfinished(history: &[Event]) -> Vec<String> {
             facts.push("You changed files after your last test run.".into());
         }
         _ => {}
+    }
+    // The only way to know a test checks the change is to have seen it fail
+    // first. This sees runs made by this agent only: a worker's runs are in its
+    // own log, so for a manager this means the manager's own red run.
+    if last_test == Some(true) && test_written && !red_seen {
+        facts.push(
+            "You wrote a test and it passed, but no test run failed after you wrote it, so it \
+             may not test the change. Show it failing first."
+                .into(),
+        );
     }
     facts
 }

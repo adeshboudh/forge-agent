@@ -248,6 +248,59 @@ async fn a_clean_finish_is_not_asked_again() {
     assert_eq!(requests.len(), 2);
 }
 
+// Red then green (docs/notes/goals-and-checks.md): a test written in this run
+// that never failed proves nothing about the change.
+
+#[tokio::test]
+async fn a_new_test_that_never_failed_is_a_fact() {
+    let script = vec![
+        write("tests/parser_test.rs"),
+        bash("true # cargo test"),
+        says("done"),
+        says("ok"),
+    ];
+    let (requests, _) = work(script, |_| {}).await;
+    assert_eq!(requests.len(), 4, "the gate spoke");
+    assert!(
+        reminders(&requests[3])[0].contains("no test run failed after you wrote it"),
+        "{:?}",
+        reminders(&requests[3])
+    );
+}
+
+#[tokio::test]
+async fn a_test_seen_failing_before_it_passed_is_not_a_fact() {
+    let script = vec![
+        write("tests/parser_test.rs"),
+        bash("exit 1 # cargo test"),
+        write("src/parser.rs"),
+        bash("true # cargo test"),
+        says("done"),
+    ];
+    let (requests, _) = work(script, |_| {}).await;
+    assert_eq!(requests.len(), 5, "nothing to say");
+}
+
+#[tokio::test]
+async fn a_failure_from_before_the_test_was_written_does_not_count_as_red() {
+    let script = vec![
+        bash("exit 1 # cargo test"),
+        write("tests/parser_test.rs"),
+        bash("true # cargo test"),
+        says("done"),
+        says("ok"),
+    ];
+    let (requests, _) = work(script, |_| {}).await;
+    assert!(reminders(&requests[4])[0].contains("no test run failed after you wrote it"));
+}
+
+#[tokio::test]
+async fn editing_no_test_file_never_asks_for_red() {
+    let script = vec![write("src/parser.rs"), bash("true # cargo test"), says("done")];
+    let (requests, _) = work(script, |_| {}).await;
+    assert_eq!(requests.len(), 3);
+}
+
 #[tokio::test]
 async fn plan_mode_and_the_last_turn_are_never_gated() {
     let script = vec![todos("fix it", "pending"), says("done")];
