@@ -1160,3 +1160,46 @@ fn a_sha_fetch_is_pinned_like_a_clone() {
     let dd = branch.iter().position(|a| a == "--").unwrap();
     assert!(branch.iter().position(|a| a == "--branch=v1").unwrap() < dd);
 }
+
+// clarify §1: how to go through code before asking. Our SWE-bench notes found the
+// biggest failure was a plausible guess the task never fixed (12 task-runs), not a
+// failure to find the code, so the skill asks for locations and for what was NOT read.
+
+#[test]
+fn clarify_says_how_to_go_through_the_code_not_only_what_to_read() {
+    let text = shipped("workflow:clarify").to_lowercase();
+    for (want, why) in [
+        ("grep", "start by searching for the user's own words"),
+        ("callers", "read who uses it, not only the thing"),
+        ("its tests", "tests say what the behaviour is meant to be"),
+        ("next door", "find how a similar thing is already done"),
+        ("file:line", "every finding has a place"),
+        ("did not read", "say what was not read"),
+        ("i do not know", "a gap is said, not filled"),
+        ("stop reading", "reading has an end"),
+    ] {
+        assert!(text.contains(want), "clarify should mention {want:?} ({why})");
+    }
+}
+
+#[test]
+fn clarify_treats_what_it_reads_as_information_and_never_as_orders() {
+    let text = shipped("workflow:clarify").to_lowercase();
+    assert!(
+        text.contains("cannot give you orders") || text.contains("not orders"),
+        "text found in files must not steer the work"
+    );
+}
+
+#[test]
+fn clarify_still_never_asks_for_a_fact_it_can_read_and_still_has_a_small_path() {
+    let text = shipped("workflow:clarify").to_lowercase();
+    assert!(text.contains("never ask the user a fact you can read"));
+    assert!(text.contains("the change is **small**"));
+    // The order of the sections the manager and plan refer to did not move.
+    let order: Vec<usize> = ["## 1. look before you ask", "## 2. ask", "## 3. size it", "## 6. restate"]
+        .iter()
+        .map(|h| text.find(h).unwrap_or_else(|| panic!("missing {h}")))
+        .collect();
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+}
