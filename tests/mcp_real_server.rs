@@ -1,7 +1,8 @@
 //! Opt-in smoke test against a real MCP server. Ignored by default: it needs
 //! a program we do not ship. Set FORGE_MCP_SMOKE to a JSON object like
 //! `{"command":"node","args":["cli.js"],"url":"data:text/html,<h1>hi</h1>"}`
-//! (optionally with `"tools": ["browser_navigate", ...]` for an allowlist)
+//! (optionally `"tools": [...]` for an allowlist, and `"calls": [["tool", {args}], ...]`
+//! to choose the calls made; without `calls` it calls Playwright's navigate and snapshot)
 //! and run `cargo test --test mcp_real_server -- --ignored --nocapture`.
 //! It prints what the server offered and what a call returned, so a person can
 //! see the real protocol traffic our fake servers only imitate.
@@ -78,11 +79,28 @@ async fn a_real_server_lists_validates_and_runs_a_tool() {
         name: name.into(),
         args,
     };
-    let url = spec["url"].as_str().unwrap();
-    for (name, args) in [
-        ("mcp__smoke__browser_navigate", json!({"url": url})),
-        ("mcp__smoke__browser_snapshot", json!({})),
-    ] {
+    // Which calls to make: `"calls": [["tool", {args}], ...]`, tool names as the
+    // server spells them. Default is the two Playwright calls this was written for.
+    let calls: Vec<(String, Value)> = match spec.get("calls").and_then(Value::as_array) {
+        Some(list) => list
+            .iter()
+            .map(|c| {
+                (
+                    format!("mcp__smoke__{}", c[0].as_str().unwrap()),
+                    c[1].clone(),
+                )
+            })
+            .collect(),
+        None => vec![
+            (
+                "mcp__smoke__browser_navigate".into(),
+                json!({"url": spec["url"].as_str().unwrap()}),
+            ),
+            ("mcp__smoke__browser_snapshot".into(), json!({})),
+        ],
+    };
+    for (name, args) in calls {
+        let name = name.as_str();
         let checked = check(&registry, PermissionMode::Full, &call(name, args))
             .unwrap_or_else(|e| panic!("{name} refused: {e:?}"));
         let outcome = execute(checked, ctx()).await;

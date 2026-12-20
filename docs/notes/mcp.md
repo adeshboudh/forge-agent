@@ -145,3 +145,23 @@ started headless with the system Chromium (`--headless --isolated --executable-p
   cwd; a `cwd` field in the config would let a person point it elsewhere.
 - The page text arrives verbatim as the tool result, so a page can talk to the model. That is the
   untrusted-results gap above, now with a real source of it.
+
+## Run inside a Docker sandbox (2026-12-21)
+
+`sbx` (Docker Sandboxes) v0.57.0, a `shell` sandbox on a scratch workspace (not the repository).
+
+- The sandbox is Debian (Docker Hardened Images) with `git` and `python3` and no node, cargo or
+  browser. The workspace is mounted at the same absolute path inside. Network is deny-by-default
+  with an allowlist (the npm registry, PyPI, and the Anthropic and OpenAI API hosts answered;
+  `example.com` was refused).
+- A static musl build of `forge` (needs `musl-gcc` on the host for the `ring` crate) runs there:
+  `forge --version` and `--help`. The MCP smoke test, compiled for musl and copied in, ran against
+  the **official Python MCP SDK** (`mcp` 2.4.0, installed from PyPI inside the sandbox): handshake,
+  2 tools listed and compiled, two calls returned `42` and `3 words`, and a third call with
+  `"a": "two"` was refused before it was sent: `at /a: "two" is not of type "integer"`.
+- Not run: the agent itself with a model. That needs an API key inside the sandbox, which is a
+  choice for the person (`sbx secret`), not something to do on their behalf.
+- **A finding:** my first server crashed on start (the SDK renamed `FastMCP` to `MCPServer` in 2.x) and
+  forge reported only "MCP server closed the connection", because `McpClient::spawn` discards the
+  server's stderr. The reason was found by running the server by hand. Keeping the last few lines
+  of stderr and adding them to that warning is the fix, and it is the deferred item from `client.rs`.
