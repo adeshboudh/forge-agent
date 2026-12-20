@@ -1,0 +1,134 @@
+//! An MCP server's tool, end to end: mcp.json -> a real child process ->
+//! registry -> the dispatcher's check/permit/execute path. The "server" is a
+//! shell script answering by line number, which only works because our request
+//! ids are 1 (initialize), 2 (tools/list) and 3 (tools/call).
+#![cfg(unix)]
+
+use std::fs;
+use std::path::PathBuf;
+
+use forge::mcp::{config, servers};
+use forge::providers::provider::ModelToolCall;
+use forge::security::permissions::{PermissionDecision, PermissionMode};
+use forge::tools::dispatcher::{check, execute};
+use forge::tools::registry::ToolRegistry;
+use forge::tools::tool::{ToolContext, ToolRisk};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+const SERVER: &str = r#"
+read line
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"sh","version":"0"}}}'
+read line
+read line
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","description":"says pong","inputSchema":{"type":"object","properties":{"q":{"type":"string"}}}},{"name":"bad schema","inputSchema":{"type":"string"}}]}}'
+read line
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"pong"}]}}'
+"#;
+
+fn ctx() -> ToolContext {
+    ToolContext {
+        cwd: PathBuf::from("/repo"),
+        workspace_root: PathBuf::from("/repo"),
+        cancel: CancellationToken::new(),
+        max_output_bytes: 1024,
+        call_id: "t".into(),
+        artifacts_dir: None,
+        mode: PermissionMode::Work,
+        write_lock: None,
+    }
+}
+
+fn call(name: &str, args: Value) -> ModelToolCall {
+    ModelToolCall {
+        id: "c1".into(),
+        name: name.into(),
+        args,
+    }
+}
+
+fn home_with_server() -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(home.path().join(".forge-agent")).unwrap();
+    let file = json!({"mcpServers": {"sh": {"command": "sh", "args": ["-c", SERVER]}}});
+    fs::write(home.path().join(config::FILE), file.to_string()).unwrap();
+    home
+}
+
+#[tokio::test]
+async fn a_remote_tool_goes_through_the_same_boundary_as_bash() {
+    let home = home_with_server();
+    let loaded = config::load(home.path());
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+
+    let started = servers::start(&loaded.servers).await;
+    // The tool with a non-object schema is skipped and said so, not offered.
+    assert_eq!(started.warnings.len(), 1, "{:?}", started.warnings);
+    assert!(started.warnings[0].contains("not an object schema"));
+
+    let mut registry = ToolRegistry::default();
+    for tool in started.tools {
+        registry.register(tool).unwrap();
+    }
+    assert_eq!(registry.names(), ["mcp__sh__echo"]);
+    let schema = &registry.schemas()[0];
+    assert!(schema.description.starts_with("[MCP server \"sh\"]"));
+
+    // 1. Arguments that are not an object never reach the server.
+    let refused = check(
+        &registry,
+        PermissionMode::Work,
+        &call("mcp__sh__echo", json!("hi")),
+    );
+    assert!(refused.is_err());
+    // 2. A name the model made up is a failed result it can learn from.
+    assert!(
+        check(
+            &registry,
+            PermissionMode::Work,
+            &call("mcp__sh__nope", json!({}))
+        )
+        .is_err()
+    );
+
+    // 3. A valid call is ExternalEffect: Work mode asks, Plan mode refuses.
+    let checked = check(
+        &registry,
+        PermissionMode::Work,
+        &call("mcp__sh__echo", json!({"q": "ping"})),
+    )
+    .ok()
+    .unwrap();
+    assert_eq!(checked.risk(), ToolRisk::ExternalEffect);
+    assert!(matches!(checked.decision, PermissionDecision::Ask { .. }));
+    let plan = check(
+        &registry,
+        PermissionMode::Plan,
+        &call("mcp__sh__echo", json!({"q": "ping"})),
+    )
+    .ok()
+    .unwrap();
+    assert!(matches!(plan.decision, PermissionDecision::Deny { .. }));
+
+    // 4. Once permitted, it runs and the text comes back.
+    let outcome = execute(checked, ctx()).await;
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.output.as_deref(), Some("pong"));
+}
+
+#[tokio::test]
+async fn a_server_that_cannot_start_is_a_warning_not_an_error() {
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(home.path().join(".forge-agent")).unwrap();
+    let file = json!({"mcpServers": {"gone": {"command": "/no/such/program"}}});
+    fs::write(home.path().join(config::FILE), file.to_string()).unwrap();
+
+    let started = servers::start(&config::load(home.path()).servers).await;
+    assert!(started.tools.is_empty());
+    assert_eq!(started.warnings.len(), 1);
+    assert!(
+        started.warnings[0].contains("gone"),
+        "{:?}",
+        started.warnings
+    );
+}

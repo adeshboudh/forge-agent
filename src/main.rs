@@ -974,6 +974,25 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
         registry.register(Arc::new(LoadSkill::new(skills)))?;
     }
 
+    // MCP servers the person listed in ~/.forge-agent/mcp.json (never a project
+    // file: it names programs to run). A server that fails costs a notice.
+    let mcp = forge::mcp::config::load(&home);
+    let mut mcp_notes = mcp.warnings;
+    if !mcp.servers.is_empty() {
+        let started = forge::mcp::servers::start(&mcp.servers).await;
+        mcp_notes.extend(started.warnings);
+        for tool in started.tools {
+            if let Err(note) = registry.register(tool) {
+                mcp_notes.push(note);
+            }
+        }
+    }
+    if !worker {
+        for note in &mcp_notes {
+            eprintln!("forge: {note}");
+        }
+    }
+
     let sessions = sessions_dir(&home);
     // A session is run from the directory it started in: its relative paths
     // and the model's picture of the repo both assume it.

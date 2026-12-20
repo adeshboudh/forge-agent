@@ -69,7 +69,7 @@ arguments before calling, validate results before they reach the model, and log 
 | Tool names | `mcp__<server>__<tool>`, sanitized to the characters providers accept | The bare MCP name. Collides across servers and with our own tools. |
 | Risk | Every MCP tool is `ExternalEffect` | Trusting `annotations` (`readOnlyHint`). The spec says to treat them as untrusted, and they come from the server we are trying not to trust. |
 | Results | Text blocks only; other blocks are replaced by a one-line note saying what was dropped | Dropping silently. The model must know the view is partial (same rule as `truncate`). Images wait for the vision step. |
-| Config | A `mcp_servers` table in `.forge-agent/config.json`: name, command, args, env | Auto-discovery. A project file that starts programs is a code-execution surface, so a server only starts if the user configured it. |
+| Config | `~/.forge-agent/mcp.json` only, `mcpServers` map of `command`, `args`, `env` | A project file. An entry names a program to run, so a cloned repo could run a command on your machine. `selection.rs` and `plugins.rs` refuse a project-level file for the same reason. Claude Code reads a project `.mcp.json` but asks approval per server (from its docs, not its source); we have no such prompt, so no project file. |
 
 ## The snag in our own code
 
@@ -81,7 +81,20 @@ tool does not have; it carries a raw JSON Schema instead, so it implements `Tool
 construction), or change the trait to return `&str` tied to `&self`. The second is the honest fix and
 touches every tool; decided when we write the wrapper.
 
+## Built
+
+`src/mcp/`: `client.rs` (protocol), `config.rs` (the file above), `tool.rs` (`RemoteTool`, a `Tool`
+whose risk is always `ExternalEffect`), `servers.rs` (start each server, collect its tools; a server
+that fails is a warning). `main.rs` registers the tools after the skills. Servers start one after
+another, at most 50 tools each, and a tool whose `inputSchema` is not an object schema is skipped.
+
 ## Not handled in the first version
+
+- **Argument validation against the server's `inputSchema`.** `prepare` only checks for a JSON
+  object; the server is trusted to reject the rest. That is weaker than the boundary the
+  architecture asks for. Needs a JSON Schema validator.
+- Tool results are not marked as untrusted text before the model sees them.
+- Sub-agents do not get MCP tools (their registry is built separately in `tools/subagent.rs`).
 
 - `list_changed` (pagination of `tools/list` is done, capped at 100 pages).
 - Concurrency: one request in flight at a time; a reader task that routes responses by id comes
