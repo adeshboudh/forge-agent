@@ -509,6 +509,8 @@ mod tests {
             session: format!("p1-sub-{n}"),
             profile: profile.into(),
             brief: brief.into(),
+            files: Vec::new(),
+            locked: Vec::new(),
         };
         log(
             dir,

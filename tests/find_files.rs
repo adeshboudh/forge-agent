@@ -40,6 +40,7 @@ async fn find_with(dir: &TempDir, args: Value, max_output_bytes: usize) -> ToolO
         call_id: "t".into(),
         artifacts_dir: None,
         mode: forge::security::permissions::PermissionMode::Work,
+        write_lock: None,
     };
     match tool.prepare(args) {
         Ok(invocation) => invocation.execute(ctx).await,

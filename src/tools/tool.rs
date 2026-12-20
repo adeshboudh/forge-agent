@@ -76,6 +76,26 @@ pub struct ToolContext {
     /// another agent hands it on, so the worker is never more permitted than
     /// the agent that started it.
     pub mode: crate::security::permissions::PermissionMode,
+    /// Which files this agent may change, when it was started with a scope (a
+    /// worker). `None` for the agent a person is talking to. Checked by the
+    /// tools that write, after the protected-folder rule.
+    pub write_lock: Option<std::sync::Arc<crate::security::lock::WriteLock>>,
+}
+
+impl ToolContext {
+    /// Where a write to `path` would go: the protected-folder rule first, then,
+    /// for an agent with a scope, the lock. Every tool that changes a file asks
+    /// here, so the two cannot be checked in one tool and forgotten in another.
+    pub fn resolve_for_write(
+        &self,
+        path: &str,
+    ) -> Result<crate::security::paths::Resolved, String> {
+        let found = crate::security::paths::resolve_for_write(path, &self.workspace_root)?;
+        if let Some(lock) = &self.write_lock {
+            lock.check(&found.relative)?;
+        }
+        Ok(found)
+    }
 }
 
 /// Cut `text` to the limit and say so. The model must know the view is partial.

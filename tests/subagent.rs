@@ -51,6 +51,7 @@ async fn run_in(
         sessions.clone(),
         "p1".into(),
         profiles(&dir, files),
+        dir.clone(),
     )
     .expect("a native profile exists");
     let mut registry = ToolRegistry::default();
@@ -138,6 +139,7 @@ async fn the_child_runs_in_its_own_log_and_the_parent_gets_only_its_report() {
         session,
         profile,
         brief,
+        ..
     } = &events[start].payload
     else {
         unreachable!()
@@ -418,6 +420,14 @@ fn write_call() -> forge::providers::fake::FakeTurn {
     )
 }
 
+/// A writer told which file it may change: what every editing worker needs now.
+fn spawn_writer() -> forge::providers::fake::FakeTurn {
+    calls_tool(
+        "spawn_subagent",
+        json!({"profile": "writer", "brief": "do it", "files": ["made-by-worker.txt"]}),
+    )
+}
+
 fn child_events(ran: &Ran) -> Vec<forge::agent::events::Event> {
     read_events(&forge::session::store::log_path(&ran.sessions, "p1-sub-1")).unwrap()
 }
@@ -426,7 +436,7 @@ fn child_events(ran: &Ran) -> Vec<forge::agent::events::Event> {
 async fn a_writer_in_work_mode_changes_the_file_and_the_log_says_the_question_was_answered_for_it() {
     let ran = run(
         &[("writer", WRITER)],
-        vec![spawn("writer"), write_call(), says("wrote it"), says("done")],
+        vec![spawn_writer(), write_call(), says("wrote it"), says("done")],
     )
     .await;
     let (ok, text) = result_of(&ran.parent);
@@ -448,7 +458,7 @@ async fn a_writer_is_never_more_permitted_than_its_manager_so_plan_mode_stops_it
         PermissionMode::Plan,
         &[("writer", WRITER)],
         vec![
-            spawn("writer"),
+            spawn_writer(),
             write_call(),
             says("could not"),
             says("done"),
@@ -469,9 +479,9 @@ async fn the_manager_gets_the_record_beside_the_claim_and_a_claim_with_no_edit_s
     let ran = run(
         &[("writer", WRITER)],
         vec![
-            spawn("writer"),
+            spawn_writer(),
             says("Fixed. All tests pass."),
-            spawn("writer"),
+            spawn_writer(),
             write_call(),
             says("wrote it"),
             says("done"),
@@ -488,4 +498,105 @@ async fn the_manager_gets_the_record_beside_the_claim_and_a_claim_with_no_edit_s
         "{results:?}"
     );
     assert!(results[1].1.contains("tool calls: 1, 0 failed"), "{results:?}");
+}
+
+// --- the path lock: which files a worker may change -------------------------
+
+fn spawn_with(profile: &str, files: serde_json::Value, locked: serde_json::Value) -> forge::providers::fake::FakeTurn {
+    calls_tool(
+        "spawn_subagent",
+        json!({"profile": profile, "brief": "make the test pass", "files": files, "locked": locked}),
+    )
+}
+
+#[tokio::test]
+async fn a_writer_must_be_told_which_files_it_may_change() {
+    let ran = run(&[("writer", WRITER)], vec![spawn("writer"), says("done")]).await;
+    let (ok, text) = raw_result_of(&ran.parent);
+    assert!(!ok && text.contains("files"), "{text}");
+    // Refused before it started: no worker session, no file.
+    assert!(!forge::session::store::log_path(&ran.sessions, "p1-sub-1").exists());
+}
+
+#[tokio::test]
+async fn a_list_that_leaves_the_workspace_is_refused_before_the_worker_starts() {
+    let ran = run(
+        &[("writer", WRITER)],
+        vec![spawn_with("writer", json!(["../elsewhere.txt"]), json!([])), says("done")],
+    )
+    .await;
+    let (ok, text) = raw_result_of(&ran.parent);
+    assert!(!ok && text.contains("../elsewhere.txt"), "{text}");
+    assert!(!forge::session::store::log_path(&ran.sessions, "p1-sub-1").exists());
+}
+
+#[tokio::test]
+async fn a_write_outside_the_list_is_refused_in_the_workers_log_and_the_file_is_not_made() {
+    let ran = run(
+        &[("writer", WRITER)],
+        vec![
+            spawn_with("writer", json!(["allowed.txt"]), json!([])),
+            write_call(), // writes made-by-worker.txt: not on the list
+            says("could not"),
+            says("done"),
+        ],
+    )
+    .await;
+    let child = child_events(&ran);
+    let refused = child.iter().any(|e| {
+        matches!(&e.payload, EventPayload::ToolResult { ok: false, error, .. }
+            if error.as_deref().is_some_and(|t| t.contains("made-by-worker.txt") && t.contains("ask_manager")))
+    });
+    assert!(refused, "{child:#?}");
+    let root = ran.sessions.parent().unwrap();
+    assert!(!root.join("made-by-worker.txt").exists());
+}
+
+#[tokio::test]
+async fn a_write_inside_the_list_works_and_the_start_event_records_the_lock() {
+    let ran = run(
+        &[("writer", WRITER)],
+        vec![
+            spawn_with("writer", json!(["made-by-worker.txt"]), json!(["tests"])),
+            write_call(),
+            says("wrote it"),
+            says("done"),
+        ],
+    )
+    .await;
+    assert!(ran.sessions.parent().unwrap().join("made-by-worker.txt").exists());
+    let start = ran
+        .parent
+        .events()
+        .iter()
+        .find_map(|e| match &e.payload {
+            EventPayload::SubagentStart { files, locked, .. } => Some((files.clone(), locked.clone())),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(start, (vec!["made-by-worker.txt".to_owned()], vec!["tests".to_owned()]));
+}
+
+#[tokio::test]
+async fn a_worker_that_is_resumed_keeps_the_same_lock() {
+    let asks = || calls_tool("ask_manager", json!({"question": "which one?"}));
+    let ran = run(
+        &[("writer", WRITER)],
+        vec![
+            spawn_with("writer", json!(["allowed.txt"]), json!([])),
+            asks(),
+            calls_tool("spawn_subagent", json!({"resume": "p1-sub-1", "answer": "the first"})),
+            write_call(), // still not on the list after the resume
+            says("could not"),
+            says("done"),
+        ],
+    )
+    .await;
+    let child = child_events(&ran);
+    let refused = child.iter().any(|e| {
+        matches!(&e.payload, EventPayload::ToolResult { ok: false, error, .. }
+            if error.as_deref().is_some_and(|t| t.contains("made-by-worker.txt")))
+    });
+    assert!(refused, "{child:#?}");
+    assert!(!ran.sessions.parent().unwrap().join("made-by-worker.txt").exists());
 }

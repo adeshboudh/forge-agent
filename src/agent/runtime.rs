@@ -66,6 +66,9 @@ pub struct RunConfig {
     /// writes nothing); this only answers the questions. Never on for the
     /// agent a person is talking to.
     pub auto_allow: bool,
+    /// A worker's scope: the files it may change (see `security::lock`). Every
+    /// write tool call in this run is held to it.
+    pub write_lock: Option<std::sync::Arc<crate::security::lock::WriteLock>>,
 }
 
 impl RunConfig {
@@ -84,6 +87,7 @@ impl RunConfig {
             artifacts_dir: None,
             compaction: None,
             auto_allow: false,
+            write_lock: None,
         }
     }
 }
@@ -694,6 +698,7 @@ impl Runtime {
             call_id: call.id.clone(),
             artifacts_dir: self.config.artifacts_dir.clone(),
             mode: self.mode(),
+            write_lock: self.config.write_lock.clone(),
         };
         Ok(execute(checked, ctx).await)
     }

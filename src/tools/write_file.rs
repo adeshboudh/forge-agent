@@ -8,7 +8,6 @@ use serde_json::json;
 
 use super::atomic;
 use super::tool::{ToolContext, ToolOutcome, ToolRisk, TypedTool};
-use crate::security::paths::resolve_for_write;
 
 const MAX_BYTES: usize = 1024 * 1024;
 
@@ -54,7 +53,7 @@ impl TypedTool for WriteFile {
 
 fn write(args: &WriteFileArgs, ctx: &ToolContext) -> ToolOutcome {
     let path = &args.path;
-    let found = match resolve_for_write(path, &ctx.workspace_root) {
+    let found = match ctx.resolve_for_write(path) {
         Ok(found) => found,
         Err(reason) => return ToolOutcome::fail(reason),
     };

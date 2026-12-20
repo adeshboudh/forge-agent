@@ -18,6 +18,7 @@ async fn call(args: Value) -> ToolOutcome {
         call_id: "t".into(),
         artifacts_dir: None,
         mode: forge::security::permissions::PermissionMode::Work,
+        write_lock: None,
     };
     match Arc::new(TodoWrite).prepare(args) {
         Ok(invocation) => invocation.execute(ctx).await,

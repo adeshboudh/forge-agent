@@ -41,6 +41,7 @@ impl Fixture {
             call_id: call_id.into(),
             artifacts_dir: Some(self.artifacts()),
             mode: forge::security::permissions::PermissionMode::Work,
+            write_lock: None,
         }
     }
 

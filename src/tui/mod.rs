@@ -2619,6 +2619,8 @@ mod tests {
                     session: "p1-sub-1".into(),
                     profile: "explorer".into(),
                     brief: "look".into(),
+                    files: Vec::new(),
+                    locked: Vec::new(),
                 },
             )
             .unwrap();
@@ -2736,6 +2738,8 @@ mod tests {
                     session: "p1-sub-1".into(),
                     profile: "explorer".into(),
                     brief: "look".into(),
+                    files: Vec::new(),
+                    locked: Vec::new(),
                 },
             )
             .unwrap();

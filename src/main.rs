@@ -742,7 +742,7 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
 
     let instructions = instructions::load(&workspace);
     // Only a fallback: the board names the model once something is connected.
-    let mut config = RunConfig::new(String::new(), workspace);
+    let mut config = RunConfig::new(String::new(), workspace.clone());
     config.instructions = instructions;
     config.skill_manifest = skill_manifest;
     config.artifacts_dir = Some(sessions.join(&id).join("artifacts"));
@@ -780,6 +780,7 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
         sessions.clone(),
         id.clone(),
         profiles.profiles,
+        workspace.clone(),
     ) {
         registry.register(Arc::new(spawn))?;
     }

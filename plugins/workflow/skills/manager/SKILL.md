@@ -22,7 +22,7 @@ Read the plan, run checks, read what workers report. Do not read source files to
 
 **1. Write the test.** Load `workflow:test` and follow it: you write the test, you run it red for the plan's reason, and you try to break it after green.
 
-**2. Brief a writer.** Use `spawn_subagent` with a profile that may edit. Start the brief with "Load the skill `workflow:build` first". It holds the whole task: what to deliver, the files it may change, the test it must make pass, and the command. Say plainly: do not edit the test, change nothing outside those files, and use `ask_manager` if the test looks wrong. If no profile can edit, tell the user which one to add and stop.
+**2. Brief a writer.** Use `spawn_subagent` with a profile that may edit. Start the brief with "Load the skill `workflow:build` first". It holds the whole task: what to deliver, the files it may change, the test it must make pass, and the command. Set the scope in the call, not only in words: the checkpoint's `Files` go in `files`, and the test you wrote goes in `locked`. Forge refuses a write outside `files` or inside `locked`, and refuses to start an editing worker with no `files`. Still say plainly to use `ask_manager` if the test looks wrong. If no profile can edit, tell the user which one to add and stop.
 
 **3. Check the worker, not its words.** When it returns:
 - Read forge's record under its reply. If the reply says it changed files and the record shows none, it did not.

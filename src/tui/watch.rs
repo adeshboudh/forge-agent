@@ -472,6 +472,7 @@ impl Watch {
                 session,
                 profile,
                 brief,
+                ..
             } => {
                 // A paused worker resumed with an answer starts again under
                 // the same session, with the new call: it is the same worker,
@@ -3180,6 +3181,8 @@ mod tests {
             session: "s-sub-1".into(),
             profile: "explorer".into(),
             brief: "look".into(),
+            files: Vec::new(),
+            locked: Vec::new(),
         });
         w.on_key(press(KeyCode::Down), size);
         assert!(w.button_focus);

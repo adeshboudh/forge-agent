@@ -130,6 +130,13 @@ pub enum EventPayload {
         session: String,
         profile: String,
         brief: String,
+        /// The worker's scope (see `security::lock`): the only files it may
+        /// change, and the ones locked even inside them. In the log so a replay
+        /// shows what the worker was held to. Absent in older logs.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        locked: Vec<String>,
     },
 
     /// Project instructions as read at the start of the session. Recorded so

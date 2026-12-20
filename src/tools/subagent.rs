@@ -41,6 +41,7 @@ use super::tool::{BoxFuture, Invocation, Tool, ToolContext, ToolOutcome, ToolRis
 use crate::agent::events::{EventPayload, StopReason};
 use crate::agent::runtime::{RunConfig, Runtime};
 use crate::agents::profile::{Kind, Profile};
+use crate::security::lock::WriteLock;
 use crate::providers::provider::LlmProvider;
 use crate::session::EventLog;
 use crate::session::store::{JsonlSession, log_path, read_events};
@@ -67,11 +68,18 @@ pub struct SpawnSubagent {
     sessions: PathBuf,
     parent: String,
     profiles: Vec<Profile>,
-    /// Which profile each worker started by this process was, so a resume
-    /// does not depend on reading the parent's log back. After a restart the
-    /// map is empty, and the parent's log answers instead.
-    started: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// The workspace a worker's file lists are resolved against, which is the
+    /// parent's: a lock must be checked when the worker is started, and only
+    /// the parent's workspace can say whether a path leaves it.
+    workspace: PathBuf,
+    /// Which profile each worker started by this process was, and the scope it
+    /// was given, so a resume does not depend on reading the parent's log back.
+    /// After a restart the map is empty, and the parent's log answers instead.
+    started: std::sync::Mutex<std::collections::HashMap<String, (String, Lock)>>,
 }
+
+/// A worker's scope as asked for: the two lists, as the manager wrote them.
+type Lock = (Vec<String>, Vec<String>);
 
 impl SpawnSubagent {
     /// `profiles` are the person's own, already loaded. Only native ones are
@@ -81,6 +89,7 @@ impl SpawnSubagent {
         sessions: PathBuf,
         parent: String,
         profiles: Vec<Profile>,
+        workspace: PathBuf,
     ) -> Option<Self> {
         let profiles: Vec<Profile> = profiles
             .into_iter()
@@ -92,6 +101,7 @@ impl SpawnSubagent {
             sessions,
             parent,
             profiles,
+            workspace,
             started: Default::default(),
         })
     }
@@ -144,8 +154,10 @@ impl Tool for SpawnSubagent {
          the files its profile allows) to a sub-agent that starts with a fresh context and \
          returns only a short report. Use it when the work needs many reads you do not want \
          in your own context. Write a complete brief: the sub-agent knows nothing of this \
-         conversation, and name the files it may change. It cannot run commands, and it is \
-         never allowed more than you are (in plan mode it cannot edit). If a sub-agent comes back with a question, answer it yourself \
+         conversation. A sub-agent that can edit must be given `files`, the only paths it may \
+         change, and may be given `locked`, paths it may not change even inside those (the \
+         test it must make pass). It cannot run commands, and it is never allowed more than \
+         you are (in plan mode it cannot edit). If a sub-agent comes back with a question, answer it yourself \
          if you can, or ask the user, then call this again with `resume` (its session) and \
          `answer` to let it go on."
     }
@@ -178,6 +190,19 @@ impl Tool for SpawnSubagent {
                     "type": "string",
                     "description": "The whole task, written out: what to find or check, \
                                     where to look, and what form the report should take.",
+                },
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "For a sub-agent that edits: the only files or folders it \
+                                    may change, relative to the workspace. Enforced: a write \
+                                    anywhere else is refused.",
+                },
+                "locked": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Files or folders it may not change, even inside `files`. \
+                                    Put the test it must make pass here. Enforced.",
                 },
                 "resume": {
                     "type": "string",
@@ -224,12 +249,36 @@ impl Tool for SpawnSubagent {
             ));
         }
         let registry = child_registry(tools.as_deref())?;
+        let list = |key: &str| -> Result<Vec<String>, String> {
+            match args.get(key) {
+                None | Some(Value::Null) => Ok(Vec::new()),
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .map(|i| i.as_str().map(str::to_owned))
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| format!("{key} must be a list of paths")),
+                Some(_) => Err(format!("{key} must be a list of paths")),
+            }
+        };
+        let (files, locked) = (list("files")?, list("locked")?);
+        // A worker that can edit with no scope may change anything in the
+        // workspace, which is what the lock exists to prevent. The manager
+        // names the files, so a forgotten list is an error, not a default.
+        let edits = EDITING.iter().any(|n| registry.get(n).is_some());
+        if edits && files.is_empty() {
+            return Err(format!(
+                "profile \"{profile}\" can edit files, so say which: put the only paths it \
+                 may change in `files`"
+            ));
+        }
+        // Checked now, so a bad list fails before any worker or log exists.
+        WriteLock::new(&self.workspace, &files, &locked)?;
         // Chosen now, so `announce` and `execute` agree on it.
         let session = self.next_session()?;
         self.started
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(session.clone(), found.name.clone());
+            .insert(session.clone(), (found.name.clone(), (files.clone(), locked.clone())));
         Ok(Box::new(Prepared {
             tool: self,
             profile: found,
@@ -237,6 +286,8 @@ impl Tool for SpawnSubagent {
             registry,
             session,
             answer: None,
+            files,
+            locked,
         }))
     }
 }
@@ -280,17 +331,23 @@ impl SpawnSubagent {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(session)
             .cloned();
-        let name = remembered
+        // The lock is part of what it was started as: a resume that dropped it
+        // would be a way round it. Both come from this process's memory, or,
+        // after a restart, from the parent's log (the first `subagent.start`
+        // of the session is the one that carries the scope the manager chose).
+        let (name, (files, locked)) = remembered
             .or_else(|| {
                 read_events(&log_path(&self.sessions, &self.parent))
                     .ok()
                     .and_then(|events| {
-                        events.into_iter().rev().find_map(|e| match e.payload {
+                        events.into_iter().find_map(|e| match e.payload {
                             EventPayload::SubagentStart {
                                 session: s,
                                 profile,
+                                files,
+                                locked,
                                 ..
-                            } if s == session => Some(profile),
+                            } if s == session => Some((profile, (files, locked))),
                             _ => None,
                         })
                     })
@@ -314,6 +371,8 @@ impl SpawnSubagent {
             registry,
             session: session.to_owned(),
             answer: Some(answer.to_owned()),
+            files,
+            locked,
         }))
     }
 
@@ -337,6 +396,9 @@ struct Prepared {
     session: String,
     /// Set when this runs a paused worker again: the manager's answer.
     answer: Option<String>,
+    /// The scope the worker was started with (see `security::lock`).
+    files: Vec<String>,
+    locked: Vec<String>,
 }
 
 impl Invocation for Prepared {
@@ -346,6 +408,8 @@ impl Invocation for Prepared {
             session: self.session.clone(),
             profile: self.profile.name.clone(),
             brief: self.brief.clone(),
+            files: self.files.clone(),
+            locked: self.locked.clone(),
         })
     }
 
@@ -386,6 +450,14 @@ impl Prepared {
         config.max_turns = CHILD_TURNS;
         config.max_tool_calls = CHILD_CALLS;
         config.max_output_bytes = ctx.max_output_bytes;
+        // Checked once more here, against the workspace the run really has.
+        // It was valid when the worker was prepared; a path may have turned
+        // into a link since. An empty scope is no lock at all (a reader).
+        match WriteLock::new(&ctx.workspace_root, &self.files, &self.locked) {
+            Ok(lock) if !lock.is_empty() => config.write_lock = Some(Arc::new(lock)),
+            Ok(_) => {}
+            Err(e) => return ToolOutcome::fail(format!("cannot start the sub-agent: {e}")),
+        }
         let edits = EDITING.iter().any(|n| self.registry.get(n).is_some());
         let runtime = Runtime::new(self.tool.provider.clone(), Arc::new(self.registry), config);
         // A fresh context: the profile's instructions and the brief, nothing
@@ -408,11 +480,10 @@ impl Prepared {
                 self.profile.name,
                 self.profile.instructions,
                 self.brief,
-                // NAIVE: which files it may change is the brief's word, kept by
-                // the manager dividing the work so no two workers share one.
-                // No code checks the paths yet.
+                // The lock holds the worker to its files; this tells it so, so
+                // it does not find out by being refused.
                 if edits {
-                    "You may change only the files the task names."
+                    "You may change only the files you were given, and nothing locked."
                 } else {
                     "You can only read."
                 }

@@ -27,6 +27,7 @@ async fn call(args: Value) -> ToolOutcome {
                 call_id: "t".into(),
                 artifacts_dir: None,
                 mode: forge::security::permissions::PermissionMode::Work,
+                write_lock: None,
             };
             invocation.execute(ctx).await
         }

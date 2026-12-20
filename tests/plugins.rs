@@ -397,3 +397,17 @@ fn review_tells_the_reviewer_to_look_not_touch_and_to_report_in_a_form_the_manag
 fn the_manager_tells_every_reviewer_to_load_review() {
     assert!(shipped("workflow:manager").contains("workflow:review"));
 }
+
+#[test]
+fn the_manager_puts_the_test_in_locked_and_the_listed_files_in_files_when_it_starts_a_writer() {
+    let text = shipped("workflow:manager");
+    // The parameter names of spawn_subagent: forge enforces them, the prose does not.
+    assert!(
+        text.contains("`files`") && text.contains("`locked`"),
+        "{text}"
+    );
+    assert!(
+        text.to_lowercase().contains("forge refuses"),
+        "it should say what forge does, not only ask"
+    );
+}
