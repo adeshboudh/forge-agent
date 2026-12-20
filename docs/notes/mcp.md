@@ -117,3 +117,26 @@ This is the server's contract applied locally. It does not make the server's beh
   permission layer is what limits the damage, not the prompt.
 - Tool retrieval (showing the model a shortlist of tools). It matters once servers bring dozens of
   tools; see the discussion of routing in `roadmap.md` §5.
+
+## Tried against a real server (2026-12-21)
+
+`@playwright/mcp` 0.0.88, installed with `npm install --ignore-scripts` into a scratch directory,
+started headless with the system Chromium (`--headless --isolated --executable-path`). Run with
+`tests/mcp_real_server.rs` (ignored by default, driven by `FORGE_MCP_SMOKE`).
+
+- The handshake, `tools/list`, schema compilation, the permission path and a call all worked on the
+  first run: 25 tools, 0 warnings, so every real `inputSchema` compiled and validated. `browser_navigate`
+  to a `data:` URL, then `browser_snapshot`, returned the page as an accessibility tree with element
+  refs (`[ref=e3]`), as text. That is the "structure, not pixels" design from the start of this work.
+- **25 tools is a lot of prompt.** Several are ones a person may not want offered at all
+  (`browser_run_code_unsafe`, `browser_evaluate`, `browser_file_upload`). We have no way to say "this
+  server, but only these tools". This is the first real case for an allowlist in `mcp.json`, and for
+  showing the model a shortlist instead of all 25.
+- **Every tool is `ExternalEffect`, including `browser_snapshot`, which only reads.** In work mode that
+  is one approval prompt per snapshot. Trusting the server's `readOnlyHint` is wrong (the spec calls
+  annotations untrusted), so the honest fix is a per-tool setting the *user* writes in `mcp.json`.
+- **The server's working directory is ours.** It wrote `.playwright-mcp/page-<time>.yml` into the
+  current directory (the repository) and referenced it from its reply. `McpClient::spawn` inherits the
+  cwd; a `cwd` field in the config would let a person point it elsewhere.
+- The page text arrives verbatim as the tool result, so a page can talk to the model. That is the
+  untrusted-results gap above, now with a real source of it.
