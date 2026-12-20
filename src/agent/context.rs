@@ -150,6 +150,7 @@ pub fn build_messages(history: &[Event]) -> Vec<ModelMessage> {
             EventPayload::RunEnd { .. }
             | EventPayload::RunOpen { .. }
             | EventPayload::ModeChange { .. }
+            | EventPayload::SessionRename { .. }
             | EventPayload::SubagentStart { .. }
             | EventPayload::ProjectInstructions { .. }
             | EventPayload::SkillManifest { .. }

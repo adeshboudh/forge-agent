@@ -963,7 +963,33 @@ impl App {
         {
             return self.start_skill(name.to_owned());
         }
+        // `/rename <name>` likewise: a name is a phrase, so it has spaces.
+        if key.code == KeyCode::Enter
+            && key.modifiers.is_empty()
+            && !matches!(&self.screen, Screen::Watch(w) if w.has_question())
+            && matches!(&self.screen, Screen::Watch(_))
+            && let Some(name) = commands::rename_arg(self.draft())
+        {
+            return self.rename(name.to_owned());
+        }
         self.on_screen_key(key, screen)
+    }
+
+    /// `/rename <name>`: record a name for the open session. The log is
+    /// written by `session::name::rename`, which refuses while a worker holds
+    /// it; the screen says so and keeps the draft, so it can be sent again.
+    fn rename(&mut self, name: String) -> Flow {
+        let Screen::Watch(watch) = &self.screen else {
+            return Flow::Continue;
+        };
+        match forge::session::name::rename(&self.sessions, &watch.id, &name) {
+            Ok(done) => {
+                self.set_draft(String::new());
+                self.notify_with(format!("named: {done}"), Level::Info);
+            }
+            Err(error) => self.notify(error.to_string()),
+        }
+        Flow::Continue
     }
 
     /// Put the agent's questions on the screen when it has stopped on some.
@@ -1263,6 +1289,8 @@ impl App {
                 None => self.notice_no_home(),
             },
             Cmd::Questions => self.open_questions(true),
+            // The header already says what it is called, so this is only the hint.
+            Cmd::Rename => self.notify_with("type /rename <new name>".into(), Level::Info),
             Cmd::Skill => {
                 let (workspace, home) = self.skill_dirs.clone();
                 let skills = forge::skills::with_builtin(forge::skills::discover(
@@ -1313,7 +1341,10 @@ impl App {
                                 Ok(s) => format!(
                                     "{:<17} {}",
                                     s.state.label(),
-                                    crate::render::one_line(s.prompt.as_deref().unwrap_or(""), 80)
+                                    crate::render::one_line(
+                                        s.name.as_deref().or(s.prompt.as_deref()).unwrap_or(""),
+                                        80
+                                    )
                                 ),
                                 Err(_) => "unreadable log".to_owned(),
                             };
@@ -2181,7 +2212,8 @@ mod tests {
         let mut app = watching(dir.path(), &rt);
         let shown = render(&app);
         println!("{shown}");
-        assert!(shown.contains("session s1"));
+        // The header: what it is called (its first message), then its id.
+        assert!(shown.lines().next().unwrap().contains("build it  s1"), "{shown}");
         assert!(shown.contains("› build it"), "{shown}");
         assert!(shown.contains("bash wants to run: runs a command"));
         assert!(shown.contains("make"), "the dialog shows the command");
@@ -2614,7 +2646,9 @@ mod tests {
             terminal.backend().buffer().clone()
         };
         let buf = frame(&app);
-        let (row, col) = (0..30u16)
+        let (row, col) = (1..30u16)
+            // From row 1: row 0 is the header, which now holds the session's name
+            // (its first message), and that holds this word too.
             .find_map(|y| {
                 let line: String = (0..120u16).map(|x| buf[(x, y)].symbol().to_owned()).collect();
                 // Cells, not bytes: glyphs before the text are wider in UTF-8.
@@ -2982,6 +3016,129 @@ mod tests {
         std::fs::write(root.join("skills/go/SKILL.md"), "---\ndescription: d\n---\nx\n").unwrap();
         app.skill_dirs = (PathBuf::from("/nonexistent"), Some(home.path().to_owned()));
         home
+    }
+
+    /// A finished session `id` in `dir`: one run, called what its first message said.
+    fn finished_log(dir: &Path, id: &str, input: &str) {
+        use forge::agent::events::StopReason;
+        use forge::session::EventLog;
+        let mut log = forge::session::store::JsonlSession::create(dir, id).unwrap();
+        for payload in [
+            EventPayload::RunStart {
+                input: input.into(),
+                cwd: "~/Projects/forge-agent".into(),
+                provider: "meta".into(),
+                model: "glm-5".into(),
+                context_window: None,
+                mode: None,
+            },
+            EventPayload::UserMessage { text: input.into() },
+            EventPayload::AssistantMessage { text: "done".into(), is_final: true },
+            EventPayload::RunEnd { reason: StopReason::FinalResponse },
+        ] {
+            log.append(1, payload).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_header_shows_what_the_session_is_called_and_its_id() {
+        let rt = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        finished_log(dir.path(), "s1", "add a --version flag");
+        let mut app = App::new(dir.path(), rt.handle().clone(), Vec::new());
+        app.open("s1").unwrap();
+        app.tick();
+        let shown = render(&app);
+        assert!(shown.contains("add a --version flag") && shown.contains("s1"), "{shown}");
+    }
+
+    #[test]
+    fn rename_names_a_finished_session_and_the_header_follows_the_log() {
+        let rt = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        finished_log(dir.path(), "s1", "add a --version flag");
+        let mut app = App::new(dir.path(), rt.handle().clone(), Vec::new());
+        app.open("s1").unwrap();
+        app.tick();
+        type_str(&mut app, "/rename Version flag, take two");
+        assert_eq!(app.on_key(press(KeyCode::Enter), SCREEN), Flow::Continue);
+        assert_eq!(app.draft(), "", "the line was a command, not a message");
+        app.tick();
+        let shown = render(&app);
+        let header = shown.lines().next().unwrap();
+        // The log's name is the new one. The header cuts it short while the
+        // "named:" notice is up, and the old name is gone from it.
+        assert!(matches!(&app.screen, Screen::Watch(w) if w.name() == Some("Version flag, take two")));
+        assert!(header.contains("Version fla") && header.contains("named:"), "{shown}");
+        assert!(!header.contains("add a --ver"), "the rename replaced the automatic name: {header}");
+        let text = std::fs::read_to_string(dir.path().join("s1.jsonl")).unwrap();
+        assert!(text.contains("session.rename") && text.contains("Version flag, take two"), "{text}");
+        // The line was never sent to the model as a message.
+        assert_eq!(text.matches("user.message").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn rename_on_a_running_session_says_why_and_keeps_what_was_typed() {
+        let rt = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        // Started and not ended, with no question open (Enter would answer that).
+        {
+            use forge::session::EventLog;
+            let mut log = forge::session::store::JsonlSession::create(dir.path(), "p1").unwrap();
+            log.append(1, EventPayload::RunStart {
+                input: "build it".into(),
+                cwd: "/w".into(),
+                provider: "meta".into(),
+                model: "glm-5".into(),
+                context_window: None,
+                mode: None,
+            })
+            .unwrap();
+        }
+        // A worker holds the log while it runs.
+        let _worker = forge::session::store::JsonlSession::open(dir.path(), "p1").unwrap();
+        let before = std::fs::read(dir.path().join("p1.jsonl")).unwrap();
+        let mut app = App::new(dir.path(), rt.handle().clone(), Vec::new());
+        app.open("p1").unwrap();
+        app.tick();
+        type_str(&mut app, "/rename Nope");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        let shown = render(&app);
+        assert!(shown.contains("is running"), "{shown}");
+        assert_eq!(app.draft(), "/rename Nope", "kept, so it can be sent again");
+        assert_eq!(std::fs::read(dir.path().join("p1.jsonl")).unwrap(), before);
+    }
+
+    #[test]
+    fn rename_alone_gives_the_hint_and_is_not_offered_before_a_session() {
+        let rt = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        finished_log(dir.path(), "s1", "add a --version flag");
+        let mut app = App::new(dir.path(), rt.handle().clone(), Vec::new());
+        type_str(&mut app, "/ren");
+        assert!(!render(&app).contains("/rename"), "{}", render(&app));
+        app.set_draft(String::new());
+        app.open("s1").unwrap();
+        app.tick();
+        type_str(&mut app, "/rename");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        let shown = render(&app);
+        assert!(shown.contains("type /rename"), "{shown}");
+    }
+
+    #[test]
+    fn the_sessions_list_shows_each_by_its_name() {
+        let rt = runtime();
+        let dir = tempfile::tempdir().unwrap();
+        finished_log(dir.path(), "s1", "add a --version flag");
+        finished_log(dir.path(), "s2", "fix the login redirect");
+        forge::session::name::rename(dir.path(), "s2", "Login bug").unwrap();
+        let mut app = App::new(dir.path(), rt.handle().clone(), Vec::new());
+        type_str(&mut app, "/sessions");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        let shown = render(&app);
+        assert!(shown.contains("add a --version flag") && shown.contains("Login bug"), "{shown}");
+        assert!(!shown.contains("fix the login redirect"), "the rename replaced it: {shown}");
     }
 
     #[test]

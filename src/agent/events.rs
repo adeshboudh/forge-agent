@@ -119,6 +119,11 @@ pub enum EventPayload {
     /// model.
     #[serde(rename = "mode.change")]
     ModeChange { from: String, to: String },
+    /// A person named the session. The latest one wins; without one, the name
+    /// is the first message of the first run (`session::name`). Written only
+    /// when no worker holds the log. Never sent to the model.
+    #[serde(rename = "session.rename")]
+    SessionRename { name: String },
     /// A sub-agent was started for this tool call. Its work is in its own
     /// session log (`session`); this parent log holds only that it began,
     /// which profile, and the brief it was given. How it ended is the
@@ -267,6 +272,7 @@ impl EventPayload {
             | Self::RunEnd { .. }
             | Self::RunOpen { .. }
             | Self::ModeChange { .. }
+            | Self::SessionRename { .. }
             | Self::SubagentStart { .. }
             | Self::ProjectInstructions { .. }
             | Self::SkillManifest { .. }

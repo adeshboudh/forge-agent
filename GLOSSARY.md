@@ -23,7 +23,7 @@ What a pane is running right now: a **shell** waiting at a prompt, a **command**
 The one terminal attached to the server at a time. It sets the pane sizes. A second one attaching takes over.
 
 **Session**
-An agent conversation and its event log. A space has one current session. Starting a new one leaves the old one resumable.
+An agent conversation and its event log. Its id is the log's file name and never changes; its name is derived from the log (a rename, else the first message) and a person can change it. A space has one current session. Starting a new one leaves the old one resumable.
 _Avoid_: using it for a space or a terminal
 
 **Main agent**

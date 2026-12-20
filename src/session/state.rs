@@ -96,6 +96,9 @@ const RECENT: usize = 5;
 #[derive(Debug)]
 pub struct Summary {
     pub state: SessionState,
+    /// What the session is called: a rename if there is one, else the first
+    /// message of the first run (`session::name`).
+    pub name: Option<String>,
     pub cwd: Option<String>,
     pub prompt: Option<String>,
     pub model: Option<String>,
@@ -124,8 +127,13 @@ pub fn summarize(dir: &Path, id: &str) -> Result<Summary, SessionError> {
         } => Some((cwd.clone(), input.clone(), model.clone(), *context_window)),
         _ => None,
     });
+    let mut name = super::name::Name::default();
+    for event in &events {
+        name.see(&event.payload);
+    }
     Ok(Summary {
         state: derive(&events, held),
+        name: name.get().map(str::to_owned),
         cwd: latest.as_ref().map(|(cwd, ..)| cwd.clone()),
         prompt: latest.as_ref().map(|(_, input, ..)| input.clone()),
         model: latest.as_ref().map(|(_, _, model, _)| model.clone()),

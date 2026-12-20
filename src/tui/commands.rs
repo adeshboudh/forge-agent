@@ -24,6 +24,7 @@ pub enum Cmd {
     Plugins,
     Questions,
     Sessions,
+    Rename,
     Skill,
     Skills,
     Subagents,
@@ -121,6 +122,13 @@ pub const ALL: &[Command] = &[
         in_session: true,
     },
     Command {
+        name: "rename",
+        aliases: &[],
+        help: "name this session: /rename <name>",
+        cmd: Cmd::Rename,
+        in_session: true,
+    },
+    Command {
         name: "sessions",
         aliases: &["resume"],
         help: "switch to another session",
@@ -164,6 +172,14 @@ pub fn query(draft: &str) -> Option<&str> {
 pub fn skill_arg(draft: &str) -> Option<&str> {
     let name = draft.strip_prefix("/skill ")?.trim();
     (!name.is_empty() && !name.contains(char::is_whitespace)).then_some(name)
+}
+
+/// The name in a finished `/rename <name>` line: everything after the command,
+/// which may hold spaces (a name is a phrase). Like `skill_arg`, the popup never
+/// sees it, because `query` stops at the first space.
+pub fn rename_arg(draft: &str) -> Option<&str> {
+    let name = draft.strip_prefix("/rename ")?.trim();
+    (!name.is_empty()).then_some(name)
 }
 
 /// The commands `query` matches, best first. NAIVE: names (and aliases) that
@@ -279,6 +295,7 @@ mod tests {
                 "new",
                 "plugins",
                 "questions",
+                "rename",
                 "sessions",
                 "skill",
                 "skills",

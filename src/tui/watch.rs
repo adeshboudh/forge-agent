@@ -207,6 +207,8 @@ impl Sub {
 
 pub struct Watch {
     pub id: String,
+    /// What the session is called, followed from the log as it replays.
+    name: forge::session::name::Name,
     follower: Follower,
     first_poll: bool,
     rows: Vec<Row>,
@@ -317,6 +319,7 @@ impl Watch {
         }
         Ok(Self {
             id: id.to_owned(),
+            name: Default::default(),
             follower: Follower::new(path),
             first_poll: true,
             rows: Vec::new(),
@@ -383,7 +386,13 @@ impl Watch {
         Ok(())
     }
 
+    /// The session's name: a rename, else its first message.
+    pub fn name(&self) -> Option<&str> {
+        self.name.get()
+    }
+
     fn apply(&mut self, payload: &EventPayload) {
+        self.name.see(payload);
         // Read from the call, not the result: the log is the session, so the
         // same questions are found by a screen opened after the run ended.
         if let EventPayload::ToolCall { id, tool, args } = payload
@@ -2559,8 +2568,14 @@ fn draw_header(frame: &mut Frame, area: Rect, watch: &Watch, level: Level, tick:
     let left_spans = vec![
         Span::styled(spark(mood), Style::new().fg(GLOW)),
         Span::styled("forge", Style::new().fg(AMBER).add_modifier(Modifier::BOLD)),
-        Span::styled("  session ", dim),
-        Span::raw(one_line(&watch.id, 40)),
+        Span::raw("  "),
+        // A notice is the more urgent thing in this row ("is running", an error),
+        // so the name gives way to it.
+        Span::raw(one_line(
+            watch.name().unwrap_or("untitled"),
+            if watch.notice.is_some() { 12 } else { 28 },
+        )),
+        Span::styled(format!("  {}", one_line(&watch.id, 40)), dim),
     ];
     let left = Line::from(left_spans);
     let mut room = (area.width as usize).saturating_sub(left.width() + 2);
@@ -2703,6 +2718,7 @@ mod tests {
     fn watch() -> Watch {
         Watch {
             id: "1111-1".into(),
+            name: Default::default(),
             follower: Follower::new("/nonexistent".into()),
             first_poll: false,
             rows: Vec::new(),
@@ -4464,7 +4480,7 @@ mod tests {
             "{head}"
         );
         assert!(head.contains("saved  │ git main"), "{head}");
-        assert!(head.find("session").unwrap() < 40, "{head}");
+        assert!(head.find("1111-1").unwrap() < 40, "{head}");
         // Spend and mode are not in the header any more.
         assert!(!head.contains("tokens") && !head.contains("work"), "{head}");
         let side: String = shown

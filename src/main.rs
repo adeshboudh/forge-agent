@@ -150,6 +150,15 @@ enum Command {
         #[command(subcommand)]
         action: PluginAction,
     },
+    /// Give a finished session a name (`forge ps` shows it). Without one, a
+    /// session is called what its first message said.
+    Rename {
+        /// The id `forge ps` shows.
+        id: String,
+        /// The new name (several words are fine).
+        #[arg(required = true)]
+        name: Vec<String>,
+    },
     /// Add single skills from a git repository or a folder.
     Skill {
         #[command(subcommand)]
@@ -307,6 +316,7 @@ async fn main() -> ExitCode {
         Some(Command::Agents) => return agents(),
         Some(Command::Plugin { action }) => return plugin(action).await,
         Some(Command::Skill { action }) => return skill(action).await,
+        Some(Command::Rename { id, name }) => return rename(id, &name.join(" ")),
         None => {}
     }
 
@@ -839,6 +849,24 @@ async fn skill(action: &SkillAction) -> ExitCode {
         }
     };
     ExitCode::from(code.unwrap_or(1))
+}
+
+/// `forge rename <id> <name...>`. The work is `session::name::rename`.
+fn rename(id: &str, name: &str) -> ExitCode {
+    let Some(home) = forge::platform::home_dir() else {
+        eprintln!("forge rename: {NO_HOME}");
+        return ExitCode::from(USAGE);
+    };
+    match forge::session::name::rename(&sessions_dir(&home), id, name) {
+        Ok(done) => {
+            println!("{id} is now called: {done}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("forge rename: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn agents() -> ExitCode {

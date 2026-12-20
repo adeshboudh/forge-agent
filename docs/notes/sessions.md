@@ -62,3 +62,34 @@ for it wait for the terminal view, which exists so far only as a design sample; 
 up; socket paths over about 100 bytes will not bind.
 
 Still missing: `fsync`, and a way to pick a session without copying its id (prefix match, or "the latest here").
+
+## Session name and id (2026-12-20)
+
+The id is the log's file name (`<ms>-<pid>`, from `new_session_id`); it never changes and is what `--resume`,
+`attach` and `cancel` take. It is long to copy, which was already labeled NAIVE. The header, `/sessions` and
+`forge ps` now show a name beside it.
+
+The name is derived, never stored in a file of its own (`session/name.rs`): the latest `session.rename`
+event, else the first message of the first run, cut to one line of 60 characters. A later run does not
+rename it. `forge ps` has a NAME column (it replaced PROMPT, which was the latest run's message; for a
+session with one run they are the same). The header shows `forge  <name>  <id>`; while a notice is up the
+name is cut to 12 characters, because the notice is the more urgent thing in that row.
+
+Rename: `/rename <name>` in the TUI and `forge rename <id> <name...>`. Both call `session::name::rename`,
+which appends one `session.rename` line. The event is never sent to the model (`context.rs`).
+
+Not looked at: how Claude Code, Codex and pi store a title. I believe Claude Code keeps one in its transcript
+and generates it with a model, but I have not read their source, so this is a guess, not a source.
+
+NAIVE, labeled:
+- The automatic name is the first message, not a model-written title. A title is nicer and costs a request.
+- Rename works only when no worker holds the log (`is_held`). A running session has one writer; a second one
+  appending would race it for `seq`. Renaming a running one needs a control-socket request the worker turns
+  into the event, as `SetMode` becomes `mode.change`. Next step.
+- No way to clear a custom name back to the automatic one. An empty name is refused.
+- Names are not unique and not used to find a session: `--resume`, `attach` and `cancel` still take the id.
+
+Evidence: 10 tests in `tests/session_name.rs` (the break-it checks on the running-session check, the
+first-run-only rule, control characters and the order custom/automatic each failed a test), 5 TUI tests, 2
+tests of the real binary (`tests/rename_cli.rs`). Found by a test: with a long name in the header, a notice
+(such as the one saying a session is running) was squeezed out, hence the 12-character cap while one is up.

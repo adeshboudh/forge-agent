@@ -164,6 +164,7 @@ pub fn describe(payload: &EventPayload) -> Vec<String> {
         EventPayload::ModeChange { from, to } => {
             vec![format!("mode: {} to {}", clean(from), clean(to))]
         }
+        EventPayload::SessionRename { name } => vec![format!("named: {}", clean(name))],
         EventPayload::RunOpen { facts } => {
             let mut lines = vec!["left open:".to_owned()];
             lines.extend(facts.iter().map(|f| format!("  - {}", clean(f))));
@@ -249,7 +250,7 @@ pub fn session_table(sessions: &[Listed], now: SystemTime) -> String {
                     id,
                     s.state.label().into(),
                     age,
-                    one_line(s.prompt.as_deref().unwrap_or(""), 50),
+                    one_line(s.name.as_deref().unwrap_or(""), 50),
                     one_line(s.cwd.as_deref().unwrap_or(""), 200),
                 ],
                 Err(error) => [
@@ -263,7 +264,7 @@ pub fn session_table(sessions: &[Listed], now: SystemTime) -> String {
         })
         .collect();
 
-    let header = ["ID", "STATE", "AGE", "PROMPT", "CWD"].map(String::from);
+    let header = ["ID", "STATE", "AGE", "NAME", "CWD"].map(String::from);
     // The last column is not padded, so a long path cannot widen the others.
     let widths: [usize; 4] = std::array::from_fn(|i| {
         rows.iter()
@@ -310,6 +311,7 @@ mod tests {
             modified: SystemTime::now(),
             summary: Ok(Summary {
                 state,
+                name: Some(prompt.into()),
                 cwd: Some(cwd.into()),
                 prompt: Some(prompt.into()),
                 model: None,
