@@ -21,3 +21,13 @@ The folder name is the plugin's name, so keep it `workflow`: the skills refer to
 `manager` starts workers with `spawn_subagent`, so it needs two profiles in `~/.forge-agent/agents/`: one that may edit (the writer) and one that is read-only (the reviewer). A plugin cannot ship profiles yet; `manager` tells you which to add if they are missing.
 
 Hooks, commands and MCP servers are not part of this plugin, and forge would not load them from one.
+
+## Profiles
+
+`profiles/writer.md` and `profiles/reviewer.md` are the two sub-agent profiles the `manager` skill uses. A plugin cannot install a profile (a profile chooses which tools a worker has, so only you may add one). Copy them yourself:
+
+```
+cp plugins/workflow/profiles/*.md ~/.forge-agent/agents/
+```
+
+The writer may read and edit files but has no shell: the manager runs the test and sends the first failing line back. The reviewer cannot edit.

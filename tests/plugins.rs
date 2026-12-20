@@ -316,7 +316,7 @@ fn build_tells_the_writer_the_rules_the_managers_checks_rely_on() {
         "only the files",       // git diff --name-only is checked against the list
         "smallest change",      // no extra work beyond the checkpoint
         "ask_manager",          // the way out when the test looks wrong
-        "failing output",       // what a failed attempt reports
+        "not run: i have no shell", // the report never claims a result
         "do not say it passes", // the manager runs Done when itself
     ] {
         assert!(text.contains(rule), "build must say: {rule}");
@@ -410,4 +410,72 @@ fn the_manager_puts_the_test_in_locked_and_the_listed_files_in_files_when_it_sta
         text.to_lowercase().contains("forge refuses"),
         "it should say what forge does, not only ask"
     );
+}
+
+/// A worker has no shell (`bash` is not in subagent.rs `EDITING`), so a skill
+/// that tells it to run a command sends it looking for a tool it does not have.
+#[test]
+fn build_does_not_tell_a_worker_to_run_anything() {
+    let text = shipped("workflow:build").to_lowercase();
+    for phrase in [
+        "run the test first",
+        "run the command you were given",
+        "run it again",
+        "run the same command",
+    ] {
+        assert!(!text.contains(phrase), "build still says: {phrase}");
+    }
+    for rule in [
+        "no shell",          // the reason, said once
+        "not run",           // the report says so, never "passes"
+        "read the test",     // how it works without running
+        "the manager runs",  // who closes the loop
+    ] {
+        assert!(text.contains(rule), "build must say: {rule}");
+    }
+}
+
+#[test]
+fn the_manager_sends_the_failing_output_back_to_the_worker() {
+    let text = shipped("workflow:manager").to_lowercase();
+    assert!(text.contains("resume"), "manager must say to resume the worker");
+    assert!(text.contains("first failing line"), "manager must paste the failure");
+}
+
+/// The writer and reviewer profiles ship with the plugin, as files to copy into
+/// `~/.forge-agent/agents/`. Plugins never install profiles themselves.
+fn shipped_profiles() -> forge::agents::profile::Loaded {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/workflow/profiles");
+    forge::agents::profile::load(&dir)
+}
+
+#[test]
+fn the_writer_profile_may_edit_and_nothing_more() {
+    let loaded = shipped_profiles();
+    assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+    let writer = loaded.profiles.iter().find(|p| p.name == "writer").expect("writer");
+    let forge::agents::profile::Kind::Native { tools, model } = &writer.kind else {
+        panic!("writer must be native");
+    };
+    assert!(model.is_none(), "writer runs on the main model");
+    let tools = tools.clone().expect("writer lists its tools");
+    for t in ["read_file", "grep", "find_files", "list_directory", "write_file", "edit_file"] {
+        assert!(tools.iter().any(|x| x == t), "writer lacks {t}");
+    }
+    assert!(!tools.iter().any(|x| x == "bash"), "a worker has no shell");
+    assert!(writer.instructions.contains("workflow:build"));
+}
+
+#[test]
+fn the_reviewer_profile_cannot_edit() {
+    let loaded = shipped_profiles();
+    let reviewer = loaded.profiles.iter().find(|p| p.name == "reviewer").expect("reviewer");
+    let forge::agents::profile::Kind::Native { tools, .. } = &reviewer.kind else {
+        panic!("reviewer must be native");
+    };
+    let tools = tools.clone().expect("reviewer lists its tools");
+    for t in ["write_file", "edit_file", "bash"] {
+        assert!(!tools.iter().any(|x| x == t), "reviewer has {t}");
+    }
+    assert!(reviewer.instructions.contains("workflow:review"));
 }

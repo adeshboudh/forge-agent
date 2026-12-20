@@ -27,7 +27,7 @@ Read the plan, run checks, read what workers report. Do not read source files to
 **3. Check the worker, not its words.** When it returns:
 - Read forge's record under its reply. If the reply says it changed files and the record shows none, it did not.
 - `git diff --name-only`: every changed file must be in the checkpoint's `Files`, and the test must be unchanged. If not, discard the extra changes and send it back.
-- Run `Done when` yourself. A worker saying "passes" is not a result.
+- Run `Done when` yourself. A worker has no shell and cannot have run it, so a worker saying "passes" is a guess. Red: `resume` the worker with the first failing line of the real output, pasted exactly, and say nothing else about the cause.
 
 **4. Review.** Spawn a second worker on a read-only profile with a fresh context. Start its brief with "Load the skill `workflow:review` first". Give it the checkpoint, the test and the diff command, and ask for bugs, missing cases from the plan's edge cases, and anything the test does not prove. Judge each finding yourself: fix what is real, say why when you reject one.
 
