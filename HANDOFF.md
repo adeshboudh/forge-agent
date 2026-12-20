@@ -1,7 +1,13 @@
 # Handoff: resuming forge-agent on another machine
 
 Written 2026-12-14 at commit `6993f6a`, updated 2026-12-15 for the typing step on branch `feat/rust-core`. Delete or rewrite this file when you pick the work up;
-it is a snapshot, not documentation. The conversation that produced the code does not travel (Claude Code's memory and
+it is a snapshot, not documentation.
+
+> **Superseded since this was written (2026-12-20):** the PTY tools, the terminals strip (F2/F3, Tab) and the `tests/pty.rs`
+> tests were removed (`docs/notes/pty-pane.md`). Bare `forge` now opens the full-screen interface; the line chat is
+> `forge --plain`. Sessions have names and `forge rename`; plugins and skills have `forge plugin` / `forge skill`; there are
+> more install channels. The live reference is `docs/COMMANDS.md` and `docs/notes/distribution.md`. Where a line below
+> disagrees, those and the code win. The conversation that produced the code does not travel (Claude Code's memory and
 transcripts live under `~/.claude` on the old machine), so this file and `docs/notes/` are the memory.
 
 **Read first, in order:** `AGENTS.md` (what this is, the rules), `CLAUDE.md` (how the assistant must behave: this is a
@@ -106,7 +112,7 @@ are unpushed until you push**; see the git log):
 
 - **Compaction** (prune tier 1, checkpoint tier 2), **resume** (`--resume`, repairs calls a crash left unanswered),
   `forge ps`, `--detach` workers, `forge attach`, `forge cancel`, the per-session **control socket**.
-- **PTY tools** (`pty_start`, `pty_write`, `pty_close`) and the **interactive chat** (`forge` with no prompt).
+- ~~**PTY tools**~~ (removed later) and the **interactive chat** (then `forge` with no prompt; now `forge --plain`).
 - **`forge tui`** (ratatui 0.30):
   - fleet view with CPU and RAM in the status bar (Linux only);
   - the detail pane: model, turn, a context gauge with the 75% compaction mark, the latest events;
@@ -117,8 +123,7 @@ are unpushed until you push**; see the git log):
   - **typing to a running session** (`i`, Enter sends, Esc stops typing): the message is queued and read at the start of the
     session's next turn (`docs/notes/steering.md`);
   - **deny with a reason**: with a question open, `i`, type, Enter queues the reason and then denies;
-  - **terminals strip**: the session's terminals under the events, Tab cycles, F2 zooms, **F3 types a line into the
-    selected terminal** (`docs/notes/pty-pane.md`).
+  - ~~**terminals strip**~~ (removed later; `docs/notes/pty-pane.md` records why).
 
 Every design decision has a note in `docs/notes/` with what real systems do (pi, Codex CLI) and what was rejected. Notes
 that matter for what is next: `steering.md`, `pty-pane.md`, `pty.md`, `tui.md`.
@@ -187,7 +192,7 @@ them in plain terms with a recommendation. Do not push, delete or publish anythi
 
 ## Providers and `/connect` (added 2026-12-15, after the PTY steps)
 
-Read `docs/notes/providers.md`. In short: `forge` with no prompt, then `/connect` (or `/login`) picks a provider from a small
+Read `docs/notes/providers.md`. In short: `forge` (it opens the screen), then `/connect` (or `/login`) picks a provider from a small
 catalog, takes the key with terminal echo off, lists the models, **probes the chosen model with a real tool call**
 (`qualify`), and only then stores the key (`~/.forge-agent/credentials.json`, 0600) and selects the model
 (`selection.json`). `/logout` removes it. A new session starts with what was selected; the env var still wins over the stored key.
