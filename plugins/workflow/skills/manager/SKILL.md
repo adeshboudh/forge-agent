@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 Run an approved plan. You hold the status and write the tests. Workers write the code. Nothing is done until your own check says so.
 
-Start from `docs/work/<name>/plan.md`. If it is missing or not approved, stop and tell the user to run `clarify` and `plan`. Do not commit, push, or close tickets: the user does.
+Start from `docs/work/<name>/plan.md`. If it is missing or not approved, stop and tell the user to run `workflow:clarify` and `workflow:plan`. Do not commit, push, or close tickets: the user does.
 
 ## Keep your context small
 
@@ -20,20 +20,20 @@ Read the plan, run checks, read what workers report. Do not read source files to
 
 ## For each checkpoint with no open blocker
 
-**1. Write the test.** Write the test named in `Test first`, yourself. Run it. It must fail, for the reason the plan gave. If it passes already, it proves nothing: fix the test, or tell the user the checkpoint is not needed. If it fails for another reason, the test is wrong: fix it.
+**1. Write the test.** Load `workflow:test` and follow it: you write the test, you run it red for the plan's reason, and you try to break it after green.
 
-**2. Brief a writer.** Use `spawn_subagent` with a profile that may edit. The brief holds the whole task: what to deliver, the files it may change, the test it must make pass, and the command. Say plainly: do not edit the test, change nothing outside those files, and use `ask_manager` if the test looks wrong. If no profile can edit, tell the user which one to add and stop.
+**2. Brief a writer.** Use `spawn_subagent` with a profile that may edit. Start the brief with "Load the skill `workflow:build` first". It holds the whole task: what to deliver, the files it may change, the test it must make pass, and the command. Say plainly: do not edit the test, change nothing outside those files, and use `ask_manager` if the test looks wrong. If no profile can edit, tell the user which one to add and stop.
 
 **3. Check the worker, not its words.** When it returns:
 - Read forge's record under its reply. If the reply says it changed files and the record shows none, it did not.
 - `git diff --name-only`: every changed file must be in the checkpoint's `Files`, and the test must be unchanged. If not, discard the extra changes and send it back.
 - Run `Done when` yourself. A worker saying "passes" is not a result.
 
-**4. Review.** Spawn a second worker on a read-only profile with a fresh context. Give it the checkpoint, the test and the diff command, and ask for bugs, missing cases from the plan's edge cases, and anything the test does not prove. Judge each finding yourself: fix what is real, say why when you reject one.
+**4. Review.** Spawn a second worker on a read-only profile with a fresh context. Start its brief with "Load the skill `workflow:review` first". Give it the checkpoint, the test and the diff command, and ask for bugs, missing cases from the plan's edge cases, and anything the test does not prove. Judge each finding yourself: fix what is real, say why when you reject one.
 
 **5. Fix.** A real finding or a red check goes back to a writer as a new brief with the exact failure. Two rounds at most per checkpoint. After two, stop and ask the user: say what failed, what you tried, and what you think is wrong.
 
-**6. Tick.** Run `Done when` once more after the last change. Green: tick the box and move on.
+**6. Tick.** Run `Done when` once more after the last change, and do the break-it check from `workflow:test` on anything risky. Green: tick the box and move on.
 
 ## Finish
 

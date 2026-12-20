@@ -74,7 +74,7 @@ fn load(skill: &Skill, ctx: &ToolContext) -> ToolOutcome {
                 bytes: text.len() as u64,
             },
         ),
-        None => match skills::read(&skill.path, &ctx.workspace_root) {
+        None => match skills::read_skill(skill, &ctx.workspace_root) {
             Ok(file) => (WARNING, file),
             Err(reason) => return ToolOutcome::fail(format!("Cannot load skill {name}: {reason}")),
         },

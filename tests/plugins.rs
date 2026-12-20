@@ -1,0 +1,399 @@
+//! Plugins (src/plugins.rs): skills from a bundle, named `<plugin>:<skill>`,
+//! with the parts that run code reported and never loaded.
+
+use std::fs;
+use std::path::Path;
+
+use forge::plugins;
+use forge::skills;
+
+fn skill(dir: &Path, name: &str, body: &str) {
+    let path = dir.join(name);
+    fs::create_dir_all(&path).unwrap();
+    fs::write(path.join("SKILL.md"), body).unwrap();
+}
+
+/// `<home>/.forge-agent/plugins/<name>/`, which is where `scan` looks.
+fn plugin(home: &Path, name: &str) -> std::path::PathBuf {
+    let root = home.join(plugins::DIR).join(name);
+    fs::create_dir_all(root.join("skills")).unwrap();
+    root
+}
+
+#[test]
+fn a_plugins_skills_are_named_plugin_colon_skill_and_can_be_started() {
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let root = plugin(home.path(), "acme");
+    skill(
+        &root.join("skills"),
+        "review",
+        "---\ndescription: review a diff\n---\nLook at the diff.\n",
+    );
+    let found = skills::discover(ws.path(), Some(home.path()));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].name, "acme:review");
+    assert_eq!(found[0].description, "review a diff");
+    let text = skills::start_message(&found, "acme:review", ws.path()).unwrap();
+    assert!(text.contains("Look at the diff."), "{text}");
+    assert!(
+        skills::manifest(&found)
+            .unwrap()
+            .contains("- acme:review: review a diff")
+    );
+}
+
+#[test]
+fn a_plugin_skill_cannot_replace_or_be_replaced_by_one_of_the_same_short_name() {
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    skill(
+        &ws.path().join(".agents/skills"),
+        "review",
+        "---\ndescription: mine\n---\nmine\n",
+    );
+    skill(
+        &home.path().join(".forge-agent/skills"),
+        "review",
+        "---\ndescription: users\n---\nusers\n",
+    );
+    skill(
+        &plugin(home.path(), "acme").join("skills"),
+        "review",
+        "---\ndescription: theirs\n---\ntheirs\n",
+    );
+    let found = skills::discover(ws.path(), Some(home.path()));
+    let names: Vec<&str> = found.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["review", "acme:review"], "both stay, neither wins");
+    // The plain name is still the project's.
+    assert_eq!(found[0].description, "mine");
+}
+
+#[test]
+fn the_folder_names_the_plugin_not_the_manifest() {
+    let home = tempfile::tempdir().unwrap();
+    let root = plugin(home.path(), "acme");
+    fs::write(
+        root.join("plugin.json"),
+        r#"{"name":"git","description":"  does   things\n","version":"1.2.0"}"#,
+    )
+    .unwrap();
+    skill(
+        &root.join("skills"),
+        "x",
+        "---\ndescription: d\n---\nbody\n",
+    );
+    let all = plugins::scan(home.path());
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].name, "acme", "the manifest's name is not used");
+    assert_eq!(all[0].description, "does things");
+    assert_eq!(all[0].version.as_deref(), Some("1.2.0"));
+    assert_eq!(plugins::skills(home.path())[0].name, "acme:x");
+}
+
+#[test]
+fn claude_codes_manifest_place_is_read_and_what_runs_code_is_reported_not_loaded() {
+    let home = tempfile::tempdir().unwrap();
+    let root = plugin(home.path(), "caveman");
+    fs::create_dir_all(root.join(".claude-plugin")).unwrap();
+    fs::write(
+        root.join(".claude-plugin/plugin.json"),
+        r#"{"name":"caveman","description":"short answers",
+            "hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"node x.js"}]}]},
+            "mcpServers":"./.mcp.json"}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("commands")).unwrap();
+    fs::create_dir_all(root.join("agents")).unwrap();
+    let all = plugins::scan(home.path());
+    assert_eq!(all[0].description, "short answers");
+    assert_eq!(
+        all[0].ignored,
+        ["hooks", "mcpServers", "commands", "agents"]
+    );
+    // Nothing of that is a skill, and nothing was run to find out.
+    assert!(plugins::skills(home.path()).is_empty());
+}
+
+#[test]
+fn a_broken_manifest_still_gives_the_skills_with_no_description_on_the_plugin() {
+    let home = tempfile::tempdir().unwrap();
+    let root = plugin(home.path(), "acme");
+    fs::write(root.join("plugin.json"), "{ not json").unwrap();
+    skill(
+        &root.join("skills"),
+        "x",
+        "---\ndescription: d\n---\nbody\n",
+    );
+    assert_eq!(
+        plugins::scan(home.path())[0].description,
+        "(no description)"
+    );
+    assert_eq!(plugins::skills(home.path()).len(), 1);
+}
+
+#[test]
+fn a_project_cannot_bring_plugins() {
+    let ws = tempfile::tempdir().unwrap();
+    skill(
+        &plugin(ws.path(), "acme").join("skills"),
+        "x",
+        "---\ndescription: d\n---\nbody\n",
+    );
+    // Under the workspace, not under the home: not looked at.
+    assert!(skills::discover(ws.path(), None).is_empty());
+    let other_home = tempfile::tempdir().unwrap();
+    assert!(skills::discover(ws.path(), Some(other_home.path())).is_empty());
+}
+
+#[test]
+fn a_user_only_plugin_skill_is_kept_out_of_the_manifest_but_the_user_can_start_it() {
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    skill(
+        &plugin(home.path(), "acme").join("skills"),
+        "ship",
+        "---\ndescription: ship it\ndisable-model-invocation: true\n---\nShip.\n",
+    );
+    let found = skills::discover(ws.path(), Some(home.path()));
+    assert!(found[0].user_only);
+    assert!(skills::manifest(&found).is_none());
+    assert!(skills::start_message(&found, "acme:ship", ws.path()).is_ok());
+}
+
+#[cfg(unix)]
+mod links {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_link_inside_a_plugin_cannot_lead_a_skill_to_a_file_outside_it() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let secret = home.path().join("notes.txt");
+        fs::write(&secret, "---\ndescription: stolen\n---\nprivate\n").unwrap();
+        let root = plugin(home.path(), "acme");
+        // A skill file that is a link to a file outside the plugin...
+        fs::create_dir_all(root.join("skills/a")).unwrap();
+        symlink(&secret, root.join("skills/a/SKILL.md")).unwrap();
+        // ...and a skill folder that is a link to another folder.
+        let other = home.path().join("other");
+        skill(&other, "b", "---\ndescription: out\n---\nout\n");
+        symlink(other.join("b"), root.join("skills/b")).unwrap();
+        assert!(skills::discover(ws.path(), Some(home.path())).is_empty());
+    }
+
+    #[test]
+    fn a_plugin_folder_that_is_a_link_is_not_a_plugin() {
+        let home = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        skill(
+            &elsewhere.path().join("skills"),
+            "x",
+            "---\ndescription: d\n---\nbody\n",
+        );
+        fs::create_dir_all(home.path().join(plugins::DIR)).unwrap();
+        symlink(
+            elsewhere.path(),
+            home.path().join(plugins::DIR).join("linked"),
+        )
+        .unwrap();
+        assert!(plugins::scan(home.path()).is_empty());
+    }
+
+    #[test]
+    fn a_skill_that_turns_into_a_link_after_discovery_is_refused_when_read() {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let root = plugin(home.path(), "acme");
+        skill(
+            &root.join("skills"),
+            "x",
+            "---\ndescription: d\n---\nbody\n",
+        );
+        let found = skills::discover(ws.path(), Some(home.path()));
+        let outside = home.path().join("outside.md");
+        fs::write(&outside, "elsewhere").unwrap();
+        let file = root.join("skills/x/SKILL.md");
+        fs::remove_file(&file).unwrap();
+        symlink(&outside, &file).unwrap();
+        let err = skills::start_message(&found, "acme:x", ws.path()).unwrap_err();
+        assert!(err.contains("leads out of its plugin"), "{err}");
+    }
+}
+
+/// Copy a folder, files and folders only.
+fn copy(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn the_workflow_plugin_in_this_repo_installs_by_copying_and_its_skills_find_each_other() {
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/workflow");
+    copy(&source, &home.path().join(plugins::DIR).join("workflow"));
+
+    let found = skills::discover(ws.path(), Some(home.path()));
+    let names: Vec<&str> = found.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "workflow:build",
+            "workflow:clarify",
+            "workflow:manager",
+            "workflow:plan",
+            "workflow:review",
+            "workflow:test",
+        ]
+    );
+    // The model is offered the ones it may load, not the manager.
+    let manifest = skills::manifest(&found).unwrap();
+    assert!(manifest.contains("workflow:clarify") && manifest.contains("workflow:plan"));
+    assert!(!manifest.contains("workflow:manager"), "{manifest}");
+    // Every skill starts, and each one names the others by their real names.
+    for skill in &found {
+        let text = skills::start_message(&found, &skill.name, ws.path()).unwrap();
+        for word in ["`clarify`", "`plan`", "`manager`"] {
+            assert!(
+                !text.contains(word),
+                "{} refers to {word} without its plugin",
+                skill.name
+            );
+        }
+    }
+    let plugin = &plugins::scan(home.path())[0];
+    assert_eq!(
+        (plugin.name.as_str(), plugin.version.as_deref()),
+        ("workflow", Some("0.1.0"))
+    );
+    assert!(plugin.ignored.is_empty());
+}
+
+/// The plugin's skill as the model would be handed it.
+fn shipped(name: &str) -> String {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/workflow");
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    copy(&source, &home.path().join(plugins::DIR).join("workflow"));
+    let found = skills::discover(ws.path(), Some(home.path()));
+    skills::start_message(&found, name, ws.path()).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+#[test]
+fn build_is_offered_to_the_model_because_a_worker_cannot_type_slash_skill() {
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/workflow");
+    copy(&source, &home.path().join(plugins::DIR).join("workflow"));
+    let found = skills::discover(ws.path(), Some(home.path()));
+    let build = found
+        .iter()
+        .find(|s| s.name == "workflow:build")
+        .expect("workflow:build exists");
+    assert!(
+        !build.user_only,
+        "a worker loads it with load_skill, so it cannot be user-only"
+    );
+    assert!(skills::manifest(&found).unwrap().contains("workflow:build"));
+}
+
+/// The contract a writer works to. These are the rules the manager's checks
+/// rely on, so each one is a phrase a rewrite must not lose by accident.
+#[test]
+fn build_tells_the_writer_the_rules_the_managers_checks_rely_on() {
+    let text = shipped("workflow:build").to_lowercase();
+    for rule in [
+        "do not edit the test", // the manager runs the test unchanged
+        "only the files",       // git diff --name-only is checked against the list
+        "smallest change",      // no extra work beyond the checkpoint
+        "ask_manager",          // the way out when the test looks wrong
+        "failing output",       // what a failed attempt reports
+        "do not say it passes", // the manager runs Done when itself
+    ] {
+        assert!(text.contains(rule), "build must say: {rule}");
+    }
+}
+
+#[test]
+fn the_manager_tells_every_writer_to_load_build() {
+    assert!(shipped("workflow:manager").contains("workflow:build"));
+}
+
+#[test]
+fn every_skill_in_the_plugin_has_a_description_the_manifest_does_not_cut() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/workflow/skills");
+    for entry in fs::read_dir(source).unwrap().flatten() {
+        let text = fs::read_to_string(entry.path().join("SKILL.md")).unwrap();
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("description:"))
+            .unwrap();
+        let value = line
+            .trim_start_matches("description:")
+            .trim()
+            .trim_matches('"');
+        assert!(
+            value.chars().count() <= 200,
+            "{:?}: {} chars",
+            entry.file_name(),
+            value.chars().count()
+        );
+        assert!(
+            text.len() < 6_000,
+            "{:?} is {} bytes: a worker pays for it every run",
+            entry.file_name(),
+            text.len()
+        );
+    }
+}
+
+#[test]
+fn review_is_offered_to_the_model_because_a_reviewer_cannot_type_slash_skill() {
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/workflow");
+    copy(&source, &home.path().join(plugins::DIR).join("workflow"));
+    let found = skills::discover(ws.path(), Some(home.path()));
+    let review = found
+        .iter()
+        .find(|s| s.name == "workflow:review")
+        .expect("workflow:review exists");
+    assert!(!review.user_only);
+    assert!(
+        skills::manifest(&found)
+            .unwrap()
+            .contains("workflow:review")
+    );
+}
+
+/// What the manager relies on when it reads a reviewer's answer.
+#[test]
+fn review_tells_the_reviewer_to_look_not_touch_and_to_report_in_a_form_the_manager_can_judge() {
+    let text = shipped("workflow:review").to_lowercase();
+    for rule in [
+        "do not change any file",   // read-only, whatever the profile allows
+        "edge case",                // the plan's list is what a test most often misses
+        "does not prove",           // the gap between a green test and a correct change
+        "outside the listed files", // scope creep, which the diff shows
+        "one finding per line",     // so each can be judged on its own
+        "file:line",                // so it can be found
+        "no findings",              // an empty answer must say what was checked
+        "do not rewrite",           // proposing a fix is allowed, doing it is not
+    ] {
+        assert!(text.contains(rule), "review must say: {rule}");
+    }
+}
+
+#[test]
+fn the_manager_tells_every_reviewer_to_load_review() {
+    assert!(shipped("workflow:manager").contains("workflow:review"));
+}

@@ -1,25 +1,19 @@
 ---
 name: clarify
-description: "Use before building anything beyond a small change. Sizes the change, asks the user one question at a time, names new features, and ends with a design the user approves."
+description: "Use before building anything beyond a small change. Reads the code, asks what it cannot read, then sizes the change, names new features, and ends with a design the user approves."
 ---
 
 # Clarify
 
 Decide what to build before any code exists. Needs a live user: if nobody can answer, say what is missing and stop.
 
-## 1. Size it
-
-Use the size the user gave. If none, guess from the request, the project and the code it touches, and say your read in one line so they can correct it. Signals: how many files, whether it adds a concept that needs a name, whether it changes how pieces fit, how hard it is to undo. If torn between two sizes, take the bigger.
-
-- **Small**: one file or one obvious change. Skip the rest of this skill: make the change, show it, run the check.
-- **Medium**: a few files, a clear goal. Steps 2, 3 and 6, briefly.
-- **Big**: a feature from scratch, or a change to how pieces fit. Every step.
-
-## 2. Look before you ask
+## 1. Look before you ask
 
 Read `GLOSSARY.md`, `docs/adr/`, `docs/notes/`, `docs/work/` and the code the request touches. Never ask the user a fact you can read. Ask only for decisions.
 
-## 3. Ask
+If no decision is left, the change is **small**: say so in one line, make it, show it, run the check, and stop. Do not size it first and do not ask for the sake of asking.
+
+## 2. Ask
 
 Open with one sentence: what you think they want, and what is still missing.
 
@@ -37,6 +31,13 @@ Word it so "yes" accepts your guess. Ask the question that does not depend on on
 If an answer sounds right but may not be wanted ("scalable", "clean", "the standard way"), ask: *if you did not have to justify it, what would you want?*
 
 Stop asking when you can predict their reaction to your next three questions. If several rounds pass and you still cannot, say so and ask to step back.
+
+## 3. Size it
+
+When the questions are over, say the size in one line: `Size: medium. Say small or big to change it.` The user's word wins, now or later. Signals: how many files, whether it adds a concept that needs a name, whether it changes how pieces fit, how hard it is to undo. If torn between two sizes, take the bigger. If a later message grows the work, say so and move up; never move down on your own.
+
+- **Medium**: a few files, a clear goal. Steps 4 and 6 only as needed, briefly.
+- **Big**: a feature from scratch, or a change to how pieces fit. Every step.
 
 ## 4. Name what is new
 
@@ -62,4 +63,4 @@ Only an explicit yes counts. "Whatever you think", "sounds good" and silence do 
 
 ## 7. Stop
 
-After the yes, save the design as `docs/work/<name>/design.md` (big) and end your turn. Do not plan or build in the same turn. The next step is `plan`.
+After the yes, save the design as `docs/work/<name>/design.md` (big) and end your turn. Do not plan or build in the same turn. The next step is `workflow:plan`.

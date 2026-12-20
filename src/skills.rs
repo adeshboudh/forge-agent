@@ -37,6 +37,9 @@ pub struct Skill {
     /// it. The model is not told it exists and `load_skill` refuses it by name,
     /// so this holds even if the model guesses. Same key as Pocock's skills.
     pub user_only: bool,
+    /// The folder of the plugin this came from, which the file must stay inside
+    /// (see `plugins`). None for a skill the user or the project wrote.
+    pub plugin_root: Option<PathBuf>,
 }
 
 /// Skills that come with forge, compiled into the binary so they are there on
@@ -58,6 +61,7 @@ pub fn with_builtin(mut found: Vec<Skill>) -> Vec<Skill> {
                 name: name.into(),
                 description: description(text),
                 path: PathBuf::new(),
+                plugin_root: None,
                 builtin: Some(text),
                 user_only: user_only(text),
             });
@@ -115,9 +119,13 @@ pub fn discover(workspace_root: &Path, home: Option<&Path>) -> Vec<Skill> {
                     user_only: user_only(&file.text),
                     path,
                     builtin: None,
+                    plugin_root: None,
                 })
             })
         })
+        // Plugin skills last, and under another kind of name (`plugin:skill`),
+        // so they neither win nor lose a clash.
+        .chain(home.into_iter().flat_map(crate::plugins::skills))
         .take(MAX_SKILLS)
         .collect()
 }
@@ -151,7 +159,7 @@ pub fn start_message(
     let text = match skill.builtin {
         Some(text) => text.to_owned(),
         None => {
-            let file = read(&skill.path, workspace_root)?;
+            let file = read_skill(skill, workspace_root)?;
             if file.bytes > MAX_BODY as u64 {
                 return Err(format!(
                     "skill {name} is over {MAX_BODY} bytes, so it is not started"
@@ -196,11 +204,38 @@ pub fn manifest(skills: &[Skill]) -> Option<String> {
     Some(text)
 }
 
+/// Read a skill's file by whichever rule its origin has.
+pub(crate) fn read_skill(skill: &Skill, workspace_root: &Path) -> Result<SkillFile, String> {
+    match &skill.plugin_root {
+        Some(root) => read_plugin(&skill.path, root),
+        None => read(&skill.path, workspace_root),
+    }
+}
+
+/// A plugin's skill file. The rule is not the project's (the workspace) or the
+/// user's (anywhere but secrets): it is the plugin's own folder, nothing else.
+/// The plugin is third-party text the user installed, not something they wrote,
+/// so a link inside it that leads out is refused, not followed.
+pub(crate) fn read_plugin(path: &Path, root: &Path) -> Result<SkillFile, String> {
+    let real = |p: &Path| p.canonicalize().map_err(|e| e.to_string());
+    let target = real(path)?;
+    if !target.starts_with(real(root)?) {
+        return Err("the skill file leads out of its plugin, so it is not read".into());
+    }
+    if is_secret(&target) {
+        return Err("the skill file leads to a secrets file, so it is not read".into());
+    }
+    read_file(&target)
+}
+
 /// Read a skill file, if it is still one we are allowed to read.
 ///
 /// NAIVE: checked, then opened, so a swap in between wins (see `paths`).
 pub(crate) fn read(path: &Path, workspace_root: &Path) -> Result<SkillFile, String> {
-    let file = allowed(path, workspace_root)?;
+    read_file(&allowed(path, workspace_root)?)
+}
+
+fn read_file(file: &Path) -> Result<SkillFile, String> {
     let failed = |e: std::io::Error| format!("cannot read the skill file: {e}");
     let meta = file.metadata().map_err(failed)?;
     // Before opening: opening a named pipe blocks until something writes to it.
@@ -208,7 +243,7 @@ pub(crate) fn read(path: &Path, workspace_root: &Path) -> Result<SkillFile, Stri
         return Err("the skill file is not a regular file".into());
     }
     let mut bytes = Vec::new();
-    File::open(&file)
+    File::open(file)
         .and_then(|f| f.take(MAX_BODY as u64 + 1).read_to_end(&mut bytes))
         .map_err(failed)?;
     Ok(SkillFile {
@@ -251,7 +286,7 @@ pub(crate) fn is_name(name: &str) -> bool {
 /// Only the leading `---` block counts, and only if it closes: the same words in
 /// the body are text, not a setting. NAIVE: not YAML, so `yes` or `on` do not
 /// count; only `true`, with or without quotes, in any case.
-fn user_only(text: &str) -> bool {
+pub(crate) fn user_only(text: &str) -> bool {
     let mut lines = text.lines();
     if lines.next().is_none_or(|line| line.trim() != "---") {
         return false;
@@ -275,7 +310,7 @@ fn user_only(text: &str) -> bool {
 ///
 /// NAIVE: not a YAML parser, so folded or multi-line values are passed over.
 /// pi and Gemini CLI parse real YAML.
-fn description(text: &str) -> String {
+pub(crate) fn description(text: &str) -> String {
     let mut body = text.lines();
     let mut found = None;
     if body.clone().next().is_some_and(|line| line.trim() == "---") {

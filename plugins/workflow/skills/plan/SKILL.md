@@ -7,7 +7,7 @@ description: "Use after the user approves a design. Splits it into checkpoints t
 
 Turn an approved design into checkpoints a worker can build and a check can prove. Write no code.
 
-Start from `docs/work/<name>/design.md`. If it is missing, or the user has not said yes to it, load `clarify` instead.
+Start from `docs/work/<name>/design.md`. If it is missing, or the user has not said yes to it, load `workflow:clarify` instead.
 
 **Small**: no plan, do the change. **Medium**: steps 1 to 4 and 6, short, no tickets unless asked. **Big**: every step.
 
@@ -52,4 +52,4 @@ In the message that asks for the yes, say how many tickets you will create and w
 
 ## 6. Stop
 
-End your turn. The next step is `manager` for big work, or build directly for medium.
+End your turn. The next step is `workflow:manager` for big work, or build directly for medium.

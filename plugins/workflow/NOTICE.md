@@ -1,6 +1,6 @@
 # Notice
 
-The skills in this folder are written for forge. Their structure and some of their wording are adapted from three collections, each released under the MIT License. Their copyright notices are kept here, as the license asks. This file is not a skill, and forge does not load it.
+The skills in this plugin are written for forge. Their structure and some of their wording are adapted from three collections, each released under the MIT License. Their copyright notices are kept here, as the license asks. This file is not a skill, and forge does not load it.
 
 | Collection | Copyright | Commit read |
 |---|---|---|
