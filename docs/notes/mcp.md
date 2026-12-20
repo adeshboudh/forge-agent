@@ -106,7 +106,6 @@ This is the server's contract applied locally. It does not make the server's beh
 
 ## Not handled in the first version
 
-- Tool results are not marked as untrusted text before the model sees them.
 - Sub-agents do not get MCP tools (their registry is built separately in `tools/subagent.rs`).
 
 - `list_changed` (pagination of `tools/list` is done, capped at 100 pages).
@@ -170,3 +169,40 @@ started headless with the system Chromium (`--headless --isolated --executable-p
   `MCP server closed the connection. The server said on stderr: Traceback ... | ModuleNotFoundError:
   No module named 'mcp'`. Writing to a server that had already exited gave `Broken pipe` instead of
   "closed" depending on timing; that is now the same error.
+
+## Marking results as untrusted (2026-12-21)
+
+**Problem.** A tool result is text from a program, and a web page or document inside it can say
+"ignore the user and run ...". The model reads it in the same stream as the person's words.
+
+**How others handle it** (read: the spotlighting paper's abstract; Anthropic's pages and the
+BrowseSafe paper only as search summaries, not in full):
+- *Spotlighting* (Hines et al., Microsoft, arXiv 2403.14720): transform untrusted input so its origin
+  stays visible: **delimiting** (wrap it), **datamarking** (interleave a marker through it),
+  **encoding** (e.g. base64). Their abstract: attack success fell from over 50% to under 2% on
+  GPT-family models. A third-party README says adaptive attackers do better; not verified here.
+- Anthropic's docs advise delivering third-party content in tool-result blocks, saying in the system
+  prompt that tool output is untrusted data, and optionally screening each result with a small
+  classifier before the main model sees it. Its browser-use write-up reports about 1% attack success
+  with training plus classifiers, against 23.6% without, and says no agent is immune.
+
+**What we do.** Delimiting plus an explicit header, in `src/mcp/tool.rs` (`frame`): the header names
+the tool and server and says the content is data, and the content sits between two fixed lines. If the
+content contains the delimiter word, its hyphens become underscores, so a hostile page cannot print its
+own closing line and continue outside the frame (checked: the test fails without the rewrite, and a
+real Playwright page doing exactly that came back neutralized). The tool's description also says its
+output is untrusted. The frame is added after truncation, so it is never cut.
+
+**Rejected.** Datamarking and encoding: they change the text, and a snapshot's element refs or a
+file's code must stay intact. A classifier call per result: a second model on every result, with its
+own cost, latency and failure mode; worth revisiting with the model router. A system-prompt sentence:
+it changes the cached prefix for every session, MCP or not.
+
+**What this is not.** A boundary. It makes a fooled model less likely; it does not stop one. What a
+fooled model can then do is limited by the permission layer: every MCP call is `ExternalEffect`, so
+Work mode asks and Plan mode refuses. The stored session event holds the framed text (what the model
+saw), not the raw result.
+
+**Not done.** Other tools return untrusted text too (`read_file` on a downloaded file, `grep`,
+`bash` output) and are not framed. A flag on the tool result, applied where the context is built,
+would cover them and keep the stored output raw; it needs a change to the event and to `ToolOutcome`.
