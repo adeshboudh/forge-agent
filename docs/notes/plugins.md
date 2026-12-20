@@ -66,4 +66,34 @@ following it (tested with a link to a folder outside). It also drops the name fr
 later starts on. There is no trash and no undo. A session that is already running may still list the plugin's skills;
 loading one then fails because the file is gone.
 
-**Not built yet:** install from a local folder (`i`), and search (Codex's Tab) once the list is long.
+**Install from a folder (built).** `i` asks for a path (`~` is home; `path as name` names it), reads the folder and shows
+what it would do (skills, what will not load, files, size, what is left out), and a second Enter copies it. Nothing in it is
+run. `plugins::preview` and `install` refuse: a missing path or a file; a name that is not a plugin name (give one with
+`as`); a plugin already installed (never overwrites; uninstall first); a folder with no skills; more than 2,000 files or
+20 MB; folders deeper than 8; the plugins folder inside the source (copying into itself); a source already under the
+plugins folder. Links are not copied, secret-looking files (`is_secret`: `.npmrc`, `.env`, ...) are left out, and `.git` is
+skipped; all are listed as "left out". The copy is built under `.installing-<name>` (which `scan` ignores) and renamed into
+place, so a failure leaves nothing half-installed. The one risk the copy cannot remove: a skill is text the model will
+follow, so the screen says to read it first. The path is typed; Ctrl+V is wired to the input line only.
+
+## Online marketplaces (looked up 2026-12-20, from web search results only)
+
+Not verified by reading the sites or their code; counts are the projects' own claims.
+
+- **Claude Code's own model:** a marketplace is any git repo with `.claude-plugin/marketplace.json` listing plugins (a plugin's
+  `source` can be a relative path or a GitHub repo). `/plugin marketplace add owner/repo`. The name comes from the file's
+  `name` field. Docs: code.claude.com/docs/en/plugin-marketplaces and `.../plugins/marketplace-reference`.
+- **Agent Skills open standard:** Anthropic donated it to the Agentic AI Foundation; spec at agentskills.io. A skill is a folder
+  with a `SKILL.md`, the same shape forge already reads.
+- **skills.sh (Vercel):** a directory with an install leaderboard, and a CLI, `npx skills add <package>`
+  (github.com/vercel-labs/skills).
+- **Community registries/aggregators:** Kamalnrf/claude-plugins (MIT; claims ~12k plugins and ~63k skills), SkillMD
+  (skillmds/SkillMD), askill.sh (scores each skill on safety and other axes), HOL registry (hol.org, trust scores), and
+  repos such as avivsinai/skills-marketplace and Fairen/agkit that build one catalogue for Claude Code, Codex, Copilot and
+  Cursor. Codex has `codex plugin marketplace add / list / upgrade / remove` and the same list/detail TUI.
+- **What this means for forge:** every one of them ends in a git repo or a folder, so a clone plus `i` already installs from
+  any of them today. A marketplace in forge would be a step in front of `i` (fetch a catalogue, show entries, clone one).
+  It would also be where trust gets decided: these catalogues are aggregators of other people's text, and a skill is
+  instructions to the model. Not started.
+
+**Not built yet:** fetching (git URL or a marketplace catalogue), search in `/plugins`, and updates.

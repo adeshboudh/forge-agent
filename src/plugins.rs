@@ -23,8 +23,8 @@
 //!   Rejected: flat names with an order (the project wins today), because then
 //!   installing a plugin could change what an old skill name means.
 //!
-//! NAIVE: copied or unpacked by hand for now; there is no install command, no
-//! version pin and no update. Profiles (`agents/`) are not read from a plugin
+//! NAIVE: `install` copies a folder from this machine; there is no download, no
+//! marketplace, no version pin and no update. Profiles (`agents/`) are not read from a plugin
 //! yet: a profile can name a model or another harness, which costs money or
 //! runs another program, so it needs the user's approval, a later step.
 
@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::security::paths::is_secret;
 use crate::skills::{self, Skill, is_name};
 
 /// Under the user's forge folder, never under a project: a repository must not
@@ -179,6 +180,183 @@ fn write_settings(home: &Path, settings: &Settings) -> Result<(), String> {
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, text + "\n").map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
     fs::rename(&tmp, &path).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+const MAX_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_FILES: usize = 2000;
+const MAX_DEPTH: usize = 8;
+
+/// What installing a folder would do, found by reading it and changing nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Preview {
+    pub name: String,
+    /// `<name>:<skill>` for each skill that would load.
+    pub skills: Vec<String>,
+    /// What the folder has that forge will not load (hooks, MCP servers, ...).
+    pub ignored: Vec<String>,
+    pub files: usize,
+    pub bytes: u64,
+    /// Left out of the copy, with why: links, secrets.
+    pub skipped: Vec<String>,
+    src: PathBuf,
+    plugins_dir: PathBuf,
+    /// Relative paths to copy; `true` marks a folder.
+    plan: Vec<(PathBuf, bool)>,
+}
+
+/// Look at a folder on this machine and say what installing it would do.
+/// `name` is the folder name unless one is given.
+///
+/// NAIVE: a folder on this disk, copied. There is no download, no git, no
+/// marketplace, no version pin. Nothing in it is run, ever: skills are text, and
+/// hooks and MCP servers are reported in `ignored`. The one real risk is that a
+/// skill is instructions the model will follow, so the screen shows the skills
+/// and asks before copying. Marketplaces exist online (see docs/notes/plugins.md);
+/// each is a way to *get* a folder, which can be a later step in front of this one.
+pub fn preview(home: &Path, src: &Path, name: Option<&str>) -> Result<Preview, String> {
+    let shown = src.display();
+    let canon_src = fs::canonicalize(src).map_err(|e| format!("cannot read {shown}: {e}"))?;
+    if !fs::metadata(&canon_src).is_ok_and(|m| m.is_dir()) {
+        return Err(format!("{shown} is not a folder"));
+    }
+    let name = match name {
+        Some(n) => n.to_owned(),
+        None => src
+            .file_name()
+            .or_else(|| canon_src.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    };
+    if !is_name(&name) {
+        return Err(format!(
+            "\"{name}\" is not a usable plugin name (lowercase letters, digits, - and _). Give it a name."
+        ));
+    }
+    let canon_home = fs::canonicalize(home).map_err(|e| format!("cannot read the home folder: {e}"))?;
+    let plugins_dir = canon_home.join(DIR);
+    if plugins_dir.starts_with(&canon_src) {
+        return Err("the plugins folder is inside that folder; cannot copy a folder inside itself".into());
+    }
+    if canon_src.starts_with(&plugins_dir) {
+        return Err("that folder is already installed (it is under the plugins folder)".into());
+    }
+    if fs::symlink_metadata(plugins_dir.join(&name)).is_ok() {
+        return Err(format!("\"{name}\" is already installed; uninstall it first"));
+    }
+    let (mut plan, mut skipped, mut files, mut bytes) = (Vec::new(), Vec::new(), 0usize, 0u64);
+    walk(&canon_src, &canon_src, 0, &mut plan, &mut skipped, &mut files, &mut bytes)?;
+    let plugin = open(&name, canon_src.clone());
+    let skills: Vec<String> = skills_of(&plugin).into_iter().map(|s| s.name).collect();
+    if skills.is_empty() {
+        return Err(
+            "no skills in it: forge loads skills only (skills/<name>/SKILL.md), so nothing would load".into(),
+        );
+    }
+    Ok(Preview {
+        name,
+        skills,
+        ignored: plugin.ignored,
+        files,
+        bytes,
+        skipped,
+        src: canon_src,
+        plugins_dir,
+        plan,
+    })
+}
+
+fn walk(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    plan: &mut Vec<(PathBuf, bool)>,
+    skipped: &mut Vec<String>,
+    files: &mut usize,
+    bytes: &mut u64,
+) -> Result<(), String> {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
+        .flatten()
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let rel = path.strip_prefix(root).unwrap_or(&path).to_owned();
+        // `file_type` does not follow a link: a link is never copied, so a
+        // plugin cannot carry one that points at the person's files.
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() {
+            skipped.push(format!("{} (a link)", rel.display()));
+        } else if kind.is_dir() {
+            // The clone's history is not part of the plugin.
+            if entry.file_name() == ".git" {
+                continue;
+            }
+            if depth + 1 > MAX_DEPTH {
+                return Err("folders nested too deep".into());
+            }
+            plan.push((rel, true));
+            walk(root, &path, depth + 1, plan, skipped, files, bytes)?;
+        } else if kind.is_file() {
+            if is_secret(&rel) {
+                skipped.push(format!("{} (looks like a secret)", rel.display()));
+                continue;
+            }
+            *files += 1;
+            if *files > MAX_FILES {
+                return Err(format!("too many files (more than {MAX_FILES})"));
+            }
+            *bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if *bytes > MAX_BYTES {
+                return Err(format!("too big (more than {} MB)", MAX_BYTES / 1024 / 1024));
+            }
+            plan.push((rel, false));
+        } else {
+            skipped.push(format!("{} (not a regular file)", rel.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Copy a folder in as `~/.forge-agent/plugins/<name>`. Runs `preview` first, so
+/// every refusal there applies; it never overwrites. The copy is built beside
+/// the final place under a name `scan` ignores and renamed into position, so a
+/// failure leaves nothing half-installed.
+pub fn install(home: &Path, src: &Path, name: Option<&str>) -> Result<Preview, String> {
+    let plan = preview(home, src, name)?;
+    let target = plan.plugins_dir.join(&plan.name);
+    let tmp = plan.plugins_dir.join(format!(".installing-{}", plan.name));
+    fs::create_dir_all(&plan.plugins_dir)
+        .map_err(|e| format!("cannot create {}: {e}", plan.plugins_dir.display()))?;
+    // A leftover from a crash is ours (that name cannot be a plugin), but only
+    // a real folder is removed.
+    if let Ok(meta) = fs::symlink_metadata(&tmp) {
+        if !meta.is_dir() {
+            return Err(format!("{} is in the way", tmp.display()));
+        }
+        fs::remove_dir_all(&tmp).map_err(|e| format!("cannot clear {}: {e}", tmp.display()))?;
+    }
+    let copied = (|| -> Result<(), String> {
+        fs::create_dir(&tmp).map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
+        for (rel, is_dir) in &plan.plan {
+            let (from, to) = (plan.src.join(rel), tmp.join(rel));
+            if *is_dir {
+                fs::create_dir_all(&to).map_err(|e| format!("cannot create {}: {e}", to.display()))?;
+            } else {
+                // Looked at again: a file swapped for a link since the preview is not followed.
+                if !fs::symlink_metadata(&from).is_ok_and(|m| m.is_file()) {
+                    return Err(format!("{} changed while copying", from.display()));
+                }
+                fs::copy(&from, &to).map_err(|e| format!("cannot copy {}: {e}", from.display()))?;
+            }
+        }
+        fs::rename(&tmp, &target).map_err(|e| format!("cannot move into place: {e}"))
+    })();
+    if let Err(why) = copied {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(why);
+    }
+    Ok(plan)
 }
 
 /// Delete an installed plugin's folder. The one place forge removes a folder

@@ -631,3 +631,184 @@ fn a_name_that_is_not_an_installed_plugin_deletes_nothing() {
     assert_eq!(skill_names(home.path()), ["acme:go", "beta:go"]);
     assert!(home.path().join(plugins::DIR).is_dir());
 }
+
+// Install from a folder on this machine. It copies files and runs nothing, so
+// the guards are about what is copied, where it goes, and not overwriting.
+
+/// A plugin folder somewhere else: `<dir>/<name>/skills/<skill>/SKILL.md`.
+fn source(dir: &Path, name: &str, skills: &[&str]) -> std::path::PathBuf {
+    let root = dir.join(name);
+    for s in skills {
+        skill(&root.join("skills"), s, "---\ndescription: d\n---\nbody\n");
+    }
+    fs::write(root.join("plugin.json"), r#"{"description":"Acme tools","version":"2.0"}"#).unwrap();
+    root
+}
+
+fn installed(home: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(home.join(plugins::DIR))
+        .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[test]
+fn install_copies_a_plugin_and_its_skills_appear_under_its_name() {
+    let home = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let src = source(elsewhere.path(), "acme", &["go", "stop"]);
+    let done = plugins::install(home.path(), &src, None).unwrap();
+    assert_eq!(done.name, "acme");
+    assert_eq!(done.skills, ["acme:go", "acme:stop"]);
+    assert_eq!(skill_names(home.path()), ["acme:go", "acme:stop"]);
+    assert!(src.join("skills/go/SKILL.md").exists(), "the original is left alone");
+    assert_eq!(installed(home.path()), ["acme"], "no temp folder left behind");
+}
+
+#[test]
+fn a_preview_says_what_would_happen_and_changes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let src = source(elsewhere.path(), "acme", &["go"]);
+    fs::create_dir_all(src.join("hooks")).unwrap();
+    let p = plugins::preview(home.path(), &src, None).unwrap();
+    assert_eq!(p.name, "acme");
+    assert_eq!(p.skills, ["acme:go"]);
+    assert_eq!(p.ignored, ["hooks"], "the part that would run something is named");
+    assert!(p.files >= 2 && p.bytes > 0);
+    assert!(installed(home.path()).is_empty());
+    assert!(!home.path().join(plugins::DIR).exists());
+}
+
+#[test]
+fn it_never_overwrites_a_plugin_that_is_already_there() {
+    let home = tempfile::tempdir().unwrap();
+    two_plugins(home.path());
+    let before = fs::read_to_string(
+        home.path().join(plugins::DIR).join("acme/skills/go/SKILL.md"),
+    )
+    .unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let src = source(elsewhere.path(), "acme", &["other"]);
+    let err = plugins::install(home.path(), &src, None).unwrap_err();
+    assert!(err.contains("already installed"), "{err}");
+    assert_eq!(skill_names(home.path()), ["acme:go", "beta:go"]);
+    assert_eq!(
+        fs::read_to_string(home.path().join(plugins::DIR).join("acme/skills/go/SKILL.md")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn a_folder_with_nothing_forge_loads_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let dir = elsewhere.path().join("empty");
+    fs::create_dir_all(dir.join("hooks")).unwrap();
+    fs::write(dir.join("plugin.json"), r#"{"hooks":{}}"#).unwrap();
+    let err = plugins::install(home.path(), &dir, None).unwrap_err();
+    assert!(err.contains("no skills"), "{err}");
+    assert!(installed(home.path()).is_empty());
+}
+
+#[test]
+fn a_folder_name_that_is_not_a_valid_plugin_name_needs_a_name_given() {
+    let home = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let src = source(elsewhere.path(), "My.Plugin", &["go"]);
+    let err = plugins::install(home.path(), &src, None).unwrap_err();
+    assert!(err.contains("My.Plugin") && err.contains("name"), "{err}");
+    assert!(installed(home.path()).is_empty());
+    let done = plugins::install(home.path(), &src, Some("my-plugin")).unwrap();
+    assert_eq!(done.name, "my-plugin");
+    assert_eq!(skill_names(home.path()), ["my-plugin:go"]);
+    // The name given is checked like a folder name: no path tricks.
+    for bad in ["../x", "a/b", "", ".hidden", "UP"] {
+        assert!(plugins::install(home.path(), &src, Some(bad)).is_err(), "{bad:?}");
+    }
+    assert_eq!(installed(home.path()), ["my-plugin"]);
+}
+
+#[test]
+fn a_missing_path_and_a_file_are_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    fs::write(elsewhere.path().join("afile"), "x").unwrap();
+    assert!(plugins::install(home.path(), &elsewhere.path().join("nope"), None).is_err());
+    assert!(plugins::install(home.path(), &elsewhere.path().join("afile"), Some("afile")).is_err());
+    assert!(installed(home.path()).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn links_inside_are_not_copied_and_are_reported() {
+    let home = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let secret = tempfile::tempdir().unwrap();
+    fs::write(secret.path().join("id_rsa"), "PRIVATE").unwrap();
+    let src = source(elsewhere.path(), "acme", &["go"]);
+    std::os::unix::fs::symlink(secret.path(), src.join("skills/sneaky")).unwrap();
+    std::os::unix::fs::symlink(secret.path().join("id_rsa"), src.join("notes.txt")).unwrap();
+    let done = plugins::install(home.path(), &src, None).unwrap();
+    assert_eq!(done.skipped.len(), 2, "{:?}", done.skipped);
+    let root = home.path().join(plugins::DIR).join("acme");
+    assert!(!root.join("skills/sneaky").exists() && !root.join("notes.txt").exists());
+    assert!(fs::read_dir(&root).unwrap().flatten().all(|e| {
+        !e.file_type().unwrap().is_symlink()
+    }));
+}
+
+#[test]
+fn secret_files_and_the_git_folder_are_left_out() {
+    let home = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let src = source(elsewhere.path(), "acme", &["go"]);
+    fs::write(src.join(".npmrc"), "//registry:_authToken=abc").unwrap();
+    fs::create_dir_all(src.join(".git")).unwrap();
+    fs::write(src.join(".git/config"), "[remote]").unwrap();
+    let done = plugins::install(home.path(), &src, None).unwrap();
+    let root = home.path().join(plugins::DIR).join("acme");
+    assert!(!root.join(".npmrc").exists(), "a secret is not copied into a plugin");
+    assert!(!root.join(".git").exists());
+    assert!(done.skipped.iter().any(|s| s.contains(".npmrc")), "{:?}", done.skipped);
+}
+
+#[test]
+fn a_plugin_too_big_or_with_too_many_files_is_refused_before_anything_is_copied() {
+    let home = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let src = source(elsewhere.path(), "big", &["go"]);
+    fs::write(src.join("blob"), vec![0u8; 21 * 1024 * 1024]).unwrap();
+    let err = plugins::install(home.path(), &src, None).unwrap_err();
+    assert!(err.contains("too big"), "{err}");
+    fs::remove_file(src.join("blob")).unwrap();
+    fs::create_dir_all(src.join("many")).unwrap();
+    for i in 0..2001 {
+        fs::write(src.join("many").join(format!("f{i}")), "").unwrap();
+    }
+    let err = plugins::install(home.path(), &src, None).unwrap_err();
+    assert!(err.contains("too many files"), "{err}");
+    assert!(installed(home.path()).is_empty(), "nothing half-copied");
+}
+
+#[test]
+fn a_folder_that_contains_the_plugins_folder_is_not_copied_into_itself() {
+    let outer = tempfile::tempdir().unwrap();
+    let src = source(outer.path(), "acme", &["go"]);
+    let home = src.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let err = plugins::install(&home, &src, None).unwrap_err();
+    assert!(err.contains("inside itself"), "{err}");
+    assert!(installed(&home).is_empty());
+}
+
+#[test]
+fn a_plugin_already_under_the_plugins_folder_is_not_installed_again() {
+    let home = tempfile::tempdir().unwrap();
+    two_plugins(home.path());
+    let src = home.path().join(plugins::DIR).join("acme");
+    let err = plugins::install(home.path(), &src, Some("copy")).unwrap_err();
+    assert!(err.contains("already installed"), "{err}");
+    assert_eq!(installed(home.path()), ["acme", "beta"]);
+}

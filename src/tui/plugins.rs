@@ -2,9 +2,12 @@
 //! a plugin on or off, from the keyboard. Claude Code's `/plugin` screen is the
 //! model (list, then a detail page with actions); this is the first slice of it.
 //!
-//! NAIVE: list, detail, on/off and uninstall. No install or update: forge has no
-//! marketplace, and an install step is where code from strangers arrives, so it
-//! gets its own design. Plugins are still copied into the folder by hand.
+//! NAIVE: list, detail, on/off, uninstall, and install from a folder on this
+//! machine. No download, no git, no marketplace, no update. Marketplaces exist
+//! online; each is a way to get a folder, which can sit in front of this later.
+//! The path is typed: pasting is not wired into overlays (Ctrl+V reads the
+//! clipboard into the input line only), so a terminal's own paste arrives as
+//! keys, which works.
 //!
 //! Uninstall is two presses of `u` in a row (any other key cancels). That is a
 //! guard against a slip, not against a person who means it: there is no trash.
@@ -42,7 +45,22 @@ pub struct Plugins {
     /// The plugin `u` was pressed on once. Any other key drops it, so deleting
     /// takes two presses in a row on the same row.
     pending: Option<String>,
+    mode: Mode,
     notice: Option<(String, Level)>,
+}
+
+/// What the keys mean right now.
+enum Mode {
+    List,
+    /// Typing a folder path to install from.
+    Prompt(String),
+    /// The folder was read and nothing copied; Enter copies it.
+    Confirm {
+        typed: String,
+        preview: plugins::Preview,
+        path: PathBuf,
+        name: Option<String>,
+    },
 }
 
 struct Row {
@@ -59,11 +77,17 @@ impl Plugins {
             sel: 0,
             detail: false,
             pending: None,
+            mode: Mode::List,
             notice: None,
         }
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Next {
+        match &self.mode {
+            Mode::Prompt(_) => return self.on_prompt_key(key),
+            Mode::Confirm { .. } => return self.on_confirm_key(key),
+            Mode::List => {}
+        }
         let pending = self.pending.take();
         // A notice is about the plugin it was made on; moving on drops it.
         if !matches!(key.code, KeyCode::Char('d' | 'u')) {
@@ -72,12 +96,86 @@ impl Plugins {
         match key.code {
             KeyCode::Esc if self.detail => self.detail = false,
             KeyCode::Esc => return Next::Close,
+            KeyCode::Char('i') if !self.detail => self.mode = Mode::Prompt(String::new()),
             _ if self.rows.is_empty() => {}
             KeyCode::Up if !self.detail => self.sel = (self.sel + self.rows.len() - 1) % self.rows.len(),
             KeyCode::Down if !self.detail => self.sel = (self.sel + 1) % self.rows.len(),
             KeyCode::Enter if !self.detail => self.detail = true,
             KeyCode::Char('d') => self.toggle(),
             KeyCode::Char('u') => self.uninstall(pending),
+            _ => {}
+        }
+        Next::Stay
+    }
+
+    fn on_prompt_key(&mut self, key: KeyEvent) -> Next {
+        let Mode::Prompt(text) = &mut self.mode else {
+            return Next::Stay;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::List;
+                self.notice = None;
+            }
+            KeyCode::Backspace => {
+                text.pop();
+            }
+            KeyCode::Char(c) if !c.is_control() => text.push(c),
+            KeyCode::Enter if !text.trim().is_empty() => {
+                let typed = text.clone();
+                let (path, name) = parse_target(&typed, &self.home);
+                match plugins::preview(&self.home, &path, name.as_deref()) {
+                    Ok(preview) => {
+                        self.notice = None;
+                        self.mode = Mode::Confirm { typed, preview, path, name };
+                    }
+                    // Stay in the prompt with the text, so a typo is fixed, not retyped.
+                    Err(why) => self.notice = Some((why, Level::Bad)),
+                }
+            }
+            _ => {}
+        }
+        Next::Stay
+    }
+
+    fn on_confirm_key(&mut self, key: KeyEvent) -> Next {
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::List;
+                self.notice = None;
+            }
+            KeyCode::Enter => {
+                let Mode::Confirm { typed, path, name, .. } =
+                    std::mem::replace(&mut self.mode, Mode::List)
+                else {
+                    return Next::Stay;
+                };
+                match plugins::install(&self.home, &path, name.as_deref()) {
+                    Ok(done) => {
+                        self.rows = load(&self.home);
+                        self.sel = self
+                            .rows
+                            .iter()
+                            .position(|r| r.plugin.name == done.name)
+                            .unwrap_or(0);
+                        self.detail = false;
+                        let mut said = format!(
+                            "Installed {} ({}). It is on; a new session picks it up.",
+                            done.name,
+                            skill_count(done.skills.len())
+                        );
+                        if !done.ignored.is_empty() {
+                            said.push_str(&format!("\nNot loaded: {}.", done.ignored.join(", ")));
+                        }
+                        self.notice = Some((said, Level::Good));
+                    }
+                    Err(why) => {
+                        // Back to the prompt with the same text.
+                        self.mode = Mode::Prompt(typed);
+                        self.notice = Some((why, Level::Bad));
+                    }
+                }
+            }
             _ => {}
         }
         Next::Stay
@@ -133,10 +231,28 @@ impl Plugins {
         let dim = Style::new().fg(DIM);
         let mut lines: Vec<Line<'static>> = Vec::new();
         let mut selected = None;
-        if self.rows.is_empty() {
+        if let Mode::Prompt(text) = &self.mode {
+            lines.push(Line::raw(" Install a plugin from a folder on this machine."));
+            lines.push(Line::styled(
+                " Type its path. ~ is your home. Add \" as some-name\" to name it.",
+                dim,
+            ));
+            lines.push(Line::raw(""));
+            // The end of the path is what is being typed, so keep that visible.
+            let room = 92;
+            let n = text.chars().count();
+            let shown: String = text.chars().skip(n.saturating_sub(room)).collect();
+            lines.push(Line::from(vec![
+                Span::styled(" › ", Style::new().fg(AMBER)),
+                Span::raw(shown),
+                Span::styled(" ", Style::new().add_modifier(Modifier::REVERSED)),
+            ]));
+        } else if let Mode::Confirm { preview, path, .. } = &self.mode {
+            self.confirm_lines(&mut lines, preview, path);
+        } else if self.rows.is_empty() {
             lines.push(Line::styled(
                 format!(
-                    " No plugins. Put a folder in ~/{} to add one.",
+                    " No plugins in ~/{}. Press i to install one from a folder.",
                     plugins::DIR
                 ),
                 dim,
@@ -164,12 +280,61 @@ impl Plugins {
                 ));
             }
         }
-        let keys = if self.detail {
+        let keys = if matches!(self.mode, Mode::Prompt(_)) {
+            "Enter look at it · Esc back"
+        } else if matches!(self.mode, Mode::Confirm { .. }) {
+            "Enter install · Esc cancel"
+        } else if self.detail {
             "d on/off · u uninstall · Esc back"
         } else {
-            "↑↓ pick · Enter details · d on/off · u uninstall · Esc close"
+            "↑↓ pick · Enter details · d on/off · u uninstall · i install · Esc close"
         };
         (format!(" plugins · {keys} "), lines, selected)
+    }
+
+    fn confirm_lines(&self, lines: &mut Vec<Line<'static>>, p: &plugins::Preview, path: &Path) {
+        let dim = Style::new().fg(DIM);
+        lines.push(Line::styled(
+            format!(" Install {}?", p.name),
+            Style::new().fg(AMBER).add_modifier(Modifier::BOLD),
+        ));
+        lines.push(Line::styled(
+            format!(" From {}", crate::render::one_line(&path.display().to_string(), 88)),
+            dim,
+        ));
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(format!(" {}", skill_count(p.skills.len())), dim));
+        for skill in p.skills.iter().take(8) {
+            lines.push(Line::raw(format!("   {}", crate::render::one_line(skill, 90))));
+        }
+        if p.skills.len() > 8 {
+            lines.push(Line::styled(format!("   and {} more", p.skills.len() - 8), dim));
+        }
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            format!(" {} files, {} KB copied; nothing in it is run.", p.files, p.bytes.div_ceil(1024)),
+            dim,
+        ));
+        if !p.ignored.is_empty() {
+            lines.push(Line::styled(
+                format!(" Not loaded: {} (they run programs).", p.ignored.join(", ")),
+                Style::new().fg(Color::Rgb(0xe0, 0xb0, 0x5a)),
+            ));
+        }
+        for left_out in p.skipped.iter().take(3) {
+            lines.push(Line::styled(
+                format!(" Left out: {}", crate::render::one_line(left_out, 85)),
+                dim,
+            ));
+        }
+        if p.skipped.len() > 3 {
+            lines.push(Line::styled(format!(" Left out: {} more", p.skipped.len() - 3), dim));
+        }
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            " Its skills are instructions your model will follow. Read them before you install.",
+            Style::new().fg(Color::Rgb(0xe0, 0x6c, 0x5a)),
+        ));
     }
 
     fn row_line(&self, i: usize, row: &Row) -> Line<'static> {
@@ -226,6 +391,29 @@ impl Plugins {
             ));
         }
     }
+}
+
+/// `~/x` is the person's home; `... as name` gives the plugin a name. A relative
+/// path means relative to where forge was started.
+fn parse_target(typed: &str, home: &Path) -> (PathBuf, Option<String>) {
+    let typed = typed.trim();
+    let (path, name) = match typed.rsplit_once(" as ") {
+        Some((path, name)) => (path.trim(), Some(name.trim().to_owned())),
+        None => (typed, None),
+    };
+    let path = if path == "~" {
+        home.to_owned()
+    } else if let Some(rest) = path.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        let p = PathBuf::from(path);
+        if p.is_absolute() {
+            p
+        } else {
+            std::env::current_dir().unwrap_or_default().join(p)
+        }
+    };
+    (path, name)
 }
 
 fn skill_count(n: usize) -> String {
@@ -474,6 +662,152 @@ mod tests {
         screen.on_key(press(KeyCode::Char('u')));
         screen.on_key(press(KeyCode::Char('u')));
         assert_eq!(screen.on_key(press(KeyCode::Esc)), Next::Close);
+    }
+
+    // Install from a folder on this machine: `i`, type a path, Enter to look,
+    // Enter again to copy.
+
+    fn type_text(screen: &mut Plugins, text: &str) {
+        for c in text.chars() {
+            screen.on_key(press(KeyCode::Char(c)));
+        }
+    }
+
+    /// `<dir>/<name>/skills/<skill>/SKILL.md`, plus a hooks folder if asked.
+    fn source(dir: &std::path::Path, name: &str, skills: &[&str], hooks: bool) -> std::path::PathBuf {
+        let root = dir.join(name);
+        for skill in skills {
+            let d = root.join("skills").join(skill);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("SKILL.md"), "---\ndescription: d\n---\nbody\n").unwrap();
+        }
+        if hooks {
+            std::fs::create_dir_all(root.join("hooks")).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn i_opens_a_path_prompt_even_with_no_plugins_and_letters_go_into_it() {
+        let home = tempfile::tempdir().unwrap();
+        let mut screen = Plugins::open(home.path());
+        screen.on_key(press(KeyCode::Char('i')));
+        // d, u and i are keys on the list; here they are letters of a path.
+        type_text(&mut screen, "/dui");
+        let shown = text(&screen);
+        assert!(shown.contains("/dui"), "{shown}");
+        assert!(!home.path().join(".forge-agent/plugins.json").exists());
+        screen.on_key(press(KeyCode::Backspace));
+        assert!(text(&screen).contains("/du") && !text(&screen).contains("/dui"));
+        // Esc leaves the prompt, not the screen.
+        assert_eq!(screen.on_key(press(KeyCode::Esc)), Next::Stay);
+        assert_eq!(screen.on_key(press(KeyCode::Esc)), Next::Close);
+    }
+
+    #[test]
+    fn a_path_is_looked_at_first_and_only_a_second_enter_copies_it() {
+        let home = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let src = source(other.path(), "acme", &["go", "stop"], true);
+        let mut screen = Plugins::open(home.path());
+        screen.on_key(press(KeyCode::Char('i')));
+        type_text(&mut screen, &src.display().to_string());
+        screen.on_key(press(KeyCode::Enter));
+        let shown = text(&screen);
+        assert!(shown.contains("Install acme"), "{shown}");
+        assert!(shown.contains("acme:go") && shown.contains("acme:stop"), "{shown}");
+        assert!(shown.contains("hooks"), "what will not load is named: {shown}");
+        assert!(shown.contains("instructions your model will follow"), "{shown}");
+        assert!(!home.path().join(forge::plugins::DIR).join("acme").exists());
+
+        screen.on_key(press(KeyCode::Enter));
+        assert!(home.path().join(forge::plugins::DIR).join("acme/skills/go/SKILL.md").exists());
+        let shown = text(&screen);
+        assert!(shown.contains("Installed acme"), "{shown}");
+        assert!(shown.lines().any(|l| l.trim_start().starts_with("acme") && l.contains("2 skills")), "{shown}");
+    }
+
+    #[test]
+    fn esc_at_the_confirmation_installs_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let src = source(other.path(), "acme", &["go"], false);
+        let mut screen = Plugins::open(home.path());
+        screen.on_key(press(KeyCode::Char('i')));
+        type_text(&mut screen, &src.display().to_string());
+        screen.on_key(press(KeyCode::Enter));
+        assert_eq!(screen.on_key(press(KeyCode::Esc)), Next::Stay);
+        assert!(!home.path().join(forge::plugins::DIR).join("acme").exists());
+        assert!(!text(&screen).contains("Install acme"));
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_installed_says_why_and_keeps_what_was_typed() {
+        let home = tempfile::tempdir().unwrap();
+        let mut screen = Plugins::open(home.path());
+        screen.on_key(press(KeyCode::Char('i')));
+        type_text(&mut screen, "/no/such/folder");
+        screen.on_key(press(KeyCode::Enter));
+        let shown = text(&screen);
+        assert!(shown.contains("cannot read"), "{shown}");
+        assert!(shown.contains("/no/such/folder"), "the text is still there to fix: {shown}");
+    }
+
+    #[test]
+    fn as_gives_a_folder_a_name_it_could_not_have_and_tilde_means_home() {
+        let home = tempfile::tempdir().unwrap();
+        // Inside the fake home, so ~/clones/My.Plugin finds it.
+        let src = source(&home.path().join("clones"), "My.Plugin", &["go"], false);
+        assert!(src.is_dir());
+        let mut screen = Plugins::open(home.path());
+        screen.on_key(press(KeyCode::Char('i')));
+        type_text(&mut screen, "~/clones/My.Plugin");
+        screen.on_key(press(KeyCode::Enter));
+        assert!(text(&screen).contains("name"), "the name is refused: {}", text(&screen));
+        type_text(&mut screen, " as my-plugin");
+        screen.on_key(press(KeyCode::Enter));
+        assert!(text(&screen).contains("Install my-plugin"), "{}", text(&screen));
+        screen.on_key(press(KeyCode::Enter));
+        assert!(home.path().join(forge::plugins::DIR).join("my-plugin").is_dir());
+    }
+
+    #[test]
+    fn the_prompt_and_the_confirmation_fit_inside_the_box() {
+        let home = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..12).map(|i| format!("a-skill-with-a-long-name-{i}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let src = source(other.path(), "acme", &refs, true);
+        std::fs::write(src.join(".npmrc"), "x").unwrap();
+        let mut screen = Plugins::open(home.path());
+        screen.on_key(press(KeyCode::Char('i')));
+        type_text(&mut screen, &"x".repeat(150));
+        for line in text(&screen).lines().skip(1) {
+            assert!(line.chars().count() <= 98, "prompt {} cols: {line}", line.chars().count());
+        }
+        for _ in 0..150 {
+            screen.on_key(press(KeyCode::Backspace));
+        }
+        type_text(&mut screen, &src.display().to_string());
+        screen.on_key(press(KeyCode::Enter));
+        let shown = text(&screen);
+        assert!(shown.contains("Install acme"), "{shown}");
+        for line in shown.lines().skip(1) {
+            assert!(line.chars().count() <= 98, "confirm {} cols: {line}", line.chars().count());
+        }
+    }
+
+    #[test]
+    fn installing_a_name_that_is_taken_says_so_and_changes_nothing() {
+        let home = home();
+        let other = tempfile::tempdir().unwrap();
+        let src = source(other.path(), "acme", &["new"], false);
+        let mut screen = Plugins::open(home.path());
+        screen.on_key(press(KeyCode::Char('i')));
+        type_text(&mut screen, &src.display().to_string());
+        screen.on_key(press(KeyCode::Enter));
+        assert!(text(&screen).contains("already installed"), "{}", text(&screen));
+        assert!(!home.path().join(forge::plugins::DIR).join("acme/skills/new").exists());
     }
 
     #[test]
