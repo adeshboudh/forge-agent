@@ -1210,8 +1210,8 @@ impl App {
                         "on the questions: tab · move · mark · pick or next · close",
                     ),
                     (
-                        "↑ ↓ · Enter · d · Esc",
-                        "on /plugins: pick · details · turn on or off · back or close",
+                        "↑ ↓ · Enter · d · u · Esc",
+                        "on /plugins: pick · details · on/off · uninstall · back",
                     ),
                 ] {
                     rows.push((k.to_owned(), what.to_owned()));

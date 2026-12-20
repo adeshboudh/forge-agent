@@ -566,3 +566,68 @@ fn a_project_cannot_switch_a_plugin_on_or_off() {
         .collect();
     assert_eq!(names, ["acme:go", "beta:go"]);
 }
+
+// Uninstall: the only place forge deletes a folder it did not create this run.
+// The guards are the point, so each one has a test.
+
+#[test]
+fn uninstall_removes_the_folder_and_only_that_plugin() {
+    let home = tempfile::tempdir().unwrap();
+    two_plugins(home.path());
+    plugins::uninstall(home.path(), "acme").unwrap();
+    assert!(!home.path().join(plugins::DIR).join("acme").exists());
+    assert!(home.path().join(plugins::DIR).join("beta").is_dir());
+    assert_eq!(skill_names(home.path()), ["beta:go"]);
+}
+
+#[test]
+fn uninstall_also_forgets_that_it_was_switched_off() {
+    // Otherwise a plugin put back later under the same name would start switched off.
+    let home = tempfile::tempdir().unwrap();
+    two_plugins(home.path());
+    plugins::set_enabled(home.path(), "acme", false).unwrap();
+    plugins::uninstall(home.path(), "acme").unwrap();
+    assert!(!plugins::disabled(home.path()).contains("acme"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_inside_a_plugin_is_removed_and_what_it_points_at_is_not() {
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("precious.txt"), "keep me").unwrap();
+    two_plugins(home.path());
+    let root = home.path().join(plugins::DIR).join("acme");
+    std::os::unix::fs::symlink(outside.path(), root.join("skills/elsewhere")).unwrap();
+    plugins::uninstall(home.path(), "acme").unwrap();
+    assert!(!root.exists());
+    assert_eq!(
+        fs::read_to_string(outside.path().join("precious.txt")).unwrap(),
+        "keep me"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_plugin_folder_that_is_itself_a_link_is_refused_and_its_target_untouched() {
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("precious.txt"), "keep me").unwrap();
+    fs::create_dir_all(home.path().join(plugins::DIR)).unwrap();
+    std::os::unix::fs::symlink(outside.path(), home.path().join(plugins::DIR).join("sneaky"))
+        .unwrap();
+    let err = plugins::uninstall(home.path(), "sneaky").unwrap_err();
+    assert!(err.contains("sneaky"), "{err}");
+    assert!(outside.path().join("precious.txt").exists());
+}
+
+#[test]
+fn a_name_that_is_not_an_installed_plugin_deletes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    two_plugins(home.path());
+    for name in ["nope", "", "..", "../acme", "acme/skills", "/etc"] {
+        assert!(plugins::uninstall(home.path(), name).is_err(), "{name:?}");
+    }
+    assert_eq!(skill_names(home.path()), ["acme:go", "beta:go"]);
+    assert!(home.path().join(plugins::DIR).is_dir());
+}

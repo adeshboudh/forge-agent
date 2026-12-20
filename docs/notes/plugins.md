@@ -59,5 +59,11 @@ GitHub, main branch, 2026-12-20; the tail of `plugin_catalog.rs` was seen only a
   session keeps its skill list (it is part of the cached prompt); the screen says so.
 - Each row says what forge will not load ("hooks not loaded"), so a plugin never looks like it does more than it does.
 
-**Not built yet:** uninstall (`u`, press twice, only a real folder directly under the plugins folder), install from a local
-folder (`i`), search (Codex's Tab) once the list is long.
+**Uninstall (built).** `u` asks ("Delete X (N skills) from disk? It cannot be undone."), a second `u` in a row deletes, any
+other key cancels. `plugins::uninstall` only takes a name that `scan` returns: a real folder directly under the plugins
+folder, never a link; it checks the folder's real parent again; `remove_dir_all` removes a link inside a plugin without
+following it (tested with a link to a folder outside). It also drops the name from the disabled list, so a plugin put back
+later starts on. There is no trash and no undo. A session that is already running may still list the plugin's skills;
+loading one then fails because the file is gone.
+
+**Not built yet:** install from a local folder (`i`), and search (Codex's Tab) once the list is long.

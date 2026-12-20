@@ -169,12 +169,55 @@ pub fn set_enabled(home: &Path, name: &str, enabled: bool) -> Result<(), String>
         settings.disabled.push(name.to_owned());
         settings.disabled.sort();
     }
+    write_settings(home, &settings)
+}
+
+fn write_settings(home: &Path, settings: &Settings) -> Result<(), String> {
     let path = home.join(SETTINGS);
-    let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
     // Write beside it and rename, so a crash leaves the old file, not half a new one.
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, text + "\n").map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
     fs::rename(&tmp, &path).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// Delete an installed plugin's folder. The one place forge removes a folder
+/// it did not make in this run, so it is narrow:
+///
+/// - The name must be one `scan` returns: a valid name, and a real folder
+///   directly under the plugins folder. A link there is not a plugin (scan does
+///   not follow it), so a link to `~` can never be "uninstalled".
+/// - The folder's real parent is checked again against the plugins folder.
+/// - `remove_dir_all` does not follow links inside the plugin: it removes the
+///   link, not what it points at (tested).
+///
+/// NAIVE: no trash and no undo. A plugin is a copy of something the user got
+/// elsewhere, but it may hold edits of their own; the screen asks first.
+pub fn uninstall(home: &Path, name: &str) -> Result<(), String> {
+    let plugin = scan(home)
+        .into_iter()
+        .find(|p| p.name == name)
+        .ok_or_else(|| format!("no plugin named \"{name}\" is installed"))?;
+    let dir = home.join(DIR);
+    let inside = fs::symlink_metadata(&plugin.root).is_ok_and(|m| m.is_dir())
+        && match (plugin.root.parent().map(fs::canonicalize), fs::canonicalize(&dir)) {
+            (Some(Ok(parent)), Ok(dir)) => parent == dir,
+            _ => false,
+        };
+    if !inside {
+        return Err(format!("\"{name}\" is not a plugin folder forge can remove"));
+    }
+    fs::remove_dir_all(&plugin.root)
+        .map_err(|e| format!("cannot remove {}: {e}", plugin.root.display()))?;
+    // Forget that it was switched off, so one put back later starts on. A file
+    // that cannot be read is left alone, as `set_enabled` leaves it.
+    if let Ok(mut settings) = read_settings(home) {
+        if settings.disabled.iter().any(|n| n == name) {
+            settings.disabled.retain(|n| n != name);
+            write_settings(home, &settings)?;
+        }
+    }
+    Ok(())
 }
 
 fn read_manifest(path: &Path) -> Option<Manifest> {

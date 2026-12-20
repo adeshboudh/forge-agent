@@ -2,9 +2,12 @@
 //! a plugin on or off, from the keyboard. Claude Code's `/plugin` screen is the
 //! model (list, then a detail page with actions); this is the first slice of it.
 //!
-//! NAIVE: list, detail and on/off only. No install, uninstall or update: forge
-//! has no marketplace, and an install step is where code from strangers arrives,
-//! so it gets its own design. Plugins are still copied into the folder by hand.
+//! NAIVE: list, detail, on/off and uninstall. No install or update: forge has no
+//! marketplace, and an install step is where code from strangers arrives, so it
+//! gets its own design. Plugins are still copied into the folder by hand.
+//!
+//! Uninstall is two presses of `u` in a row (any other key cancels). That is a
+//! guard against a slip, not against a person who means it: there is no trash.
 //!
 //! The screen holds no state of its own about what is on: `d` writes the user's
 //! `plugins.json` (plugins.rs) and the rows are read again from disk, so what is
@@ -36,6 +39,9 @@ pub struct Plugins {
     sel: usize,
     /// The detail page of the picked plugin.
     detail: bool,
+    /// The plugin `u` was pressed on once. Any other key drops it, so deleting
+    /// takes two presses in a row on the same row.
+    pending: Option<String>,
     notice: Option<(String, Level)>,
 }
 
@@ -52,13 +58,15 @@ impl Plugins {
             rows: load(home),
             sel: 0,
             detail: false,
+            pending: None,
             notice: None,
         }
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Next {
+        let pending = self.pending.take();
         // A notice is about the plugin it was made on; moving on drops it.
-        if !matches!(key.code, KeyCode::Char('d')) {
+        if !matches!(key.code, KeyCode::Char('d' | 'u')) {
             self.notice = None;
         }
         match key.code {
@@ -69,9 +77,37 @@ impl Plugins {
             KeyCode::Down if !self.detail => self.sel = (self.sel + 1) % self.rows.len(),
             KeyCode::Enter if !self.detail => self.detail = true,
             KeyCode::Char('d') => self.toggle(),
+            KeyCode::Char('u') => self.uninstall(pending),
             _ => {}
         }
         Next::Stay
+    }
+
+    /// First press asks, second (on the same plugin, nothing in between) deletes.
+    fn uninstall(&mut self, pending: Option<String>) {
+        let row = &self.rows[self.sel];
+        let name = row.plugin.name.clone();
+        if pending.as_deref() != Some(name.as_str()) {
+            self.notice = Some((
+                format!(
+                    "Delete {name} ({}) from disk? It cannot be undone.\nPress u again to delete it. Any other key cancels.",
+                    skill_count(row.skills.len())
+                ),
+                Level::Bad,
+            ));
+            self.pending = Some(name);
+            return;
+        }
+        self.notice = Some(match plugins::uninstall(&self.home, &name) {
+            Ok(()) => (
+                format!("Uninstalled {name}. A session already running may still list its skills."),
+                Level::Good,
+            ),
+            Err(why) => (why, Level::Bad),
+        });
+        self.rows = load(&self.home);
+        self.sel = self.sel.min(self.rows.len().saturating_sub(1));
+        self.detail = false;
     }
 
     fn toggle(&mut self) {
@@ -121,15 +157,17 @@ impl Plugins {
                 Level::Bad => Color::Rgb(0xe0, 0x6c, 0x5a),
                 _ => Color::Rgb(0x8f, 0xbf, 0x7f),
             };
-            lines.push(Line::styled(
-                format!(" {}", crate::render::one_line(text, 200)),
-                Style::new().fg(colour),
-            ));
+            for part in text.split('\n') {
+                lines.push(Line::styled(
+                    format!(" {}", crate::render::one_line(part, 200)),
+                    Style::new().fg(colour),
+                ));
+            }
         }
         let keys = if self.detail {
-            "d turn on or off · Esc back"
+            "d on/off · u uninstall · Esc back"
         } else {
-            "↑↓ pick · Enter details · d turn on or off · Esc close"
+            "↑↓ pick · Enter details · d on/off · u uninstall · Esc close"
         };
         (format!(" plugins · {keys} "), lines, selected)
     }
@@ -141,8 +179,7 @@ impl Plugins {
         } else {
             Style::new()
         };
-        let skills = row.skills.len();
-        let count = format!("{skills} skill{}", if skills == 1 { "" } else { "s" });
+        let count = skill_count(row.skills.len());
         let mut text = format!(
             " {:<16} {:<8} {count:<9} {}",
             p.name,
@@ -189,6 +226,10 @@ impl Plugins {
             ));
         }
     }
+}
+
+fn skill_count(n: usize) -> String {
+    format!("{n} skill{}", if n == 1 { "" } else { "s" })
 }
 
 fn load(home: &Path) -> Vec<Row> {
@@ -353,6 +394,86 @@ mod tests {
         screen.on_key(press(KeyCode::Char('d')));
         screen.on_key(press(KeyCode::Enter));
         assert!(!text(&screen).contains("is off."), "the detail page opens clean");
+    }
+
+    fn folder(home: &tempfile::TempDir, name: &str) -> std::path::PathBuf {
+        home.path().join(forge::plugins::DIR).join(name)
+    }
+
+    #[test]
+    fn u_asks_first_and_a_second_u_deletes_the_folder() {
+        let home = home();
+        let mut screen = Plugins::open(home.path());
+        screen.on_key(press(KeyCode::Char('u')));
+        assert!(folder(&home, "acme").is_dir(), "the first u deletes nothing");
+        let shown = text(&screen);
+        assert!(shown.contains("Press u again"), "{shown}");
+        assert!(shown.contains("acme"), "it says which one: {shown}");
+        screen.on_key(press(KeyCode::Char('u')));
+        assert!(!folder(&home, "acme").exists());
+        assert!(folder(&home, "beta").is_dir());
+        let shown = text(&screen);
+        assert!(shown.contains("Uninstalled acme"), "{shown}");
+        assert!(
+            !shown.lines().any(|l| l.trim_start().starts_with("acme")),
+            "gone from the list: {shown}"
+        );
+    }
+
+    /// The box is 100 columns; a longer line is cut at its edge, so the part of
+    /// the warning that says "cannot be undone" would be lost.
+    #[test]
+    fn every_line_of_the_confirmation_fits_inside_the_box() {
+        let home = home();
+        let mut screen = Plugins::open(home.path());
+        screen.on_key(press(KeyCode::Char('u')));
+        let shown = text(&screen);
+        for line in shown.lines().skip(1) {
+            assert!(line.chars().count() <= 98, "{} cols: {line}", line.chars().count());
+        }
+        assert!(shown.contains("cannot be undone"), "{shown}");
+    }
+
+    #[test]
+    fn any_other_key_between_the_two_presses_cancels_it() {
+        let home = home();
+        let mut screen = Plugins::open(home.path());
+        screen.on_key(press(KeyCode::Char('u')));
+        screen.on_key(press(KeyCode::Down));
+        // This u is a first one again, on beta.
+        screen.on_key(press(KeyCode::Char('u')));
+        assert!(folder(&home, "acme").is_dir() && folder(&home, "beta").is_dir());
+        assert!(text(&screen).contains("beta"), "{}", text(&screen));
+        assert!(text(&screen).contains("Press u again"));
+        // And d is not a yes.
+        screen.on_key(press(KeyCode::Char('d')));
+        screen.on_key(press(KeyCode::Char('u')));
+        assert!(folder(&home, "beta").is_dir());
+    }
+
+    #[test]
+    fn uninstalling_from_the_detail_page_goes_back_to_the_list() {
+        let home = home();
+        let mut screen = Plugins::open(home.path());
+        screen.on_key(press(KeyCode::Enter));
+        screen.on_key(press(KeyCode::Char('u')));
+        screen.on_key(press(KeyCode::Char('u')));
+        assert!(!folder(&home, "acme").exists());
+        let shown = text(&screen);
+        assert!(shown.contains("beta") && !shown.contains("Skills\n"), "{shown}");
+    }
+
+    #[test]
+    fn removing_the_last_plugin_leaves_the_empty_screen_and_u_does_nothing_there() {
+        let home = tempfile::tempdir().unwrap();
+        install(home.path(), "solo", "{}", &["go"]);
+        let mut screen = Plugins::open(home.path());
+        screen.on_key(press(KeyCode::Char('u')));
+        screen.on_key(press(KeyCode::Char('u')));
+        assert!(text(&screen).contains(".forge-agent/plugins"), "{}", text(&screen));
+        screen.on_key(press(KeyCode::Char('u')));
+        screen.on_key(press(KeyCode::Char('u')));
+        assert_eq!(screen.on_key(press(KeyCode::Esc)), Next::Close);
     }
 
     #[test]
