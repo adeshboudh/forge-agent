@@ -353,7 +353,7 @@ pub fn install(
     }
     let _ = writeln!(out, "Into     {}", clean(&dest_root.display().to_string()));
     for (p, f) in &plans {
-        let _ = writeln!(out, "\n  {}  {}", clean(&p.name), clean(&f.description));
+        let _ = writeln!(out, "\n  {}  {}", clean(&p.name), short(&f.description));
         let extra = p.files.saturating_sub(1);
         let _ = writeln!(
             out,

@@ -531,3 +531,13 @@ fn the_binary_lists_and_removes() {
     assert_eq!(yes.status.code(), Some(0), "{}", String::from_utf8_lossy(&yes.stderr));
     assert!(installed(cwd.path()).is_empty());
 }
+
+#[test]
+fn a_long_description_is_cut_in_the_preview_as_it_is_in_the_list() {
+    let (home, cwd) = dirs();
+    let src = source(cwd.path(), "pack", &["alpha"]);
+    skill_at(&src.join("skills/alpha"), &"d".repeat(300));
+    let r = run(home.path(), cwd.path(), &src.display().to_string(), Args { yes: true, ..Default::default() });
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(!r.out.contains(&"d".repeat(150)) && r.out.contains('…'), "{}", r.out);
+}
