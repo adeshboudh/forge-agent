@@ -6,6 +6,7 @@ pub mod brand;
 pub mod platform;
 pub mod private_file;
 pub mod marketplace;
+pub mod mcp;
 pub mod plugin_cli;
 pub mod plugins;
 pub mod project_dir;
