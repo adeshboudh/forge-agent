@@ -237,7 +237,13 @@ pub fn draw_popup(
             })
             .collect()
     };
-    frame.render_widget(Clear, area);
+    // Clear the rows across the whole column, not only under the list: the
+    // transcript behind would otherwise show its line ends beside the popup.
+    let cleared = Rect {
+        width: within.right().saturating_sub(area.x).max(area.width),
+        ..area
+    };
+    frame.render_widget(Clear, cleared);
     frame.render_widget(Paragraph::new(lines), area);
 }
 

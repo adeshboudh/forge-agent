@@ -3020,6 +3020,65 @@ mod tests {
         }
     }
 
+    /// The popup is 70 columns wide. Behind the rest of its rows the transcript
+    /// showed through, so the end of a long line sat next to the list as a
+    /// fragment ("sion and exits 0.") with its start hidden.
+    #[test]
+    fn the_command_popup_leaves_no_piece_of_the_transcript_beside_it() {
+        use forge::agent::events::{EventPayload, StopReason};
+        let dir = tempfile::tempdir().unwrap();
+        let line = |seq, payload| {
+            serde_json::to_string(&LogEvent {
+                seq,
+                ts: "2026-12-14T10:00:00Z".into(),
+                turn: 1,
+                payload,
+            })
+            .unwrap()
+        };
+        let reply = format!("{} ZEBRAMARK", "word ".repeat(15));
+        let text = [
+            line(
+                0,
+                EventPayload::RunStart {
+                    input: "go".into(),
+                    cwd: "/w".into(),
+                    provider: "p".into(),
+                    model: "m".into(),
+                    context_window: None,
+                    mode: None,
+                },
+            ),
+            line(1, EventPayload::UserMessage { text: "go".into() }),
+            line(
+                2,
+                EventPayload::AssistantMessage {
+                    text: reply,
+                    is_final: true,
+                },
+            ),
+            line(
+                3,
+                EventPayload::RunEnd {
+                    reason: StopReason::FinalResponse,
+                },
+            ),
+        ]
+        .join("\n");
+        std::fs::write(dir.path().join("s1.jsonl"), text + "\n").unwrap();
+        let rt = runtime();
+        let mut app = App::new(dir.path(), rt.handle().clone(), Vec::new());
+        app.open("s1").unwrap();
+        app.tick();
+        assert!(render_at(&app, 130, 36).contains("ZEBRAMARK"), "the reply is on screen");
+        type_str(&mut app, "/");
+        let shown = render_at(&app, 130, 36);
+        // The reply sat just above the input, so the popup is drawn over it.
+        // Its tail may not stay visible beside the list.
+        assert!(!shown.contains("ZEBRAMARK"), "{shown}");
+        assert!(shown.contains("/cancel"), "the popup is there");
+    }
+
     #[test]
     fn config_is_a_command_that_opens_the_settings_screen_and_esc_closes_it() {
         let rt = runtime();
