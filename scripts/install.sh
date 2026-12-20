@@ -8,6 +8,8 @@
 #   FORGE_INSTALL_DIR  where to put the binary (default: ~/.local/bin)
 #   FORGE_TARGET       build to fetch instead of the detected one, e.g. x86_64-unknown-linux-musl
 #   FORGE_RELEASE_URL  base URL holding forge-<target>.tar.gz (for testing; file:// works)
+#   FORGE_LOADER_DIR   where to look for a musl loader (default /lib; for testing, so a
+#                      test does not depend on which libc the machine running it has)
 #
 # This is the toy version of an installer: it trusts GitHub over HTTPS and
 # checks a sha256 that is published next to the tarball. That catches a
@@ -38,7 +40,7 @@ esac
 if [ "$os" = unknown-linux-gnu ]; then
   if (ldd --version 2>&1 || true) | grep -qi musl; then os=unknown-linux-musl
   else
-    for loader in /lib/ld-musl-*.so.1; do
+    for loader in "${FORGE_LOADER_DIR:-/lib}"/ld-musl-*.so.1; do
       [ -e "$loader" ] && { os=unknown-linux-musl; break; }
     done
   fi

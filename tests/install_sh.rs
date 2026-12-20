@@ -58,6 +58,9 @@ fn install(root: &Path, release: &Path, path_first: &Path, extra: &[(&str, &str)
             format!("{}:/usr/bin:/bin", path_first.display()),
         )
         .env("FORGE_INSTALL_DIR", root.join("out"))
+        // The installer also looks for a musl loader file. Point it at a folder
+        // with none, so the result does not depend on the machine running the test.
+        .env("FORGE_LOADER_DIR", root)
         .env("FORGE_RELEASE_URL", format!("file://{}", release.display()));
     for (k, v) in extra {
         command.env(k, v);
@@ -76,6 +79,26 @@ fn a_glibc_machine_gets_the_gnu_build() {
     let rel = release(root.path(), &target);
     let bin = fake_ldd(root.path(), "ldd (Ubuntu GLIBC 2.35-0ubuntu3) 2.35");
     let out = install(root.path(), &rel, &bin, &[]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains(&target), "{}", text(&out.stdout));
+}
+
+#[test]
+fn a_loader_file_alone_is_enough_to_be_called_musl() {
+    // `ldd` says glibc, but the musl loader exists: the fallback in install.sh.
+    let root = tempfile::tempdir().unwrap();
+    let loaders = root.path().join("lib");
+    fs::create_dir_all(&loaders).unwrap();
+    fs::write(loaders.join("ld-musl-x86_64.so.1"), "").unwrap();
+    let target = format!("{}-unknown-linux-musl", arch());
+    let rel = release(root.path(), &target);
+    let bin = fake_ldd(root.path(), "ldd (Ubuntu GLIBC 2.35-0ubuntu3) 2.35");
+    let out = install(
+        root.path(),
+        &rel,
+        &bin,
+        &[("FORGE_LOADER_DIR", loaders.to_str().unwrap())],
+    );
     assert!(out.status.success(), "{}", text(&out.stderr));
     assert!(text(&out.stdout).contains(&target), "{}", text(&out.stdout));
 }

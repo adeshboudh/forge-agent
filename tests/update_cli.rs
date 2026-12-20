@@ -86,6 +86,9 @@ fn update(binary: &Path, home: &Path, api: &str, release: Option<&Path>) -> Comm
         // The installer needs sh, tar and curl.
         .env("PATH", std::env::var("PATH").unwrap())
         .env("HOME", home)
+        // The installer looks for a musl loader file; `home` has none, so the
+        // glibc build is chosen whatever libc this machine has.
+        .env("FORGE_LOADER_DIR", home)
         .env("FORGE_SECRET_STORE", "file")
         .env("FORGE_UPDATE_URL", api)
         .current_dir(home)
