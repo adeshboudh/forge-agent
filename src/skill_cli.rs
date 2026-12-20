@@ -123,17 +123,19 @@ fn collect(dir: &Path, depth: usize, add: &mut dyn FnMut(&str, PathBuf)) {
 
 /// What copying one skill would do.
 #[derive(Debug)]
-struct Plan {
-    name: String,
+pub struct Plan {
+    pub name: String,
     from: PathBuf,
     /// Relative paths; `true` marks a folder.
     items: Vec<(PathBuf, bool)>,
-    files: usize,
-    bytes: u64,
-    skipped: Vec<String>,
+    pub files: usize,
+    pub bytes: u64,
+    /// Left out of the copy, with why: links, secrets.
+    pub skipped: Vec<String>,
 }
 
-fn plan(name: &str, from: &Path) -> Result<Plan, String> {
+/// Read a skill folder and say what copying it under `name` would do. Nothing is changed.
+pub fn plan(name: &str, from: &Path) -> Result<Plan, String> {
     let mut p = Plan {
         name: name.to_owned(),
         from: from.to_owned(),
@@ -191,7 +193,7 @@ fn walk(root: &Path, dir: &Path, depth: usize, p: &mut Plan) -> Result<(), Strin
 /// Copy one planned skill into `dest_root/<name>`. It is built beside the
 /// final place under a name `discover` ignores (it starts with `.`) and renamed
 /// into position, so a failure leaves nothing half-installed.
-fn copy(p: &Plan, dest_root: &Path) -> Result<(), String> {
+pub fn copy(p: &Plan, dest_root: &Path) -> Result<(), String> {
     fs::create_dir_all(dest_root).map_err(|e| format!("cannot create {}: {e}", dest_root.display()))?;
     let target = dest_root.join(&p.name);
     let tmp = dest_root.join(format!(".installing-{}", p.name));
@@ -329,7 +331,7 @@ pub fn install(
         return fail(err, 2, "--as renames one skill; choose exactly one with -s NAME");
     }
 
-    let dest_root = if o.global { o.home } else { o.cwd }.join(".agents/skills");
+    let dest_root = dest_root(o.home, o.cwd, o.global);
     let mut plans = Vec::new();
     for f in &chosen {
         let name = o.name.unwrap_or(&f.name);
@@ -458,33 +460,57 @@ fn bases<'a>(home: &'a Path, cwd: &'a Path) -> Vec<(&'static str, &'a Path)> {
     if same { vec![("global", home)] } else { vec![("project", cwd), ("global", home)] }
 }
 
+/// A skill `discover` reads from the project or the home folder, as the list shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Installed {
+    pub name: String,
+    /// `project` or `global`.
+    pub scope: &'static str,
+    /// `.agents/skills` or `.forge-agent/skills`.
+    pub dir: &'static str,
+    pub description: String,
+    pub link: bool,
+    /// Another skill of the same name loads instead of this one.
+    pub hidden: bool,
+}
+
+/// What is installed, project first, in the order `discover` prefers.
+pub fn installed(home: &Path, cwd: &Path) -> Vec<Installed> {
+    let mut rows = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (scope, base) in bases(home, cwd) {
+        for l in local(base) {
+            let hidden = !seen.insert(l.name.clone());
+            rows.push(Installed { name: l.name, scope, dir: l.dir, description: l.description, link: l.link, hidden });
+        }
+    }
+    rows
+}
+
+/// Where `install` puts skills: the project's `.agents/skills`, or the home folder's.
+pub fn dest_root(home: &Path, cwd: &Path, global: bool) -> PathBuf {
+    if global { home } else { cwd }.join(".agents/skills")
+}
+
 /// `forge skill list`: the skills `discover` reads from the project and the
 /// home folder. Plugin skills are `forge plugin list`'s.
 pub fn list(home: &Path, cwd: &Path, out: &mut dyn Write, _err: &mut dyn Write) -> u8 {
-    let mut rows: Vec<(String, &str, &str, String, bool, bool)> = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for (label, base) in bases(home, cwd) {
-        for l in local(base) {
-            // The first of a name is the one that loads; later ones are hidden by it.
-            let hidden = !seen.insert(l.name.clone());
-            rows.push((l.name, label, l.dir, l.description, l.link, hidden));
-        }
-    }
+    let rows = installed(home, cwd);
     if rows.is_empty() {
         let _ = writeln!(out, "No skills in .agents/skills or ~/.agents/skills. Add one with: forge skill install owner/repo");
         return 0;
     }
     let _ = writeln!(out, "{:<26} {:<8} {:<22} NOTE", "NAME", "WHERE", "FOLDER");
-    for (name, label, dir, description, link, hidden) in rows {
+    for r in rows {
         let mut note = Vec::new();
-        if hidden {
+        if r.hidden {
             note.push("hidden by an earlier one".to_owned());
         }
-        if link {
+        if r.link {
             note.push("a link".to_owned());
         }
-        note.push(short(&description));
-        let _ = writeln!(out, "{:<26} {:<8} {:<22} {}", clean(&name), label, dir, note.join("; "));
+        note.push(short(&r.description));
+        let _ = writeln!(out, "{:<26} {:<8} {:<22} {}", clean(&r.name), r.scope, r.dir, note.join("; "));
     }
     0
 }

@@ -126,9 +126,9 @@ It looks in the folder itself, `skills/`, `.agents/skills`, `.forge-agent/skills
 `~/.agents/skills/` with `-g`, where forge and other agents that share that folder read them. Like
 `plugin install`, it shows the repository and commit first, asks before copying, refuses with no
 terminal unless `--yes`, never overwrites, and never copies links or files that look like secrets.
-`forge skill list` shows what loads and where; `forge skill remove NAME` deletes a skill's folder after a `[y/N]` (`-g` for the home one). There is no `update` yet: remove it and install it again.
+`/skills` in the TUI lists them and `i` installs (a folder, `owner/repo` or an https URL; Space marks, `g` flips project/global, Enter looks, Enter copies). `forge skill list` shows what loads and where; `forge skill remove NAME` deletes a skill's folder after a `[y/N]` (`-g` for the home one). There is no `update` yet: remove it and install it again.
 
-Chat commands: `/help`, `/connect`, `/model`, `/config`, `/sessions`, `/new`, `/logout`, `/exit`.
+Chat commands: `/help`, `/connect`, `/model`, `/config`, `/sessions`, `/new`, `/skills`, `/logout`, `/exit`.
 Ctrl-C stops the current run; Ctrl-D leaves.
 
 ### Modes

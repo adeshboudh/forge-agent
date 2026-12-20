@@ -223,3 +223,20 @@ have said so below.
 - Not done: no break-it check on the remove guards. The classifier blocked the same kind of check on the
   plugin uninstall earlier, so I did not retry it here. The traversal and link tests passed first time
   and have not been shown to fail with a guard removed.
+
+### The `/skills` screen (2026-12-20)
+
+`src/tui/skills.rs`, a screen like `/plugins` over the same library calls as `forge skill install`
+(`skill_cli::find`, `plan`, `copy`, `installed`), so the two cannot disagree about what is safe.
+
+- List: name, project/global, description; a name hidden by an earlier one is marked.
+- `i`: type a folder, `owner/repo` or an https URL. A URL is cloned on a thread (Esc cancels and the clone
+  is deleted). Then the pick: Space marks, `a` all, `g` project or global, Enter looks, Enter copies.
+  Esc steps back one level. With one skill in the source it is already marked; with none marked, Enter takes
+  the highlighted one.
+- Nothing is copied before the second Enter. Text from the repository goes through `render::one_line`.
+- Evidence: 14 screen tests and one app test (the `/skills` command opens it; `/skill` is still its own
+  command). Break-it: the already-installed check, Esc while cloning, and `g` each failed a test when disabled.
+- NAIVE: install only. No `u` to remove (`forge skill remove` exists), no marketplace (skills.sh's catalogue
+  is a website, not a file we can read), one source at a time. Not run in a live terminal; the screen is
+  tested through `view()` and keys, as `/plugins` is.

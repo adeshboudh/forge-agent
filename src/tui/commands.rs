@@ -25,6 +25,7 @@ pub enum Cmd {
     Questions,
     Sessions,
     Skill,
+    Skills,
     Subagents,
     Diff,
     Cancel,
@@ -131,6 +132,13 @@ pub const ALL: &[Command] = &[
         aliases: &[],
         help: "start a skill yourself: /skill <name>",
         cmd: Cmd::Skill,
+        in_session: false,
+    },
+    Command {
+        name: "skills",
+        aliases: &[],
+        help: "see installed skills; install more",
+        cmd: Cmd::Skills,
         in_session: false,
     },
     Command {
@@ -273,6 +281,7 @@ mod tests {
                 "questions",
                 "sessions",
                 "skill",
+                "skills",
                 "subagents"
             ]
         );
@@ -309,7 +318,8 @@ mod tests {
                 "model",
                 "plugins",
                 "sessions",
-                "skill"
+                "skill",
+                "skills"
             ]
         );
     }

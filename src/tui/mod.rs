@@ -28,6 +28,7 @@ mod graphics;
 mod keymap;
 mod markdown;
 mod select;
+mod skills;
 mod metrics;
 mod status;
 mod subagents;
@@ -218,6 +219,8 @@ enum Overlay {
     Config(Box<config::Config>),
     /// `/plugins`.
     Plugins(Box<plugins::Plugins>),
+    /// `/skills`.
+    Skills(Box<skills::Skills>),
     /// The questions the agent stopped on (`ask_user`).
     Ask(Box<ask::Form>),
 }
@@ -364,6 +367,9 @@ impl App {
             self.disarm();
         }
         if let Some(Overlay::Plugins(screen)) = &mut self.overlay {
+            screen.tick();
+        }
+        if let Some(Overlay::Skills(screen)) = &mut self.overlay {
             screen.tick();
         }
         if let Screen::Watch(watch) = &mut self.screen
@@ -986,6 +992,10 @@ impl App {
         self.overlay = Some(Overlay::Ask(Box::new(form)));
     }
 
+    fn notice_no_home(&mut self) {
+        self.notify("no home folder, so there is nowhere skills could be installed".into());
+    }
+
     /// `/skill <name>`: the skill's text goes in as the user's own message, to
     /// start a task from the start screen or to continue the open session.
     /// The model cannot do this for itself: `load_skill` refuses a user-only
@@ -1245,6 +1255,13 @@ impl App {
                 }
                 None => self.notify("no home folder, so there is nowhere plugins could be installed".into()),
             },
+            Cmd::Skills => match self.skill_dirs.1.clone() {
+                Some(home) => {
+                    let cwd = self.skill_dirs.0.clone();
+                    self.overlay = Some(Overlay::Skills(Box::new(skills::Skills::open(&home, &cwd))));
+                }
+                None => self.notice_no_home(),
+            },
             Cmd::Questions => self.open_questions(true),
             Cmd::Skill => {
                 let (workspace, home) = self.skill_dirs.clone();
@@ -1358,6 +1375,12 @@ impl App {
         }
         if let Some(Overlay::Plugins(screen)) = &mut self.overlay {
             if screen.on_key(key) == plugins::Next::Close {
+                self.overlay = None;
+            }
+            return Flow::Continue;
+        }
+        if let Some(Overlay::Skills(screen)) = &mut self.overlay {
+            if screen.on_key(key) == skills::Next::Close {
                 self.overlay = None;
             }
             return Flow::Continue;
@@ -1529,6 +1552,7 @@ fn draw_overlay(frame: &mut Frame, area: Rect, overlay: &Overlay, accounts: &acc
         Overlay::Account(flow) => accounts::view(flow, accounts),
         Overlay::Config(config) => config.view(),
         Overlay::Plugins(screen) => screen.view(),
+        Overlay::Skills(screen) => screen.view(),
         // Drawn by the watch screen, not as a box over it.
         Overlay::Ask(_) => return,
         Overlay::Help => {
@@ -2958,6 +2982,32 @@ mod tests {
         std::fs::write(root.join("skills/go/SKILL.md"), "---\ndescription: d\n---\nx\n").unwrap();
         app.skill_dirs = (PathBuf::from("/nonexistent"), Some(home.path().to_owned()));
         home
+    }
+
+    #[test]
+    fn skills_opens_the_screen_lists_what_is_installed_and_esc_closes_it() {
+        let rt = runtime();
+        let mut app = App::new(Path::new("/nonexistent"), rt.handle().clone(), Vec::new());
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let skill = cwd.path().join(".agents/skills/alpha");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\ndescription: does alpha\n---\nx\n").unwrap();
+        app.skill_dirs = (cwd.path().to_owned(), Some(home.path().to_owned()));
+        type_str(&mut app, "/skills");
+        assert_eq!(app.on_key(press(KeyCode::Enter), SCREEN), Flow::Continue);
+        assert!(matches!(app.overlay, Some(Overlay::Skills(_))));
+        let shown = render(&app);
+        assert!(shown.contains("alpha") && shown.contains("i install"), "{shown}");
+        app.on_key(press(KeyCode::Char('i')), SCREEN);
+        assert!(render(&app).contains("owner/repo"), "{}", render(&app));
+        app.on_key(press(KeyCode::Esc), SCREEN);
+        app.on_key(press(KeyCode::Esc), SCREEN);
+        assert!(app.overlay.is_none());
+        // `/skill` (one skill, by name) is still its own command.
+        type_str(&mut app, "/skill");
+        assert!(matches!(app.on_key(press(KeyCode::Enter), SCREEN), Flow::Continue));
+        assert!(app.overlay.is_none(), "/skill is not /skills");
     }
 
     #[test]
