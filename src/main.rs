@@ -1,6 +1,9 @@
 //! The `forge` binary. It reads configuration, wires the parts together and
 //! renders events. No agent logic here (ARCHITECTURE.md section 16).
 
+/// HOME on Unix and in Git Bash, USERPROFILE otherwise.
+const NO_HOME: &str = "neither HOME nor USERPROFILE is set";
+
 mod approval;
 mod attach;
 mod chat;
@@ -25,10 +28,11 @@ use forge::agent::events::StopReason;
 use forge::agent::instructions;
 use forge::agent::runtime::{RunConfig, Runtime};
 use forge::providers::catalog::{ProviderInfo, find};
-use forge::providers::credentials::{Credentials, Resolved, resolve_key};
+use forge::providers::credentials::{Resolved, resolve_key};
 use forge::providers::openai_compatible::OpenAiCompatible;
 use forge::providers::selection::Selection;
 use forge::providers::switchboard::Switchboard;
+use forge::providers::vault::Vault;
 use forge::security::permissions::{Approver, PermissionMode};
 use forge::session::control::{self, Request};
 use forge::session::list::list;
@@ -41,11 +45,11 @@ use forge::tools::find_files::FindFiles;
 use forge::tools::grep::Grep;
 use forge::tools::list_directory::ListDirectory;
 use forge::tools::load_skill::LoadSkill;
-use forge::tools::pty::{PtyClose, PtyStart, PtyWrite, Ptys};
 use forge::tools::read_file::ReadFile;
 use forge::tools::registry::ToolRegistry;
 use forge::tools::todo_write::TodoWrite;
 use forge::tools::write_file::WriteFile;
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -61,8 +65,12 @@ use tokio_util::sync::CancellationToken;
     subcommand_negates_reqs = true
 )]
 struct Cli {
-    /// What the agent should do. Without one, forge starts a chat.
+    /// What the agent should do. Without one, forge opens the full-screen
+    /// interface (the same as `forge tui`).
     prompt: Option<String>,
+    /// With no prompt, chat on plain lines instead of the full screen.
+    #[arg(long)]
+    plain: bool,
     #[command(subcommand)]
     command: Option<Command>,
     /// Model to use [env: FORGE_MODEL]
@@ -72,9 +80,13 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = Mode::Work)]
     mode: Mode,
     /// The model's context window in tokens. Turns on pruning of old tool
-    /// results once 75% of it is used; without it nothing is ever pruned.
+    /// results once 75% of it is used. Without it, the window is taken from
+    /// the cached model list (models.dev) when the model is in it; when it
+    /// is not, nothing is ever pruned.
     #[arg(long)]
     context_window: Option<u64>,
+    #[command(flatten)]
+    limits: Limits,
     /// Continue an earlier session, by the id forge printed when it started.
     /// The prompt becomes the next message in that conversation.
     #[arg(long, value_name = "ID")]
@@ -86,14 +98,42 @@ struct Cli {
     /// Internal: this process is the detached session with this id.
     #[arg(long, hide = true, value_name = "ID")]
     worker: Option<String>,
+    /// Internal: a person is at a screen that can show `ask_user`'s questions
+    /// (the TUI passes it). Without one the tool is not offered, because a
+    /// script that stopped to ask would never be answered.
+    #[arg(long, hide = true)]
+    ask_user: bool,
+    /// Internal: read the prompt from this file, and delete it. A prompt too
+    /// long for a command line comes this way (see `detach::start`).
+    #[arg(long, hide = true, value_name = "PATH", conflicts_with = "prompt")]
+    prompt_file: Option<std::path::PathBuf>,
 }
 
 #[derive(Subcommand)]
 enum Command {
     /// List sessions and what each is doing.
     Ps,
-    /// A live fleet view of every session, with CPU and RAM. Read only.
-    Tui,
+    /// Type a task and watch the agent do it, answering its questions.
+    /// Closing it never stops it.
+    Tui {
+        /// What the agent should do. Without one, the screen asks.
+        prompt: Option<String>,
+        /// Watch an existing session (the id `forge ps` shows) instead.
+        #[arg(long, value_name = "ID", conflicts_with = "prompt")]
+        session: Option<String>,
+        /// Model to use [env: FORGE_MODEL]
+        #[arg(long)]
+        model: Option<String>,
+        /// What forge may do without asking.
+        #[arg(long, value_enum, default_value_t = Mode::Work)]
+        mode: Mode,
+        /// The model's context window in tokens (see `forge --help`). Without
+        /// it the window is read from the model list (models.dev), when listed.
+        #[arg(long)]
+        context_window: Option<u64>,
+        #[command(flatten)]
+        limits: Limits,
+    },
     /// Watch a session and answer its approvals. Closing this never stops it.
     Attach {
         /// The id `forge ps` shows.
@@ -104,8 +144,117 @@ enum Command {
         /// The id `forge ps` shows.
         id: String,
     },
+    /// List the other agent programs installed here (Claude Code, Codex,
+    /// OpenCode). Nothing is run to find them.
+    Agents,
     /// Replace this forge with the latest release.
     Update,
+    /// Add skills from a plugin: a git repository or a folder.
+    Plugin {
+        #[command(subcommand)]
+        action: PluginAction,
+    },
+    /// Give a finished session a name (`forge ps` shows it). Without one, a
+    /// session is called what its first message said.
+    Rename {
+        /// The id `forge ps` shows.
+        id: String,
+        /// The new name (several words are fine).
+        #[arg(required = true)]
+        name: Vec<String>,
+    },
+    /// Add single skills from a git repository or a folder.
+    Skill {
+        #[command(subcommand)]
+        action: SkillAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillAction {
+    /// Install skills, like `npx skills add`. It looks first: it clones the
+    /// repository, shows the skills it holds, and asks before copying. They go
+    /// to .agents/skills in this project, or in your home folder with -g.
+    Install {
+        /// owner/repo (GitHub), an https:// git address, or a folder.
+        #[arg(allow_hyphen_values = false)]
+        target: String,
+        /// Install this skill (repeat for more; '*' for all of them).
+        #[arg(short, long = "skill", value_name = "NAME")]
+        skills: Vec<String>,
+        /// Only list the skills the source holds.
+        #[arg(short, long)]
+        list: bool,
+        /// Look for skills only inside this folder of the source.
+        #[arg(long, value_name = "FOLDER")]
+        path: Option<String>,
+        /// Install into ~/.agents/skills instead of this project's.
+        #[arg(short, long)]
+        global: bool,
+        /// Name for a single skill (default: its folder's name).
+        #[arg(long = "as", value_name = "NAME")]
+        name: Option<String>,
+        /// Install without asking. Needed when there is no terminal.
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// List the skills in this project and in your home folder.
+    List,
+    /// Delete an installed skill's folder. It asks first; there is no undo.
+    Remove {
+        /// The name `forge skill list` shows.
+        name: String,
+        /// The one in your home folder (~/.agents/skills), not this project's.
+        #[arg(short, long)]
+        global: bool,
+        /// Remove without asking. Needed when there is no terminal.
+        #[arg(short, long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PluginAction {
+    /// Install a plugin. It looks first: it clones the repository, prints the
+    /// skills it holds and what will not load, and asks before copying
+    /// anything. Nothing in a plugin is run.
+    Install {
+        /// owner/repo (GitHub), an https:// git address, or a folder.
+        #[arg(allow_hyphen_values = false)]
+        target: String,
+        /// Name to install it under (default: the repository or folder name).
+        #[arg(long = "as", value_name = "NAME")]
+        name: Option<String>,
+        /// Install without asking. Needed when there is no terminal.
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// List what is installed, whether it is on, and what will not load.
+    List,
+    /// Delete an installed plugin's folder. It asks first; there is no undo.
+    Remove {
+        /// The name `forge plugin list` shows.
+        name: String,
+        /// Remove without asking. Needed when there is no terminal.
+        #[arg(short, long)]
+        yes: bool,
+    },
+}
+
+/// How long one run may go. The defaults (30 turns, 100 tool calls) are for
+/// working with a person watching; a long unattended task needs more.
+#[derive(clap::Args, Clone, Copy, Default)]
+struct Limits {
+    /// Most model replies in one run [default: 30]
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    max_turns: Option<u32>,
+    /// Most tool calls in one run [default: 100]
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    max_tool_calls: Option<u32>,
+    /// Most seconds one run may take; at the limit it stops and records what
+    /// is open [default: none]
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+    time_limit: Option<u64>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -116,6 +265,9 @@ enum Mode {
     Work,
     /// Edit files without asking.
     Full,
+    /// Edit files and run commands without asking. Only for a disposable
+    /// machine or container; destructive actions still ask.
+    Sandbox,
 }
 
 /// A problem with how forge was invoked, as opposed to a failed run.
@@ -133,15 +285,42 @@ async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .init();
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    if let Some(path) = cli.prompt_file.take() {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let _ = std::fs::remove_file(&path);
+                cli.prompt = Some(text);
+            }
+            Err(e) => {
+                eprintln!("forge: cannot read the prompt file {}: {e}", path.display());
+                return ExitCode::from(WORKER_ERROR);
+            }
+        }
+    }
 
     // None of these involve the model, so none needs a key.
     match &cli.command {
         Some(Command::Ps) => return ps(),
-        Some(Command::Tui) => return tui().await,
+        Some(Command::Tui {
+            prompt,
+            session,
+            model,
+            mode,
+            context_window,
+            limits,
+        }) => {
+            // The same options a detached run takes, minus the prompt.
+            let worker = worker_args(model, *mode, *context_window, *limits, None, None);
+            return tui(worker, prompt.clone(), session.clone()).await;
+        }
         Some(Command::Attach { id }) => return attach(id).await,
         Some(Command::Cancel { id }) => return cancel(id).await,
         Some(Command::Update) => return update::update().await,
+        Some(Command::Agents) => return agents(),
+        Some(Command::Plugin { action }) => return plugin(action).await,
+        Some(Command::Skill { action }) => return skill(action).await,
+        Some(Command::Rename { id, name }) => return rename(id, &name.join(" ")),
         None => {}
     }
 
@@ -157,6 +336,15 @@ async fn main() -> ExitCode {
              with. Give a prompt: forge \"...\""
         );
         return ExitCode::from(USAGE);
+    }
+
+    // Bare `forge` opens the screen. A resumed session, a detached run, a
+    // worker and `--plain` keep the line chat: each of them is something the
+    // screen does not take (the screen starts its own workers, and resumes by
+    // watching a session, not by continuing it).
+    if cli.prompt.is_none() && !cli.plain && cli.resume.is_none() && cli.worker.is_none() {
+        let worker = worker_args(&cli.model, cli.mode, cli.context_window, cli.limits, None, None);
+        return tui(worker, None, None).await;
     }
 
     // Commands run as the same user, and would otherwise read the API key from
@@ -199,6 +387,24 @@ async fn main() -> ExitCode {
     }
 }
 
+/// First run after keys moved to the OS secret store: carry the old plaintext
+/// file's keys over and delete it. Says what it did; on failure the file is
+/// left whole and the person is told how to keep using it.
+fn move_old_keys(vault: &Vault) {
+    use forge::providers::vault::Migration;
+    match vault.migrate_legacy_file() {
+        Ok(Migration::Nothing) => {}
+        Ok(Migration::Moved(names)) => eprintln!(
+            "forge: moved your stored keys ({}) into the secret store and deleted credentials.json",
+            names.join(", ")
+        ),
+        Err(why) => eprintln!(
+            "forge: could not move credentials.json into the secret store: {why}. \
+             It is untouched; to keep using the file, set FORGE_SECRET_STORE=file"
+        ),
+    }
+}
+
 /// Which provider, key and model this process starts with.
 struct Startup {
     provider: &'static ProviderInfo,
@@ -216,8 +422,8 @@ struct Startup {
 /// fallback to Meta: that would send a user's code to a provider they did
 /// not choose.
 fn startup() -> Result<Startup, String> {
-    let home = env::var_os("HOME").ok_or("HOME is not set")?;
-    let dir = Path::new(&home).join(".forge-agent");
+    let home = forge::platform::home_dir().ok_or(NO_HOME)?;
+    let dir = home.join(".forge-agent");
     let selected = Selection::in_dir(&dir)
         .selected()
         .map_err(|e| e.to_string())?;
@@ -225,12 +431,15 @@ fn startup() -> Result<Startup, String> {
     let provider = find(id).ok_or_else(|| {
         format!("the selected provider {id:?} is not one this forge knows; run /connect again")
     })?;
-    let resolved = resolve_key(
-        provider,
-        |name| env::var(name).ok(),
-        &Credentials::in_dir(&dir),
-    )
-    .map_err(|e| e.to_string())?;
+    let env_var = |name: &str| env::var(name).ok();
+    let vault = Vault::open(&dir, &env_var);
+    move_old_keys(&vault);
+    // A secret store that cannot be reached is a warning, not the end: the
+    // chat still opens, and the environment variable or /connect can supply a key.
+    let resolved = resolve_key(provider, env_var, &vault).unwrap_or_else(|why| {
+        eprintln!("forge: cannot read the stored key: {why}");
+        Resolved::Missing
+    });
     let needs_key = matches!(resolved, Resolved::Missing);
     let key = match resolved {
         Resolved::Key(key, _) => Some(key.expose().to_owned()),
@@ -369,26 +578,42 @@ impl<A: Accounts> Accounts for LiveAccounts<A> {
 }
 
 fn home_sessions() -> Result<PathBuf, String> {
-    let home = env::var_os("HOME").ok_or("HOME is not set")?;
-    Ok(sessions_dir(Path::new(&home)))
+    let home = forge::platform::home_dir().ok_or(NO_HOME)?;
+    Ok(sessions_dir(&home))
 }
 
 /// What the worker is run with: this command's own options, minus `--detach`.
-fn worker_args(cli: &Cli) -> Vec<String> {
+fn worker_args(
+    model: &Option<String>,
+    mode: Mode,
+    context_window: Option<u64>,
+    limits: Limits,
+    resume: Option<&String>,
+    prompt: Option<&String>,
+) -> Vec<String> {
     let mut args = Vec::new();
-    if let Some(model) = &cli.model {
+    if let Some(model) = model {
         args.extend(["--model".into(), model.clone()]);
     }
-    if let Some(name) = cli.mode.to_possible_value() {
+    if let Some(name) = mode.to_possible_value() {
         args.extend(["--mode".into(), name.get_name().to_owned()]);
     }
-    if let Some(window) = cli.context_window {
+    if let Some(window) = context_window {
         args.extend(["--context-window".into(), window.to_string()]);
     }
-    if let Some(id) = &cli.resume {
+    if let Some(n) = limits.max_turns {
+        args.extend(["--max-turns".into(), n.to_string()]);
+    }
+    if let Some(n) = limits.max_tool_calls {
+        args.extend(["--max-tool-calls".into(), n.to_string()]);
+    }
+    if let Some(n) = limits.time_limit {
+        args.extend(["--time-limit".into(), n.to_string()]);
+    }
+    if let Some(id) = resume {
         args.extend(["--resume".into(), id.clone()]);
     }
-    args.extend(cli.prompt.clone());
+    args.extend(prompt.cloned());
     args
 }
 
@@ -396,7 +621,15 @@ async fn detach(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let sessions = home_sessions()?;
     // A resumed session keeps its id; a new one gets a fresh one.
     let id = cli.resume.clone().unwrap_or_else(new_session_id);
-    detach::start(&sessions, &id, &worker_args(cli)).await?;
+    let args = worker_args(
+        &cli.model,
+        cli.mode,
+        cli.context_window,
+        cli.limits,
+        cli.resume.as_ref(),
+        None,
+    );
+    detach::start(&sessions, &id, &args, cli.prompt.as_deref()).await?;
     println!("{id}");
     eprintln!("forge: running in the background. Watch it with: forge attach {id}");
     Ok(())
@@ -440,7 +673,7 @@ async fn cancel(id: &str) -> ExitCode {
 
 /// NAIVE: unique enough for one user, but a long number to copy. `forge ps`
 /// lists them, so nobody has to.
-fn new_session_id() -> String {
+pub(crate) fn new_session_id() -> String {
     format!(
         "{}-{}",
         jiff::Timestamp::now().as_millisecond(),
@@ -452,7 +685,7 @@ fn sessions_dir(home: &Path) -> PathBuf {
     home.join(".forge-agent/sessions")
 }
 
-async fn tui() -> ExitCode {
+async fn tui(worker: Vec<String>, prompt: Option<String>, session: Option<String>) -> ExitCode {
     // A full-screen view needs a screen; into a pipe it would write escape codes.
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         eprintln!("forge: tui needs a terminal. For a script, use: forge ps");
@@ -461,15 +694,37 @@ async fn tui() -> ExitCode {
     // The view blocks on the keyboard, so it gets its own thread; it sends
     // requests back through this runtime's handle.
     let runtime = tokio::runtime::Handle::current();
+    // A day-old or missing price list is refreshed in the background, for the
+    // next session to read: a plain GET of a public file, carrying nothing
+    // about the user. `FORGE_PRICES_URL` points it elsewhere, or "off".
+    if let Some(home) = forge::platform::home_dir() {
+        let dir = home.join(".forge-agent");
+        // `forge tui` is often the first thing run after an update.
+        move_old_keys(&Vault::open(&dir, &|name| env::var(name).ok()));
+        let url = env::var("FORGE_PRICES_URL")
+            .unwrap_or_else(|_| forge::providers::pricing::SOURCE.to_owned());
+        tokio::spawn(async move {
+            let _ = forge::providers::pricing::refresh(&dir, &url, false).await;
+        });
+    }
     let result = match home_sessions() {
-        Ok(dir) => tokio::task::spawn_blocking(move || tui::run(&dir, runtime))
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|ran| ran.map_err(|e| e.to_string())),
+        Ok(dir) => {
+            tokio::task::spawn_blocking(move || tui::run(&dir, runtime, worker, session, prompt))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|ran| ran.map_err(|e| e.to_string()))
+        }
         Err(error) => Err(error),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(last) => {
+            if let Some(id) = last {
+                eprintln!(
+                    "forge: session {id} keeps running. Back to it: forge tui --session {id}"
+                );
+            }
+            ExitCode::SUCCESS
+        }
         Err(error) => {
             eprintln!("forge: {error}");
             ExitCode::FAILURE
@@ -477,10 +732,177 @@ async fn tui() -> ExitCode {
     }
 }
 
+/// `forge plugin ...`. The work is in `forge::plugin_cli`; this only gathers
+/// what it needs from the process (home, cwd, whether a person is there) and
+/// turns Ctrl-C into a cancel, so a clone in progress is deleted, not left behind.
+async fn plugin(action: &PluginAction) -> ExitCode {
+    let Some(home) = forge::platform::home_dir() else {
+        eprintln!("forge plugin: {NO_HOME}");
+        return ExitCode::from(USAGE);
+    };
+    let (target, name, yes) = match action {
+        PluginAction::List => {
+            let code = forge::plugin_cli::list(&home, &mut std::io::stdout(), &mut std::io::stderr());
+            return ExitCode::from(code);
+        }
+        PluginAction::Remove { name, yes } => {
+            let code = forge::plugin_cli::remove(
+                &home,
+                name,
+                *yes,
+                std::io::stdin().is_terminal(),
+                &mut std::io::stdin().lock(),
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+            );
+            return ExitCode::from(code);
+        }
+        PluginAction::Install { target, name, yes } => (target.clone(), name.clone(), *yes),
+    };
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let interactive = std::io::stdin().is_terminal();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = cancel.clone();
+    let work = tokio::task::spawn_blocking(move || {
+        let stdin = std::io::stdin();
+        forge::plugin_cli::install(
+            &forge::plugin_cli::Install {
+                home: &home,
+                cwd: &cwd,
+                target: &target,
+                name: name.as_deref(),
+                yes,
+                interactive,
+                protocols: &["https"],
+            },
+            &mut stdin.lock(),
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+            &flag,
+        )
+    });
+    tokio::pin!(work);
+    let code = tokio::select! {
+        done = &mut work => done,
+        _ = tokio::signal::ctrl_c() => {
+            // The clone stops and deletes itself; wait for that to finish.
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            work.await
+        }
+    };
+    ExitCode::from(code.unwrap_or(1))
+}
+
+/// `forge skill ...`. Same shape as `plugin`: the work is in `forge::skill_cli`,
+/// and Ctrl-C cancels a clone in progress so it is deleted, not left behind.
+async fn skill(action: &SkillAction) -> ExitCode {
+    let Some(home) = forge::platform::home_dir() else {
+        eprintln!("forge skill: {NO_HOME}");
+        return ExitCode::from(USAGE);
+    };
+    let (target, skills, list, path, global, name, yes) = match action {
+        SkillAction::List => {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let code = forge::skill_cli::list(&home, &cwd, &mut std::io::stdout(), &mut std::io::stderr());
+            return ExitCode::from(code);
+        }
+        SkillAction::Remove { name, global, yes } => {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let code = forge::skill_cli::remove(
+                &home,
+                &cwd,
+                name,
+                *global,
+                *yes,
+                std::io::stdin().is_terminal(),
+                &mut std::io::stdin().lock(),
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+            );
+            return ExitCode::from(code);
+        }
+        SkillAction::Install { target, skills, list, path, global, name, yes } => {
+            (target, skills, list, path, global, name, yes)
+        }
+    };
+    let (target, skills, list, path, global, name, yes) =
+        (target.clone(), skills.clone(), *list, path.clone(), *global, name.clone(), *yes);
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let interactive = std::io::stdin().is_terminal();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = cancel.clone();
+    let work = tokio::task::spawn_blocking(move || {
+        let stdin = std::io::stdin();
+        forge::skill_cli::install(
+            &forge::skill_cli::Install {
+                home: &home,
+                cwd: &cwd,
+                target: &target,
+                skills: &skills,
+                path: path.as_deref(),
+                name: name.as_deref(),
+                list,
+                global,
+                yes,
+                interactive,
+                protocols: &["https"],
+            },
+            &mut stdin.lock(),
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+            &flag,
+        )
+    });
+    tokio::pin!(work);
+    let code = tokio::select! {
+        done = &mut work => done,
+        _ = tokio::signal::ctrl_c() => {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            work.await
+        }
+    };
+    ExitCode::from(code.unwrap_or(1))
+}
+
+/// `forge rename <id> <name...>`. The work is `session::name::rename`.
+fn rename(id: &str, name: &str) -> ExitCode {
+    let Some(home) = forge::platform::home_dir() else {
+        eprintln!("forge rename: {NO_HOME}");
+        return ExitCode::from(USAGE);
+    };
+    match forge::session::name::rename(&sessions_dir(&home), id, name) {
+        Ok(done) => {
+            println!("{id} is now called: {done}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("forge rename: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn agents() -> ExitCode {
+    let dirs = forge::agents::search_path(
+        std::env::var_os("PATH"),
+        forge::platform::home_dir().as_deref(),
+    );
+    print!("{}", forge::agents::table(&forge::agents::discover(&dirs)));
+    if let Some(home) = forge::platform::home_dir() {
+        let folder = forge::agents::profile::user_dir(&home);
+        println!();
+        print!(
+            "{}",
+            forge::agents::profile::table(&forge::agents::profile::load(&folder), &folder)
+        );
+    }
+    ExitCode::SUCCESS
+}
+
 fn ps() -> ExitCode {
-    let listed = env::var_os("HOME")
-        .ok_or_else(|| "HOME is not set".to_owned())
-        .and_then(|home| list(&sessions_dir(Path::new(&home))).map_err(|e| e.to_string()));
+    let listed = forge::platform::home_dir()
+        .ok_or_else(|| NO_HOME.to_owned())
+        .and_then(|home| list(&sessions_dir(&home)).map_err(|e| e.to_string()));
     match listed {
         Ok(sessions) => {
             print!("{}", render::session_table(&sessions, SystemTime::now()));
@@ -524,17 +946,20 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     registry.register(Arc::new(EditFile))?;
     registry.register(Arc::new(WriteFile))?;
     registry.register(Arc::new(Bash))?;
-    // One set of terminals per session process, shared by the three tools.
-    let ptys = Arc::new(Ptys::default());
-    registry.register(Arc::new(PtyStart::new(ptys.clone())))?;
-    registry.register(Arc::new(PtyWrite::new(ptys.clone())))?;
-    registry.register(Arc::new(PtyClose::new(ptys.clone())))?;
     registry.register(Arc::new(TodoWrite))?;
+    if cli.ask_user {
+        registry.register(Arc::new(forge::tools::ask_user::AskUser))?;
+    }
 
-    let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?);
+    let home = forge::platform::home_dir().ok_or(NO_HOME)?;
     // The command that detached us chose the id, so it can print it.
     let id = cli.worker.clone().unwrap_or_else(new_session_id);
     let worker = cli.worker.is_some();
+    if !worker && let Some(notice) = forge::project_dir::warning(&workspace) {
+        eprintln!("forge: {notice}");
+    }
+    // On Windows the parent starts the worker with no console (see detach.rs).
+    #[cfg(unix)]
     if worker {
         // Leave the terminal's session, so closing the terminal does not hang
         // this process up. A fresh child is never a group leader, so this holds.
@@ -542,7 +967,7 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
             tracing::warn!(%error, "cannot leave the terminal's session");
         }
     }
-    let skills = skills::discover(&workspace, Some(&home));
+    let skills = skills::with_builtin(skills::discover(&workspace, Some(&home)));
     let skill_manifest = skills::manifest(&skills);
     // A tool that could load nothing would only cost tokens.
     if !skills.is_empty() {
@@ -573,7 +998,7 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
 
     let instructions = instructions::load(&workspace);
     // Only a fallback: the board names the model once something is connected.
-    let mut config = RunConfig::new(String::new(), workspace);
+    let mut config = RunConfig::new(String::new(), workspace.clone());
     config.instructions = instructions;
     config.skill_manifest = skill_manifest;
     config.artifacts_dir = Some(sessions.join(&id).join("artifacts"));
@@ -582,7 +1007,15 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
         Mode::Plan => PermissionMode::Plan,
         Mode::Work => PermissionMode::Work,
         Mode::Full => PermissionMode::Full,
+        Mode::Sandbox => PermissionMode::Sandbox,
     };
+    if let Some(n) = cli.limits.max_turns {
+        config.max_turns = n;
+    }
+    if let Some(n) = cli.limits.max_tool_calls {
+        config.max_tool_calls = n;
+    }
+    config.time_limit = cli.limits.time_limit.map(std::time::Duration::from_secs);
     let cancel = CancellationToken::new();
     // A worker has no terminal, so approvals and cancellation arrive on its
     // socket. The session's lock is held by now, which is what makes it safe
@@ -593,12 +1026,35 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     } else {
         (Arc::new(approval::Terminal), None)
     };
+    // Sub-agents: only the person's own profiles, and only when there are any.
+    // The child shares the board, so it runs on whatever model this does.
+    let profiles = forge::agents::profile::load(&forge::agents::profile::in_forge_dir(
+        &home.join(".forge-agent"),
+    ));
+    if let Some(spawn) = forge::tools::subagent::SpawnSubagent::new(
+        board.clone(),
+        sessions.clone(),
+        id.clone(),
+        profiles.profiles,
+        workspace.clone(),
+    ) {
+        registry.register(Arc::new(spawn))?;
+    }
     let mut runtime =
         Runtime::new(board.clone(), Arc::new(registry), config).with_approver(approver);
+    // Costs come from a cached price list, which `forge tui` keeps fresh.
+    // Not refreshed here: this runtime has one thread, and building an HTTP
+    // client blocks it long enough that a Ctrl-C at the prompt arrived before
+    // its handler was ready and killed the chat.
+    let forge_dir = home.join(".forge-agent");
+    if let Some(book) = forge::providers::pricing::PriceBook::load(&forge_dir) {
+        runtime = runtime.with_pricing(Arc::new(book));
+    }
     // Only a worker has a socket, so only a worker can be told things mid-run.
     if let Some(server) = &control {
-        runtime = runtime.with_inbox(server.inbox());
-        server.offer_terminals(ptys.clone());
+        runtime = runtime
+            .with_inbox(server.inbox())
+            .with_live_mode(server.live_mode());
     }
 
     // Ctrl-C stops a one-shot run. In a chat it means different things at the
@@ -618,6 +1074,7 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
             }
         });
     }
+    #[cfg(unix)]
     if worker {
         // `kill <pid>` should end the run properly, not leave it interrupted.
         let terminate = cancel.clone();

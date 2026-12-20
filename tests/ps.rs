@@ -18,6 +18,7 @@ fn start(cwd: &str, input: &str) -> EventPayload {
         provider: "fake".into(),
         model: "fake-1".into(),
         context_window: None,
+        mode: None,
     }
 }
 
@@ -180,6 +181,7 @@ fn the_summary_carries_the_model_the_window_and_the_last_measured_prompt() {
     let usage = |n| EventPayload::Usage {
         input_tokens: n,
         output_tokens: 10,
+        cache_read_tokens: None,
         cost_usd: None,
     };
     let mut windowed = start("/w", "go");

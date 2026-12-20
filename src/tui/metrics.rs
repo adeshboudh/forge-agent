@@ -1,11 +1,16 @@
-//! CPU and RAM for the status bar, read from `/proc`.
+//! CPU and RAM for the status bar: `/proc` on Linux, the Win32 system calls on
+//! Windows.
 //!
-//! Linux only. On any other system the reads fail and the bar shows nothing,
-//! which is honest; a crate such as `sysinfo` would cover macOS but needs a
-//! newer compiler than the one this project declares, and costs a platform
-//! matrix for two numbers. Machine-wide figures, not forge's own: a coding
+//! Not macOS yet. On a system with neither, the reads fail and the bar shows
+//! nothing, which is honest; a crate such as `sysinfo` would cover macOS but
+//! needs a newer compiler than the one this project declares, and costs a
+//! platform matrix for two numbers. Machine-wide figures, not forge's own: a coding
 //! agent's cost is mostly the programs it starts (`bash`, `npm test`).
 
+// The `/proc` parsers are used only on Linux (they are still unit-tested everywhere).
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
+#[cfg(target_os = "linux")]
 use std::fs;
 
 /// Cumulative jiffies from the first line of `/proc/stat`. One reading says
@@ -80,10 +85,34 @@ pub fn parse_ram(meminfo: &str) -> Option<Ram> {
     })
 }
 
-/// "6.1/15.6G": gigabytes, one decimal, because the bar is a glance.
+/// "6.1/15.6G": gigabytes, one decimal, because the bar is a glance. The used
+/// figure is padded to the width of the total, so it is the same length from
+/// 0.0 to the total and the text beside it never moves.
 pub fn format_ram(ram: Ram) -> String {
     let gb = |kb: u64| kb as f64 / 1024.0 / 1024.0;
-    format!("{:.1}/{:.1}G", gb(ram.used_kb), gb(ram.total_kb))
+    let total = format!("{:.1}", gb(ram.total_kb));
+    format!("{:>w$.1}/{total}G", gb(ram.used_kb), w = total.len())
+}
+
+/// "  7%", " 42%", "100%": always four cells, so a one-digit reading does not
+/// pull the figures next to it over. No reading is "  --".
+pub fn format_cpu(percent: Option<u8>) -> String {
+    match percent {
+        Some(p) => format!("{:>4}", format!("{p}%")),
+        None => "  --".to_owned(),
+    }
+}
+
+/// How many CPU readings the footer's sparkline remembers.
+pub const HISTORY: usize = 8;
+
+/// One block per reading, eight heights for 0 to 100%. Oldest on the left.
+pub fn sparkline(history: &[u8]) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    history
+        .iter()
+        .map(|&p| BARS[(usize::from(p.min(100)) * 7 + 50) / 100])
+        .collect()
 }
 
 /// Remembers the previous CPU reading, because a percentage needs two.
@@ -94,9 +123,7 @@ pub struct Sampler {
 
 impl Sampler {
     pub fn sample(&mut self) -> Reading {
-        let cpu = fs::read_to_string("/proc/stat")
-            .ok()
-            .and_then(|s| parse_cpu(&s));
+        let cpu = read_cpu();
         let cpu_percent = match (self.last_cpu, cpu) {
             (Some(before), Some(after)) => cpu_percent(before, after),
             _ => None,
@@ -104,15 +131,83 @@ impl Sampler {
         if cpu.is_some() {
             self.last_cpu = cpu;
         }
-        let ram = fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|s| parse_ram(&s));
-        Reading { cpu_percent, ram }
+        Reading {
+            cpu_percent,
+            ram: read_ram(),
+        }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn read_cpu() -> Option<CpuTimes> {
+    parse_cpu(&fs::read_to_string("/proc/stat").ok()?)
+}
+
+#[cfg(target_os = "linux")]
+fn read_ram() -> Option<Ram> {
+    parse_ram(&fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+/// Windows counts in 100 ns ticks since boot, per kind of time. Kernel time
+/// *includes* idle time, so busy is user plus kernel minus idle.
+#[cfg(windows)]
+fn read_cpu() -> Option<CpuTimes> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+    let (mut idle, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    // SAFETY: three valid out-pointers to FILETIME values on this stack.
+    if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    let total = ticks(kernel) + ticks(user);
+    Some(CpuTimes {
+        busy: total.saturating_sub(ticks(idle)),
+        total,
+    })
+}
+
+/// "In use" is total minus *available*, as on Linux: Windows also keeps cache
+/// it gives back on demand.
+#[cfg(windows)]
+fn read_ram() -> Option<Ram> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: the struct is zeroed except for the size field the call requires.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return None;
+    }
+    Some(Ram {
+        used_kb: status.ullTotalPhys.saturating_sub(status.ullAvailPhys) / 1024,
+        total_kb: status.ullTotalPhys / 1024,
+    })
+}
+
+/// Neither `/proc` nor Win32 (macOS): no figures.
+#[cfg(not(any(target_os = "linux", windows)))]
+fn read_cpu() -> Option<CpuTimes> {
+    None
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn read_ram() -> Option<Ram> {
+    None
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_sparkline_scales_zero_to_one_hundred_onto_eight_heights() {
+        assert_eq!(sparkline(&[0, 50, 100]), "▁▅█");
+        assert_eq!(sparkline(&[250]), "█", "over 100 is clamped");
+        assert_eq!(sparkline(&[]), "");
+    }
+
     use super::*;
 
     const STAT: &str = "cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 1 2 3 4 5 6 7 8 9 10\n";
@@ -145,6 +240,23 @@ mod tests {
     }
 
     #[test]
+    fn cpu_and_ram_keep_one_width_from_the_smallest_reading_to_the_largest() {
+        let widths: Vec<usize> = [Some(0), Some(7), Some(42), Some(100), None]
+            .into_iter()
+            .map(|p| format_cpu(p).chars().count())
+            .collect();
+        assert!(widths.iter().all(|w| *w == 4), "{widths:?}");
+        assert_eq!(format_cpu(Some(7)), "  7%");
+        let at = |used_gb: f64| {
+            format_ram(Ram {
+                used_kb: (used_gb * 1024.0 * 1024.0) as u64,
+                total_kb: (15.3 * 1024.0 * 1024.0) as u64,
+            })
+        };
+        assert_eq!(at(9.9).len(), at(10.1).len(), "{} {}", at(9.9), at(10.1));
+    }
+
+    #[test]
     fn ram_in_use_is_total_minus_available() {
         let meminfo = "MemTotal:       16000000 kB\nMemFree:          100000 kB\nMemAvailable:   10000000 kB\n";
         let ram = parse_ram(meminfo).unwrap();
@@ -155,14 +267,14 @@ mod tests {
                 total_kb: 16_000_000
             }
         );
-        assert_eq!(format_ram(ram), "5.7/15.3G");
+        assert_eq!(format_ram(ram), " 5.7/15.3G");
     }
 
     /// The fixtures above are what I believe `/proc` looks like; this is the
-    /// kernel's own answer.
-    #[cfg(target_os = "linux")]
+    /// system's own answer (`/proc` on Linux, the Win32 calls on Windows).
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
-    fn the_real_proc_files_parse() {
+    fn the_real_system_readings_are_sane() {
         let mut sampler = Sampler::default();
         assert_eq!(
             sampler.sample().cpu_percent,
@@ -171,9 +283,9 @@ mod tests {
         );
         std::thread::sleep(std::time::Duration::from_millis(200));
         let reading = sampler.sample();
-        let ram = reading.ram.expect("/proc/meminfo");
+        let ram = reading.ram.expect("a RAM reading");
         assert!(ram.total_kb > 0 && ram.used_kb <= ram.total_kb);
-        assert!(reading.cpu_percent.expect("/proc/stat") <= 100);
+        assert!(reading.cpu_percent.expect("a CPU reading") <= 100);
         println!("real: {reading:?}");
     }
 

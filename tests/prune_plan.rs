@@ -38,6 +38,7 @@ fn call(log: &mut MemoryLog, turn: u32, id: &str, tool: &str, ok: bool, tokens: 
             error: if ok { None } else { body },
             duration_ms: 1,
             truncated: false,
+            site: None,
         },
     )
     .unwrap();

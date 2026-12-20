@@ -37,8 +37,15 @@ pub enum StopReason {
     Cancelled,
     MaxTurns,
     MaxToolCalls,
+    /// The wall-clock budget ran out. Written by forge itself, with `run.open`,
+    /// instead of the run being killed from outside with nothing recorded.
+    TimeLimit,
     BudgetExhausted,
     PolicyBlocked,
+    /// A sub-agent asked its manager a question and stopped to wait for the
+    /// answer. Only a worker's run ends this way; the session can be resumed
+    /// with the answer.
+    NeedsInput,
     Error,
 }
 
@@ -64,6 +71,20 @@ pub enum ApprovalChoice {
     Deny,
 }
 
+/// Where an edit landed, as the file was just before it ran. Numbers in a
+/// later edit of the same file are relative to the file as it was then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditSite {
+    /// The line (counting from 1) the replaced text starts on.
+    pub line: u64,
+    /// Up to three whole lines just above it, nearest last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<String>,
+    /// Up to three whole lines just below the replaced text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum EventPayload {
@@ -79,9 +100,49 @@ pub enum EventPayload {
         /// logs written before this field existed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context_window: Option<u64>,
+        /// The permission mode the run started in ("plan", "work", ...), so a
+        /// viewer can say what the agent may do without being the one that
+        /// holds the setting. Absent in logs written before this field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
     },
     #[serde(rename = "run.end")]
     RunEnd { reason: StopReason },
+    /// Forge's own statement, written just before `run.end`, of what the run
+    /// leaves open: facts read from the log (reminders.rs `unfinished`), not
+    /// the model's opinion. Never sent to the model.
+    #[serde(rename = "run.open")]
+    RunOpen { facts: Vec<String> },
+    /// The permission mode changed while the run was going (a person asked,
+    /// from the TUI). Written before the first decision that uses it, so the
+    /// log says which mode every tool call was judged under. Never sent to the
+    /// model.
+    #[serde(rename = "mode.change")]
+    ModeChange { from: String, to: String },
+    /// A person named the session. The latest one wins; without one, the name
+    /// is the first message of the first run (`session::name`). Written only
+    /// when no worker holds the log. Never sent to the model.
+    #[serde(rename = "session.rename")]
+    SessionRename { name: String },
+    /// A sub-agent was started for this tool call. Its work is in its own
+    /// session log (`session`); this parent log holds only that it began,
+    /// which profile, and the brief it was given. How it ended is the
+    /// `tool.result` of `call_id`: the summary, and whether it succeeded. Never
+    /// sent to the model, which already has the call and its result.
+    #[serde(rename = "subagent.start")]
+    SubagentStart {
+        call_id: String,
+        session: String,
+        profile: String,
+        brief: String,
+        /// The worker's scope (see `security::lock`): the only files it may
+        /// change, and the ones locked even inside them. In the log so a replay
+        /// shows what the worker was held to. Absent in older logs.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        locked: Vec<String>,
+    },
 
     /// Project instructions as read at the start of the session. Recorded so
     /// that replay and resume send the same bytes even if the file changed.
@@ -150,6 +211,12 @@ pub enum EventPayload {
         duration_ms: u64,
         /// Output hit the size limit and was cut.
         truncated: bool,
+        /// For a successful `edit_file`: where in the file it landed, so a
+        /// viewer can show real line numbers and context without reading the
+        /// file (which by then may have changed again). Absent for every other
+        /// tool, and in logs written before it existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        site: Option<EditSite>,
     },
 
     #[serde(rename = "approval.required")]
@@ -169,10 +236,17 @@ pub enum EventPayload {
 
     #[serde(rename = "usage", rename_all = "camelCase")]
     Usage {
+        /// The whole prompt, cached part included.
         input_tokens: u64,
         output_tokens: u64,
-        /// Absent when the provider reports too little to compute it.
-        #[serde(skip_serializing_if = "Option::is_none")]
+        /// How much of the prompt came from the provider's cache. Absent when
+        /// not reported (not the same as zero). Old logs have none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_read_tokens: Option<u64>,
+        /// What this response cost, worked out when it arrived so a later
+        /// price change cannot rewrite history. Absent when the model has no
+        /// published price (not the same as free).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         cost_usd: Option<f64>,
     },
     /// `recoverable` matters: a failing test command is data for the model,
@@ -196,6 +270,10 @@ impl EventPayload {
             Self::AssistantDelta { .. } | Self::ToolOutput { .. } => false,
             Self::RunStart { .. }
             | Self::RunEnd { .. }
+            | Self::RunOpen { .. }
+            | Self::ModeChange { .. }
+            | Self::SessionRename { .. }
+            | Self::SubagentStart { .. }
             | Self::ProjectInstructions { .. }
             | Self::SkillManifest { .. }
             | Self::ContextReminder { .. }

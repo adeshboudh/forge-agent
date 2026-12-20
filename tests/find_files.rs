@@ -1,4 +1,5 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
 
@@ -38,6 +39,8 @@ async fn find_with(dir: &TempDir, args: Value, max_output_bytes: usize) -> ToolO
         max_output_bytes,
         call_id: "t".into(),
         artifacts_dir: None,
+        mode: forge::security::permissions::PermissionMode::Work,
+        write_lock: None,
     };
     match tool.prepare(args) {
         Ok(invocation) => invocation.execute(ctx).await,
@@ -109,6 +112,7 @@ async fn dotfiles_are_found_and_ignored_files_are_not() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn symlinks_are_not_followed() {
     let dir = fixture();

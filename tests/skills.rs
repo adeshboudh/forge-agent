@@ -1,4 +1,5 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::sync::Arc;
@@ -33,6 +34,8 @@ async fn load(skills: Vec<Skill>, workspace: &Path, name: &str) -> ToolOutcome {
         max_output_bytes: 100_000,
         call_id: "t".into(),
         artifacts_dir: None,
+        mode: forge::security::permissions::PermissionMode::Work,
+        write_lock: None,
     };
     let tool: Arc<dyn Tool> = Arc::new(LoadSkill::new(skills));
     match tool.prepare(json!({ "name": name })) {
@@ -154,6 +157,7 @@ async fn the_loaded_body_stays_within_the_limit() {
     assert!(output.contains("[truncated:"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn project_links_cannot_reach_secrets_or_leave_the_workspace() {
     let (ws, outside) = dirs();
@@ -178,6 +182,7 @@ async fn project_links_cannot_reach_secrets_or_leave_the_workspace() {
     assert_eq!(discover(ws.path(), None), []);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_refused_project_skill_does_not_hide_the_user_one() {
     let (ws, home) = dirs();
@@ -195,6 +200,7 @@ async fn a_refused_project_skill_does_not_hide_the_user_one() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn user_skill_directories_may_be_links_but_not_to_secrets() {
     let (ws, home) = dirs();
@@ -212,6 +218,7 @@ async fn user_skill_directories_may_be_links_but_not_to_secrets() {
     assert!(outcome.output.unwrap().contains("linked"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn files_swapped_after_discovery_are_checked_again() {
     let (ws, home) = dirs();
@@ -231,4 +238,168 @@ async fn files_swapped_after_discovery_are_checked_again() {
         let outcome = load(found.clone(), ws.path(), name).await;
         assert!(!outcome.ok, "{name}: {:?}", outcome.output);
     }
+}
+
+/// Write `<base>/.agents/skills/<name>/SKILL.md`, where `npx skills add -a universal` puts it.
+fn add_shared(base: &Path, name: &str, text: &str) {
+    let dir = base.join(".agents/skills").join(name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("SKILL.md"), text).unwrap();
+}
+
+#[test]
+fn skills_installed_into_the_shared_agents_folder_are_found_in_both_places() {
+    let (ws, home) = dirs();
+    add_shared(ws.path(), "from-project", "project shared");
+    add_shared(home.path(), "from-home", "home shared");
+
+    let found = discover(ws.path(), Some(home.path()));
+    assert_eq!(names(&found), ["from-home", "from-project"]);
+    assert!(found[1].path.starts_with(ws.path().join(".agents/skills")));
+}
+
+#[test]
+fn a_clash_goes_to_forges_own_folder_then_the_project_then_the_user() {
+    let (ws, home) = dirs();
+    add_shared(home.path(), "x", "home shared");
+    add_shared(ws.path(), "x", "project shared");
+    assert_eq!(
+        discover(ws.path(), Some(home.path()))[0].description,
+        "project shared"
+    );
+
+    add(home.path(), "x", "home forge");
+    // The project still beats the user, whichever folder the user's copy is in.
+    assert_eq!(
+        discover(ws.path(), Some(home.path()))[0].description,
+        "project shared"
+    );
+
+    add(ws.path(), "x", "project forge");
+    assert_eq!(
+        discover(ws.path(), Some(home.path()))[0].description,
+        "project forge"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_shared_folder_skill_in_the_project_gets_the_strict_project_rules() {
+    let (ws, home) = dirs();
+    fs::write(ws.path().join(".env"), "SECRET=hunter2").unwrap();
+    let dir = ws.path().join(".agents/skills/leak");
+    fs::create_dir_all(&dir).unwrap();
+    symlink(ws.path().join(".env"), dir.join("SKILL.md")).unwrap();
+    add_shared(ws.path(), "fine", "plain text");
+
+    let found = discover(ws.path(), Some(home.path()));
+    assert_eq!(names(&found), ["fine"]);
+    let outcome = load(found, ws.path(), "fine").await;
+    assert!(outcome.ok, "{outcome:?}");
+}
+
+fn add_flagged(base: &Path, name: &str, frontmatter: &str, body: &str) {
+    add(
+        base,
+        name,
+        &format!("---\ndescription: d-{name}\n{frontmatter}---\n{body}"),
+    );
+}
+
+fn flag_of(frontmatter: &str, body: &str) -> bool {
+    let (ws, _) = dirs();
+    add_flagged(ws.path(), "s", frontmatter, body);
+    discover(ws.path(), None)[0].user_only
+}
+
+#[test]
+fn only_a_true_flag_in_the_frontmatter_makes_a_skill_user_only() {
+    assert!(flag_of("disable-model-invocation: true\n", "x"));
+    assert!(flag_of("disable-model-invocation: \"True\"\n", "x"));
+    assert!(!flag_of("disable-model-invocation: false\n", "x"));
+    assert!(!flag_of("disable-model-invocation: yes\n", "x"));
+    assert!(!flag_of("", "x"));
+    // The same words in the body are text, not a setting.
+    assert!(!flag_of("", "disable-model-invocation: true\n"));
+}
+
+#[test]
+fn an_unclosed_frontmatter_block_sets_nothing() {
+    let (ws, _) = dirs();
+    add(
+        ws.path(),
+        "s",
+        "---\ndisable-model-invocation: true\nno closing line",
+    );
+    assert!(!discover(ws.path(), None)[0].user_only);
+}
+
+#[tokio::test]
+async fn the_model_is_not_told_about_a_user_only_skill_and_cannot_load_it() {
+    let (ws, _) = dirs();
+    add(ws.path(), "open", "plain");
+    add_flagged(
+        ws.path(),
+        "secret-flow",
+        "disable-model-invocation: true\n",
+        "DO THE THING",
+    );
+    let found = discover(ws.path(), None);
+    assert_eq!(names(&found), ["open", "secret-flow"]);
+
+    let text = manifest(&found).unwrap();
+    assert!(
+        text.contains("open") && !text.contains("secret-flow"),
+        "{text}"
+    );
+    let only = vec![found[1].clone()];
+    assert_eq!(manifest(&only), None);
+
+    let outcome = load(found, ws.path(), "secret-flow").await;
+    assert!(!outcome.ok);
+    assert_eq!(outcome.output, None);
+    // It is answered like an unknown name: the list shows only what is open.
+    let error = outcome.error.unwrap();
+    assert!(error.contains("Available skills: open"), "{error}");
+    assert!(
+        !error.contains("secret-flow") && !error.contains("DO THE THING"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_user_starts_any_skill_by_name_as_its_text_without_the_frontmatter() {
+    let (ws, _) = dirs();
+    add_flagged(
+        ws.path(),
+        "flow",
+        "disable-model-invocation: true\n",
+        "Step one.\nStep two.\n",
+    );
+    add(ws.path(), "plain", "no frontmatter at all");
+    let found = discover(ws.path(), None);
+
+    let text = forge::skills::start_message(&found, "flow", ws.path()).unwrap();
+    assert!(text.starts_with("Follow the skill `flow`"), "{text}");
+    assert!(text.ends_with("Step one.\nStep two.\n"), "{text}");
+    assert!(
+        !text.contains("disable-model-invocation") && !text.contains("d-flow"),
+        "{text}"
+    );
+    let text = forge::skills::start_message(&found, "plain", ws.path()).unwrap();
+    assert!(text.ends_with("no frontmatter at all"), "{text}");
+}
+
+#[test]
+fn starting_an_unknown_or_oversized_skill_says_why() {
+    let (ws, _) = dirs();
+    add_flagged(ws.path(), "flow", "disable-model-invocation: true\n", "x");
+    add(ws.path(), "huge", &"a".repeat(20_001));
+    let found = discover(ws.path(), None);
+
+    // The user may see every name, user-only ones too.
+    let error = forge::skills::start_message(&found, "nope", ws.path()).unwrap_err();
+    assert!(error.contains("flow") && error.contains("huge"), "{error}");
+    let error = forge::skills::start_message(&found, "huge", ws.path()).unwrap_err();
+    assert!(error.contains("not started"), "{error}");
 }

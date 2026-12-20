@@ -20,6 +20,20 @@ pub struct Tty {
 impl Tty {
     /// `env` is everything the process sees besides HOME, PATH and TERM.
     pub fn forge(home: &Path, env: &[(&str, &str)], args: &[&str]) -> Self {
+        // A first run is offered the workflow plugin before anything else; these tests
+        // are about what comes after, so they start as a second run. `first_run` is
+        // the one that does not.
+        let folder = home.join(".forge-agent");
+        std::fs::create_dir_all(&folder).unwrap();
+        let marker = folder.join("offered-workflow");
+        if !marker.exists() {
+            std::fs::write(marker, "").unwrap();
+        }
+        Self::first_run(home, env, args)
+    }
+
+    /// Like `forge`, but as a person's very first run: the offer is still to come.
+    pub fn first_run(home: &Path, env: &[(&str, &str)], args: &[&str]) -> Self {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 24,
@@ -33,8 +47,11 @@ impl Tty {
         command.cwd(home);
         command.env_clear();
         command.env("HOME", home);
+        command.env("FORGE_SECRET_STORE", "file");
         command.env("PATH", std::env::var_os("PATH").unwrap_or_default());
         command.env("TERM", "xterm");
+        // Tests must not reach the network for the price list.
+        command.env("FORGE_PRICES_URL", "off");
         for (name, value) in env {
             command.env(name, value);
         }

@@ -1,11 +1,14 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use forge::tools::bash::Bash;
+#[cfg(unix)]
 use forge::tools::grep::Grep;
+#[cfg(unix)]
 use forge::tools::read_file::ReadFile;
 use forge::tools::tool::{Tool, ToolContext, ToolOutcome, ToolRisk};
 use serde_json::{Value, json};
@@ -37,6 +40,8 @@ impl Fixture {
             max_output_bytes: 20_000,
             call_id: call_id.into(),
             artifacts_dir: Some(self.artifacts()),
+            mode: forge::security::permissions::PermissionMode::Work,
+            write_lock: None,
         }
     }
 
@@ -133,6 +138,7 @@ async fn a_background_job_does_not_outlive_the_command_or_stall_it() {
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn long_output_is_cut_in_the_middle_and_saved_privately() {
     let fx = Fixture::new();
@@ -173,6 +179,7 @@ async fn long_output_is_cut_in_the_middle_and_saved_privately() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn nothing_else_outside_the_workspace_becomes_readable() {
     let fx = Fixture::new();

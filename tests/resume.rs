@@ -25,6 +25,7 @@ fn crashed_after(extra: Vec<EventPayload>) -> MemoryLog {
             provider: "fake".into(),
             model: "fake-1".into(),
             context_window: None,
+            mode: None,
         },
     );
     put(
@@ -175,6 +176,7 @@ async fn a_call_that_was_answered_is_left_alone() {
         error: None,
         duration_ms: 5,
         truncated: false,
+        site: None,
     }]);
     resume(&mut log).await;
     let results = log

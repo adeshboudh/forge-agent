@@ -11,7 +11,9 @@ fn forge(home: &std::path::Path, url: &str, key: Option<&str>) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_forge"));
     command
         .env_clear()
+        .envs(support::os_basics())
         .env("HOME", home)
+        .env("FORGE_SECRET_STORE", "file")
         .env("FORGE_BASE_URL", url)
         .current_dir(home);
     if let Some(key) = key {
@@ -109,4 +111,58 @@ async fn a_failed_run_exits_nonzero_and_says_why() {
 
     assert_eq!(done.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&done.stderr).contains("Unauthorized"));
+}
+
+/// One run where the model asks to run a command that leaves a file behind,
+/// with nobody at a terminal. Returns whether the command ran.
+async fn command_ran_unattended(extra: &[&str]) -> bool {
+    let home = tempfile::tempdir().unwrap();
+    let args = json!({ "command": "echo ran> marker.txt" }).to_string();
+    let call = json!({"choices": [{"finish_reason": "tool_calls", "message": {
+        "role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function",
+        "function": {"name": "bash", "arguments": args}}]}}]});
+    let done = json!({"choices": [{"finish_reason": "stop", "message": {
+        "role": "assistant", "content": "done"}}]});
+    let mock = support::serve(vec![(200, call.to_string()), (200, done.to_string())]).await;
+    let mut command = forge(home.path(), &mock.url, Some("k"));
+    command.args(extra).arg("make a marker");
+    // Piped stdin is how a container run looks: nobody can answer a question.
+    command.stdin(std::process::Stdio::null());
+    assert!(output(command).await.status.success());
+    home.path().join("marker.txt").exists()
+}
+
+#[tokio::test]
+async fn a_command_needs_approval_unless_the_run_is_in_sandbox_mode() {
+    assert!(
+        !command_ran_unattended(&[]).await,
+        "by default nobody to ask means no"
+    );
+    assert!(
+        !command_ran_unattended(&["--mode", "full"]).await,
+        "full mode still asks about commands"
+    );
+    assert!(
+        command_ran_unattended(&["--mode", "sandbox"]).await,
+        "sandbox mode runs it"
+    );
+}
+
+#[tokio::test]
+async fn max_turns_ends_a_run_that_would_go_on() {
+    let home = tempfile::tempdir().unwrap();
+    // The model asks for a tool every time, so only the limit can stop it.
+    let call = json!({"choices": [{"finish_reason": "tool_calls", "message": {
+        "role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function",
+        "function": {"name": "read_file", "arguments": "{\"path\":\"a.txt\"}"}}]}}]});
+    fs::write(home.path().join("a.txt"), "x").unwrap();
+    let mock = support::serve(vec![(200, call.to_string()); 5]).await;
+    let mut command = forge(home.path(), &mock.url, Some("k"));
+    command.args(["--max-turns", "2", "loop"]);
+    let done = output(command).await;
+    assert!(
+        !done.status.success(),
+        "a run that hit its limit did not finish"
+    );
+    assert_eq!(mock.seen.lock().unwrap().len(), 2, "two turns, then stop");
 }

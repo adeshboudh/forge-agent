@@ -1,8 +1,11 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
-use forge::security::paths::{is_inside, resolve_in_workspace};
+use forge::security::paths::{
+    is_inside, resolve_for_read, resolve_for_write, resolve_in_workspace,
+};
 use tempfile::TempDir;
 
 /// `<tmp>/workspace`, `<tmp>/outside` and the prefix twin `<tmp>/workspace-evil`.
@@ -61,6 +64,7 @@ fn rejects_traversal_and_outside_paths() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn rejects_symlinks_that_point_outside() {
     let (_tmp, root, outside) = fixture();
@@ -73,6 +77,7 @@ fn rejects_symlinks_that_point_outside() {
     assert_rejected("escape-hatch/planted.txt", &root, "escapes the workspace");
 }
 
+#[cfg(unix)]
 #[test]
 fn rejects_dangling_symlink_pointing_outside() {
     let (_tmp, root, outside) = fixture();
@@ -85,6 +90,7 @@ fn rejects_dangling_symlink_pointing_outside() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn rejects_symlink_loop() {
     let (_tmp, root, _) = fixture();
@@ -93,6 +99,7 @@ fn rejects_symlink_loop() {
     assert_rejected("a", &root, "too many symbolic links");
 }
 
+#[cfg(unix)]
 #[test]
 fn allows_a_symlink_that_stays_inside() {
     let (_tmp, root, _) = fixture();
@@ -141,11 +148,15 @@ fn rejects_secret_files_by_name() {
         "credentials.json",
         ".ssh/config",
         ".aws/anything",
+        // Not a template: a template's name ENDS in example, sample or template.
+        ".env.example.local",
+        ".env.production",
     ] {
         assert_rejected(input, &root, "secrets file");
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_symlink_cannot_disguise_a_secret_either_way() {
     let (_tmp, root, _) = fixture();
@@ -164,10 +175,80 @@ fn allows_templates_and_lookalikes() {
     for input in [
         ".env.example",
         ".env.sample",
+        ".env.staging.example",
+        ".env.production.example",
         "src/env.rs",
         "monkey.txt",
         "id_rsa.pub",
     ] {
         assert!(resolve_in_workspace(input, &root).is_ok(), "{input}");
     }
+}
+
+// --- the session's artifacts folder: terminal logs (docs/adr/0002) -------------
+
+/// A workspace, and beside it a session folder with `artifacts/terminals/1/`
+/// holding a log, plus a session log that must stay unreadable.
+fn session_fixture() -> (TempDir, PathBuf, PathBuf) {
+    let (base, root, _) = fixture();
+    let session = base.path().canonicalize().unwrap().join("session");
+    let logs = session.join("artifacts/terminals/1");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(logs.join("0001.log"), "line\n").unwrap();
+    fs::write(session.join("events.jsonl"), "private\n").unwrap();
+    (base, root, session.join("artifacts"))
+}
+
+#[test]
+fn a_terminals_log_folder_and_its_files_can_be_read_by_absolute_path() {
+    let (_base, root, artifacts) = session_fixture();
+    for path in [
+        artifacts.join("terminals/1"),
+        artifacts.join("terminals/1/0001.log"),
+        artifacts.clone(),
+    ] {
+        let found = resolve_for_read(path.to_str().unwrap(), &root, Some(&artifacts))
+            .unwrap_or_else(|e| panic!("{path:?}: {e}"));
+        assert_eq!(found.absolute, path.canonicalize().unwrap());
+    }
+}
+
+#[test]
+fn nothing_beside_or_above_the_artifacts_folder_comes_with_it() {
+    let (_base, root, artifacts) = session_fixture();
+    let session = artifacts.parent().unwrap().to_path_buf();
+    for path in [
+        session.clone(),
+        session.join("events.jsonl"),
+        artifacts.join("../events.jsonl"),
+        artifacts.join("terminals/1/../../../events.jsonl"),
+    ] {
+        assert!(
+            resolve_for_read(path.to_str().unwrap(), &root, Some(&artifacts)).is_err(),
+            "{path:?} must not be readable"
+        );
+    }
+    // Without a session folder (a test, a plain run) the exception does not exist.
+    let inside = artifacts.join("terminals/1");
+    assert!(resolve_for_read(inside.to_str().unwrap(), &root, None).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_inside_the_artifacts_folder_cannot_lead_out_of_it() {
+    let (_base, root, artifacts) = session_fixture();
+    let session = artifacts.parent().unwrap().to_path_buf();
+    symlink(&session, artifacts.join("terminals/escape")).unwrap();
+    let path = artifacts.join("terminals/escape");
+    assert!(resolve_for_read(path.to_str().unwrap(), &root, Some(&artifacts)).is_err());
+    let through = artifacts.join("terminals/escape/events.jsonl");
+    assert!(resolve_for_read(through.to_str().unwrap(), &root, Some(&artifacts)).is_err());
+}
+
+#[test]
+fn the_artifacts_folder_is_never_writable_through_the_write_rules() {
+    let (_base, root, artifacts) = session_fixture();
+    // Writing resolves inside the workspace only, whatever the read rules allow.
+    let log = artifacts.join("terminals/1/0001.log");
+    assert!(resolve_for_write(log.to_str().unwrap(), &root).is_err());
 }

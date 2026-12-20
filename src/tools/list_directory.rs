@@ -93,7 +93,7 @@ fn list(path: &str, ctx: &ToolContext) -> ToolOutcome {
 
     ToolOutcome {
         metadata: Some(json!({
-            "path": relative.to_string_lossy(),
+            "path": crate::platform::slashed(&relative),
             "totalEntries": listing.total,
             "truncated": truncated,
         })),

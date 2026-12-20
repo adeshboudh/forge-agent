@@ -103,6 +103,49 @@ Our provider abstraction (§7) makes this a natural extension that most projects
 
 ---
 
+### 6. Software factory (an outer layer, not a deeper spawn tree)
+
+*From a design discussion on 2026-12-19, not from the video. A sketch to think against, not a decision.*
+
+The picture: forge running 24/7 as several role agents (a project manager, developers, a reviewer) that pick tickets from
+GitHub or GitLab, split the work and hand it on. The tempting build is sub-agents that spawn sub-agents. The decision
+is **not** to do that: spawning stays one level deep, and the manager re-divides a failed task itself (at most twice).
+The reasons: each layer adds a loop, a brief that can be wrong and a
+summary of any failure, and a blocked parent cannot be told anything.
+
+What a factory needs is a different layer, which the `software-factory` skill in Matt Pocock's collection describes
+(it is under `in-progress/`, so one design and not a standard; read at `6634aff`):
+
+- **A run is one agent doing one task for one trigger**, on a disposable runner, treated as a black box. It never waits
+  for a human; it ends, and a human's later change to the ticket starts a new run.
+- **The tickets and the git host are the shared memory and the message bus.** Roles talk by issue comments, labels, PRs
+  and reviews. The project-manager role does not spawn children: it files sub-tickets, and each one triggers a
+  developer run. The tree exists, but as data that survives a crash and that a human can read and edit.
+- **Brakes before accelerators:** automated checks, a separate review run, human review, a loop capped at a few tries,
+  and one automated trigger added at a time.
+
+How forge works at that level (what is there, what is not):
+
+| Piece | State |
+|---|---|
+| A role | There already: a profile in `agents/*.md` (name, instructions, tools). A role is a profile plus a trigger. |
+| A run's record | There already: a session, a JSONL event log. A ticket would carry the session id. |
+| Resume | There already: a run for a ticket that was started before continues from its log. |
+| Trigger and orchestrator | Missing: a process that watches the tracker and starts runs, and records what is queued, running, done. |
+| Tracker adapter | Missing: read tickets and comments, file sub-tickets, comment, label. Probably the `gh` CLI first. |
+| A headless run | Partly: `forge` has a worker mode, but approvals go to a TUI. A factory run sends them to a ticket comment. |
+| Runner isolation | Missing: a git worktree per run, so two runs never share a working tree. |
+| What stops two runs doing one job | Missing: a claim on the ticket (a label or assignee set before the run starts). |
+
+The one thing to do now for this: the approval route being built for workers (worker, then manager, then the person)
+should be an interface with several sinks (the manager's loop, the TUI, a ticket comment), so the factory adds a
+sink instead of rewriting it.
+
+**Touches:** §12 (sessions), §11 (approvals). **Prereq:** items 1 and 2, and a manager that decomposes well enough to
+pass a real benchmark on its own; the factory multiplies whatever quality one run has.
+
+---
+
 ## Already decided correctly
 
 Worth stating out loud, because these are answers we happen to already have:

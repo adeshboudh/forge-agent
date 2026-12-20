@@ -16,7 +16,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -33,6 +32,11 @@ const VERSION: u32 = 1;
 pub struct Secret(String);
 
 impl Secret {
+    /// For the store implementations only; a key arrives here already cleaned.
+    pub(crate) fn new(key: String) -> Self {
+        Self(key)
+    }
+
     pub fn expose(&self) -> &str {
         &self.0
     }
@@ -89,14 +93,7 @@ impl Credentials {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
             Err(e) => return Err(failed("cannot read", &path, e)),
         };
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(CredentialError(format!(
-                "{} is readable by other users (mode {mode:o}). Run: chmod 600 {}",
-                path.display(),
-                path.display()
-            )));
-        }
+        crate::platform::check_owner_only(&meta, &path).map_err(CredentialError)?;
         let bytes = fs::read(&path).map_err(|e| failed("cannot read", &path, e))?;
         // The parse error is withheld: serde quotes the text around the fault,
         // and that text is a key.
@@ -198,7 +195,7 @@ pub enum Resolved {
 pub fn resolve_key(
     provider: &ProviderInfo,
     env: impl Fn(&str) -> Option<String>,
-    store: &Credentials,
+    store: &dyn super::secret_store::SecretStore,
 ) -> Result<Resolved, CredentialError> {
     let Some(var) = provider.key_env else {
         return Ok(Resolved::NoKeyNeeded);

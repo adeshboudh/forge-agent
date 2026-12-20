@@ -1,4 +1,5 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
 
@@ -39,6 +40,8 @@ async fn grep_with(dir: &TempDir, args: Value, max_output_bytes: usize) -> ToolO
         max_output_bytes,
         call_id: "t".into(),
         artifacts_dir: None,
+        mode: forge::security::permissions::PermissionMode::Work,
+        write_lock: None,
     };
     match tool.prepare(args) {
         Ok(invocation) => invocation.execute(ctx).await,
@@ -94,6 +97,7 @@ async fn searches_one_file_or_one_directory() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_symlink_cannot_reach_a_secret_or_leave_the_workspace() {
     let dir = fixture();

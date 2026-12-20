@@ -20,11 +20,12 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 use forge::providers::catalog::{CATALOG, ProviderInfo, find, valid_id};
-use forge::providers::credentials::{Credentials, clean_key};
+use forge::providers::credentials::clean_key;
 use forge::providers::openai_compatible::OpenAiCompatible;
 use forge::providers::provider::ProviderError;
 use forge::providers::qualify::{Check, Status, Verdict, qualify};
 use forge::providers::selection::Selection;
+use forge::providers::vault::Vault;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -106,8 +107,8 @@ impl<B: Backend, E: Fn(&str) -> Option<String>> Connections<B, E> {
         Self { dir, env, backend }
     }
 
-    fn credentials(&self) -> Credentials {
-        Credentials::in_dir(&self.dir)
+    fn credentials(&self) -> Vault {
+        Vault::open(&self.dir, &self.env)
     }
 
     fn selection(&self) -> Selection {
@@ -260,6 +261,9 @@ impl<B: Backend, E: Fn(&str) -> Option<String>> Connections<B, E> {
     ) -> io::Result<Option<String>> {
         let verified = self.selection().verified(provider.id).unwrap_or_default();
         let listed = !models.is_empty();
+        // Image, speech and embedding models cannot run the agent: not offered,
+        // though an exact id is still accepted (see `kinds`).
+        let (models, hidden) = forge::providers::kinds::split(models);
         // Models already proven here come first, then the rest.
         let pool: Vec<String> = verified
             .iter()
@@ -272,6 +276,13 @@ impl<B: Backend, E: Fn(&str) -> Option<String>> Connections<B, E> {
         let mut shown = pool.clone();
         if !listed {
             writeln!(out, "No model list available; type the model id.")?;
+        }
+        if !hidden.is_empty() {
+            writeln!(
+                out,
+                "({} image, speech or embedding models hidden; type an exact id to use one.)",
+                hidden.len()
+            )?;
         }
         for _ in 0..ROUNDS {
             for (i, model) in shown.iter().take(SHOWN).enumerate() {
@@ -314,6 +325,7 @@ impl<B: Backend, E: Fn(&str) -> Option<String>> Connections<B, E> {
                 return Ok(Some(shown[n - 1].clone()));
             }
             if pool.iter().any(|m| m == answer)
+                || hidden.iter().any(|m| m == answer)
                 || (!listed && !answer.contains(char::is_whitespace))
             {
                 return Ok(Some(answer.to_owned()));
@@ -627,8 +639,9 @@ mod tests {
 
     type Env = fn(&str) -> Option<String>;
 
-    fn no_env(_: &str) -> Option<String> {
-        None
+    /// Tests keep keys in memory: never the real keychain.
+    fn no_env(name: &str) -> Option<String> {
+        (name == "FORGE_SECRET_STORE").then(|| "memory".into())
     }
 
     fn setup(fake: Fake) -> (tempfile::TempDir, Connections<Fake, Env>) {
@@ -823,6 +836,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn image_speech_and_embedding_models_are_not_offered_but_an_exact_id_still_works() {
+        let all = [
+            "muse-spark-1.3",
+            "muse-image-1.0",
+            "sam-3.1",
+            "muse-ember-1.1",
+        ];
+        let (_home, mut c) = setup(Fake::new(&all, &["muse-spark-1.3", "sam-3.1"]));
+        let mut input = Typed::new(&["1"], &[KEY]);
+        let out = connect(&mut c, "openai", &mut input).await;
+        assert!(out.contains("1) muse-spark-1.3"), "{out}");
+        assert!(out.contains("2) muse-ember-1.1"), "{out}");
+        assert!(
+            !out.contains("muse-image-1.0") && !out.contains(") sam-3.1"),
+            "{out}"
+        );
+        assert!(
+            out.contains("2 image, speech or embedding models hidden"),
+            "{out}"
+        );
+
+        // Typing the exact id of a hidden one is still taken, then probed like any.
+        let (_home, mut c) = setup(Fake::new(&all, &["sam-3.1"]));
+        let mut input = Typed::new(&["sam-3.1"], &[KEY]);
+        connect(&mut c, "openai", &mut input).await;
+        assert_eq!(c.selection().selected().unwrap().unwrap().model, "sam-3.1");
+    }
+
+    #[tokio::test]
     async fn the_default_model_is_taken_on_enter() {
         let (_home, mut c) = setup(Fake::new(&[], &["muse-spark-1.3-contributor"]));
         let mut input = Typed::new(&[""], &[KEY]);
@@ -865,7 +907,10 @@ mod tests {
     #[tokio::test]
     async fn the_endpoint_comes_from_the_environment_override_when_set() {
         let home = tempfile::tempdir().unwrap();
-        let env: Env = |name| (name == "FORGE_BASE_URL").then(|| "http://localhost:9/v1".into());
+        let env: Env = |name| match name {
+            "FORGE_BASE_URL" => Some("http://localhost:9/v1".into()),
+            _ => no_env(name),
+        };
         let mut c = Connections::new(home.path().to_path_buf(), env, Fake::new(&["m"], &["m"]));
         let mut input = Typed::new(&["1"], &[KEY]);
         connect(&mut c, "openai", &mut input).await;
@@ -921,7 +966,10 @@ mod tests {
     #[tokio::test]
     async fn logout_says_when_the_environment_still_provides_a_key() {
         let home = tempfile::tempdir().unwrap();
-        let env: Env = |name| (name == "OPENAI_API_KEY").then(|| "from-env".into());
+        let env: Env = |name| match name {
+            "OPENAI_API_KEY" => Some("from-env".into()),
+            _ => no_env(name),
+        };
         let mut c = Connections::new(home.path().to_path_buf(), env, Fake::new(&[], &[]));
         c.credentials().set("openai", KEY).unwrap();
         let out = logout(&mut c, "openai").await;

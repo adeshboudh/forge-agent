@@ -12,17 +12,24 @@
 //! This works through `LlmProvider` only, so it is provider-agnostic
 //! (ARCHITECTURE.md 3.1) and tests drive it with the fake provider.
 //!
-//! NAIVE: one pass proves the format works once, not that the model uses tools
-//! well. A cheap model can pass this and still loop badly. This is a floor,
-//! not a quality ranking.
+//! Each request goes through the same streaming path the agent uses (a model
+//! can behave differently when streamed), with room for a reasoning preamble,
+//! and a wrong-shaped answer gets one more try before it counts.
+//!
+//! NAIVE: one pass proves the format works, not that the model uses tools
+//! well. A cheap model can pass this and still loop badly, and a good one can
+//! fail it on a bad draw. This is a floor, not a quality ranking: a failure
+//! means this probe failed, and the picker lets a person use the model anyway.
 
 use std::time::Duration;
 
 use serde_json::json;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::provider::{
-    LlmProvider, ModelMessage, ModelRequest, ModelResponse, ModelToolCall, ProviderError,
+    LlmProvider, ModelMessage, ModelRequest, ModelResponse, ModelStopReason, ModelToolCall,
+    ProviderError,
 };
 use crate::tools::registry::ToolSchema;
 
@@ -30,9 +37,15 @@ use crate::tools::registry::ToolSchema;
 /// hang `forge login`.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Room for a short reasoning preamble. Too small and a reasoning model spends
-/// it all thinking and reports an empty reply.
-const PROBE_MAX_TOKENS: u32 = 512;
+/// Room for a reasoning preamble. Too small and a reasoning model spends it
+/// all thinking and reports an empty reply (the first cap, 512, did exactly
+/// that to a model that works fine in the agent).
+const PROBE_MAX_TOKENS: u32 = 2048;
+
+/// A model that answers in the wrong shape once gets one more go: a sampled
+/// reply can miss the tool on a bad draw. Errors from the provider are not
+/// retried; they are not the model's fault and will not change.
+const ATTEMPTS: usize = 2;
 
 const TOOL: &str = "probe_echo";
 
@@ -100,17 +113,38 @@ fn echo_tool() -> ToolSchema {
     }
 }
 
-/// One request with a time limit. A failure becomes a readable reason.
+/// One request with a time limit, streamed like the agent's own. The text
+/// pieces are thrown away; only the whole reply is judged. A failure becomes a
+/// readable reason.
 async fn ask(
     provider: &dyn LlmProvider,
     request: ModelRequest,
     cancel: &CancellationToken,
 ) -> Result<ModelResponse, String> {
-    match tokio::time::timeout(PROBE_TIMEOUT, provider.generate(request, cancel.clone())).await {
+    let (deltas, mut pieces) = mpsc::channel::<String>(64);
+    let work = tokio::time::timeout(
+        PROBE_TIMEOUT,
+        provider.generate_streaming(request, deltas, cancel.clone()),
+    );
+    // Drained while the request runs, or a full channel would stall it. It
+    // ends when the provider drops its sender.
+    let drain = async { while pieces.recv().await.is_some() {} };
+    let (answer, ()) = tokio::join!(work, drain);
+    match answer {
         Err(_) => Err(format!("no answer in {}s", PROBE_TIMEOUT.as_secs())),
         Ok(Ok(response)) => Ok(response),
         Ok(Err(error)) => Err(describe(&error)),
     }
+}
+
+/// Said when a reply was cut off by the cap, which is a different problem
+/// from the model not knowing how to call a tool.
+fn cut_off(response: &ModelResponse) -> Option<String> {
+    (response.stop_reason == ModelStopReason::MaxTokens).then(|| {
+        format!(
+            "it ran out of its {PROBE_MAX_TOKENS}-token allowance before finishing (a model that thinks a lot may need more)"
+        )
+    })
 }
 
 /// What the user should do about it, not just what the server said.
@@ -196,19 +230,27 @@ pub async fn qualify(
             content: format!("Call {TOOL} with the word \"forge\"."),
         },
     ];
-    let first = match ask(provider, request(opening.clone()), cancel).await {
-        Ok(response) => response,
-        Err(reason) => {
-            checks[0].status = Status::Fail(reason);
-            return verdict(checks);
+    let mut reason = String::new();
+    let mut good = None;
+    for attempt in 0..ATTEMPTS {
+        match ask(provider, request(opening.clone()), cancel).await {
+            // Keep the first complaint if the retry only found a worse one.
+            Err(why) => {
+                checks[0].status = Status::Fail(if attempt == 0 { why } else { reason });
+                return verdict(checks);
+            }
+            Ok(response) => match well_formed(&response) {
+                Ok(call) => {
+                    good = Some((response.clone(), call.clone()));
+                    break;
+                }
+                Err(why) => reason = cut_off(&response).unwrap_or(why),
+            },
         }
-    };
-    let call = match well_formed(&first) {
-        Ok(call) => call.clone(),
-        Err(reason) => {
-            checks[0].status = Status::Fail(reason);
-            return verdict(checks);
-        }
+    }
+    let Some((first, call)) = good else {
+        checks[0].status = Status::Fail(format!("{reason} (tried {ATTEMPTS} times)"));
+        return verdict(checks);
     };
     checks[0].status = Status::Pass;
 
@@ -229,13 +271,26 @@ pub async fn qualify(
         content: "forge".into(),
         ok: true,
     });
-    checks[1].status = match ask(provider, request(follow_up), cancel).await {
-        Err(reason) => Status::Fail(reason),
-        Ok(r) if !r.tool_calls.is_empty() => {
-            Status::Fail("it called the tool again instead of answering".into())
+    let mut outcome = Status::Skipped;
+    for _ in 0..ATTEMPTS {
+        outcome = match ask(provider, request(follow_up.clone()), cancel).await {
+            // Not the model's fault and not going to change: stop.
+            Err(reason) => {
+                outcome = Status::Fail(reason);
+                break;
+            }
+            Ok(r) if !r.tool_calls.is_empty() => {
+                Status::Fail("it called the tool again instead of answering".into())
+            }
+            Ok(r) if r.text.trim().is_empty() => {
+                Status::Fail(cut_off(&r).unwrap_or_else(|| "the reply was empty".into()))
+            }
+            Ok(_) => Status::Pass,
+        };
+        if outcome == Status::Pass {
+            break;
         }
-        Ok(r) if r.text.trim().is_empty() => Status::Fail("the reply was empty".into()),
-        Ok(_) => Status::Pass,
-    };
+    }
+    checks[1].status = outcome;
     verdict(checks)
 }

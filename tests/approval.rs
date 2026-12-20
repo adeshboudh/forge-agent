@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 #[test]
 fn the_decision_table() {
-    use PermissionMode::{Full, Plan, Work};
+    use PermissionMode::{Full, Plan, Sandbox, Work};
     use ToolRisk::{Destructive, ExternalEffect, ReadOnly, WorkspaceWrite};
     let kind = |mode, risk| match decide(mode, risk) {
         PermissionDecision::Allow => "allow",
@@ -25,13 +25,13 @@ fn the_decision_table() {
         PermissionDecision::Deny { .. } => "deny",
     };
     let table = [
-        (ReadOnly, ["allow", "allow", "allow"]),
-        (WorkspaceWrite, ["deny", "ask", "allow"]),
-        (ExternalEffect, ["deny", "ask", "ask"]),
-        (Destructive, ["deny", "deny", "ask"]),
+        (ReadOnly, ["allow", "allow", "allow", "allow"]),
+        (WorkspaceWrite, ["deny", "ask", "allow", "allow"]),
+        (ExternalEffect, ["deny", "ask", "ask", "allow"]),
+        (Destructive, ["deny", "deny", "ask", "ask"]),
     ];
     for (risk, expected) in table {
-        for (mode, want) in [Plan, Work, Full].into_iter().zip(expected) {
+        for (mode, want) in [Plan, Work, Full, Sandbox].into_iter().zip(expected) {
             assert_eq!(kind(mode, risk), want, "{mode:?} {risk:?}");
         }
     }

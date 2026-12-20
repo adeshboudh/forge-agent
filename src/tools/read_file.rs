@@ -269,7 +269,7 @@ fn read(args: &ReadFileArgs, ctx: &ToolContext) -> ToolOutcome {
 
     ToolOutcome {
         metadata: Some(json!({
-            "path": relative.to_string_lossy(),
+            "path": crate::platform::slashed(&relative),
             "totalLines": total,
             "shownLines": shown,
             "truncated": truncated,

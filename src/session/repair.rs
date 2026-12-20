@@ -64,6 +64,7 @@ pub fn answer_dangling_calls(history: &[Event]) -> Vec<(u32, EventPayload)> {
                         error: Some(error.into()),
                         duration_ms: 0,
                         truncated: false,
+                        site: None,
                     },
                 ))
             }

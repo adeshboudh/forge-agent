@@ -1,11 +1,70 @@
 # Handoff: resuming forge-agent on another machine
 
 Written 2026-12-14 at commit `6993f6a`, updated 2026-12-15 for the typing step on branch `feat/rust-core`. Delete or rewrite this file when you pick the work up;
-it is a snapshot, not documentation. The conversation that produced the code does not travel (Claude Code's memory and
+it is a snapshot, not documentation.
+
+> **Superseded since this was written (2026-12-20):** the PTY tools, the terminals strip (F2/F3, Tab) and the `tests/pty.rs`
+> tests were removed (`docs/notes/pty-pane.md`). Bare `forge` now opens the full-screen interface; the line chat is
+> `forge --plain`. Sessions have names and `forge rename`; plugins and skills have `forge plugin` / `forge skill`; there are
+> more install channels. The live reference is `docs/COMMANDS.md` and `docs/notes/distribution.md`. Where a line below
+> disagrees, those and the code win. The conversation that produced the code does not travel (Claude Code's memory and
 transcripts live under `~/.claude` on the old machine), so this file and `docs/notes/` are the memory.
 
 **Read first, in order:** `AGENTS.md` (what this is, the rules), `CLAUDE.md` (how the assistant must behave: this is a
 teaching project, the user's understanding is the deliverable), then this file.
+
+## Latest session (2026-12-17 to 18): read this first
+
+Branch `feat/rust-core`. Remote is called `github` here (`git push github feat/rust-core`).
+
+**Done and committed**
+- Model picker (`src/tui/accounts.rs`): models.dev `status: "deprecated"` is kept in the price cache and marked; a model
+  verified earlier that the provider's `/models` no longer returns is removed from `selection.json` and the picker (with a
+  notice; never when the list failed to load); order is verified-here, then A to Z, deprecated last.
+- Chat `/help` lists commands A to Z (the TUI popup already did).
+- **Keys are no longer in a plaintext file by default.** `src/providers/secret_store.rs` (`SecretStore`, OS keychain via the
+  `keyring` crate, in-memory, and the old file as an opt-in) and `src/providers/vault.rs` (one entry per provider +
+  `connected.json` of names, and `migrate_legacy_file`, which deletes `credentials.json` only after every key reads back
+  equal). `FORGE_SECRET_STORE=file|memory` overrides; anything else is the OS store. Notes: `docs/notes/keyring.md`.
+- `src/detach.rs`: if the running binary was replaced (cargo rebuild, `forge update`), starting a session says
+  "forge was updated or rebuilt while it was running... Quit and start forge again" instead of `No such file or directory`.
+
+**In progress: TUI refactor from the Stitch mocks.** Mocks are in `docs/design/stitch_modern_terminal_dashboard_ui.zip`
+(design system + 7 HTML screens; read them as data). Gap analysis and order: `docs/notes/tui-refactor.md`. The palette
+already matches `src/tui/watch.rs`; the work is layout and information.
+- Slice 1 done (watching-session screen): tool calls drawn as a tree (`├─`/`╰─`), tool-name column, right-aligned result
+  summary (`✓ 4 matches`, `✓ 212 lines`, `+a −d`, `allowed by you`). Code: `tool_line`, `summary`, `target_kind` in
+  `src/tui/watch.rs`.
+- Next, in order: slice 2 the command-output block (bash output in a raised block under its row); slice 3 header (turn,
+  tokens, `model · mode`, status pill); slice 4 prompt bubble with inline highlighting and the `send` chip. Then approval + diff,
+  start screen, animations. The subagents screen waits for the launcher (only profile loading exists, `docs/notes/subagents.md`).
+- `summary()` parses the text each tool writes for the model: NAIVE, labelled in the code. The structured fix is for the tool
+  to return the count.
+
+**Not done / not checked (be honest about these)**
+- Never run on Windows: the keychain store (Credential Manager), the migration, the new TUI rows.
+- The first-run migration was only tested with temp dirs and fakes. The author's real `~/.forge-agent/credentials.json` has
+  not been migrated; it happens on the next `forge` or `forge tui` start (a message says so). If the keychain is
+  unreachable, it warns and leaves the file; `FORGE_SECRET_STORE=file` keeps using the file.
+- Unchecked: whether the bash tool strips provider key variables from child environments (a model running `env` might see an
+  exported key).
+- Next planned step for keys: step 3, a single `settings.json` (selected model + connected providers) replacing
+  `selection.json` and `connected.json`; `verified` stays a cache. Then the sub-agent launcher on top of it.
+- No warning at session start when the model in use is deprecated or gone; only the picker shows it.
+- `tests/pty.rs::the_model_and_a_person_can_both_type_and_neither_line_is_torn` failed once under full parallel load and
+  passes alone (3 of 3). A timing flake, not caused by these changes.
+- SWE-bench / Terminal-Bench: not started here; the user runs it on the Windows PC (roadmap section 1 recommends a small fixture
+  repo first). Linux box had 85 GB free; the full Terminal-Bench 2 image set is about 71 GB compressed.
+
+**Working agreement reminder:** `CLAUDE.md` applies: explain, then write; one component at a time; label NAIVE versions.
+
+## 0. Brand
+
+The identity is in `docs/brand/` (read `BRAND.md`): a prompt chevron, a spark and an ingot cursor; the mascot is **Spark**.
+In code it is `src/brand.rs`: Spark's four moods (ready, working, asking, failed) as header glyphs, and a plain-ASCII twin
+of every mark because the stars are Unicode, not ASCII. `FORGE_ASCII=1` forces ASCII, `=0` forces Unicode; otherwise it is
+guessed from `TERM`, the locale and, on Windows, whether the terminal is a modern one. The guess is NAIVE (env vars, not a
+terminal query). Applied: the `forge tui` watch header and home screen, the installers, the README. Not yet: `forge --version`.
 
 ## 1. Set up
 
@@ -13,9 +72,24 @@ teaching project, the user's understanding is the deliverable), then this file.
 git fetch origin && git checkout feat/rust-core && git pull
 ```
 
-- **Needs Linux, WSL or macOS to run the tests.** The control socket is a Unix socket, the PTY tools use a real
-  pseudo-terminal, and the CPU/RAM bar reads `/proc`. On Windows use **WSL (Ubuntu) with `build-essential`**; the code
-  does not build for native Windows. (The old laptop was Windows 11 driving a WSL Ubuntu toolchain.)
+- **Runs natively on Linux, macOS and Windows** (Windows added on `feat/windows`). Everything that differs between them
+  is in two places: `src/platform.rs` (private files, killing a command's whole process tree with a job object, which
+  shell to use, terminal echo, paths shown to the model with `/`) and `src/session/ipc.rs` (a Unix socket on Unix, a
+  named pipe on Windows). Read those first.
+  - **Shell on Windows:** Git Bash if Git for Windows is installed (found from `git.exe` on PATH, then the usual install
+    folders; never `System32\bash.exe`, which is WSL), else PowerShell. The `bash` tool's description tells the model
+    which one it got.
+  - **Not done on Windows (NAIVE, labelled in code):** the PTY tools build (ConPTY) but are untested there
+    (`tests/pty.rs` is Unix only); the pty-driven CLI tests (`tui_cli`, `chat_cli`, `connect_cli`) and `update_cli` are
+    Unix only; files are private only through the profile folder's inherited ACL (no explicit ACL); the control pipe's
+    default ACL lets other local users read it; the CPU/RAM bar has real readings on Linux and Windows, none on macOS; a command is in its job
+    object a moment after it starts. `install.ps1` and `forge update` were checked by hand against a local release, not in
+    CI. Windows binaries are not code-signed.
+  - **Test environment on Windows:** tests that clear the environment must pass `support::os_basics()` (SystemRoot, PATH),
+    or sockets and the shell fail.
+  - Needs a Windows terminal run by hand for: raw-mode chat, key entry with echo off (`/connect`), and `forge tui`.
+- On Linux or macOS the toolchain needs `build-essential`. On Windows you can still build in WSL (Ubuntu) if you prefer;
+  both work.
 - Rust **1.91 or newer** (`rust-version` in `Cargo.toml`, edition 2024). Install with `rustup`.
 - **Build outside `/mnt/c` if you are in WSL:** `export CARGO_TARGET_DIR=$HOME/forge-target`. Building on the Windows
   drive is very slow.
@@ -38,7 +112,7 @@ are unpushed until you push**; see the git log):
 
 - **Compaction** (prune tier 1, checkpoint tier 2), **resume** (`--resume`, repairs calls a crash left unanswered),
   `forge ps`, `--detach` workers, `forge attach`, `forge cancel`, the per-session **control socket**.
-- **PTY tools** (`pty_start`, `pty_write`, `pty_close`) and the **interactive chat** (`forge` with no prompt).
+- ~~**PTY tools**~~ (removed later) and the **interactive chat** (then `forge` with no prompt; now `forge --plain`).
 - **`forge tui`** (ratatui 0.30):
   - fleet view with CPU and RAM in the status bar (Linux only);
   - the detail pane: model, turn, a context gauge with the 75% compaction mark, the latest events;
@@ -49,8 +123,7 @@ are unpushed until you push**; see the git log):
   - **typing to a running session** (`i`, Enter sends, Esc stops typing): the message is queued and read at the start of the
     session's next turn (`docs/notes/steering.md`);
   - **deny with a reason**: with a question open, `i`, type, Enter queues the reason and then denies;
-  - **terminals strip**: the session's terminals under the events, Tab cycles, F2 zooms, **F3 types a line into the
-    selected terminal** (`docs/notes/pty-pane.md`).
+  - ~~**terminals strip**~~ (removed later; `docs/notes/pty-pane.md` records why).
 
 Every design decision has a note in `docs/notes/` with what real systems do (pi, Codex CLI) and what was rejected. Notes
 that matter for what is next: `steering.md`, `pty-pane.md`, `pty.md`, `tui.md`.
@@ -119,7 +192,7 @@ them in plain terms with a recommendation. Do not push, delete or publish anythi
 
 ## Providers and `/connect` (added 2026-12-15, after the PTY steps)
 
-Read `docs/notes/providers.md`. In short: `forge` with no prompt, then `/connect` (or `/login`) picks a provider from a small
+Read `docs/notes/providers.md`. In short: `forge` (it opens the screen), then `/connect` (or `/login`) picks a provider from a small
 catalog, takes the key with terminal echo off, lists the models, **probes the chosen model with a real tool call**
 (`qualify`), and only then stores the key (`~/.forge-agent/credentials.json`, 0600) and selects the model
 (`selection.json`). `/logout` removes it. A new session starts with what was selected; the env var still wins over the stored key.

@@ -51,7 +51,7 @@ Do **not** block the first release on:
 - browser automation
 - remote distributed execution
 - long-term semantic memory
-- marketplace/plugin ecosystem
+- marketplace/plugin ecosystem (a first version of plugins, skill install and a marketplace now exists; see `notes/plugins.md`)
 - automatic Git push/merge
 - complex OS-level sandboxing on every platform
 
@@ -451,7 +451,9 @@ State is computed from the log and an exclusive lock on `<id>.lock`, never store
 
 There is no `queued` state: with no daemon, nothing schedules sessions.
 
-Built: one detached process per session (`--detach`), `forge ps` reading these files on demand, `forge attach` following the log, and a per-session Unix socket for approvals and cancellation (`forge cancel`). Where it differs from the plan: `attach` polls the log every 100 ms instead of using file notifications, and the socket carries approvals and cancellation only. There is no daemon. Rejected: a supervising daemon (its own lifecycle, shared failure) and tmux as the substrate (external dependency, and the log is needed anyway). Interactive commands run in a PTY (`portable-pty`) owned by the session process, through the tools `pty_start`, `pty_write` and `pty_close`. Not built: typing into a PTY from `attach`, which waits for the terminal view. A PTY by itself does not keep a session alive.
+A session has an id and a name. The id is the log's file name and never changes. The name is derived from the log, never stored: the latest `session.rename` event, else the first message of the first run, cut to one line. A rename appends one event, is never sent to the model, and is refused while a worker holds the log (one writer); `notes/sessions.md` has the reasoning and the next step.
+
+Built: one detached process per session (`--detach`), `forge ps` reading these files on demand, `forge attach` following the log, and a per-session Unix socket for approvals and cancellation (`forge cancel`). Where it differs from the plan: `attach` polls the log every 100 ms instead of using file notifications, and the socket carries approvals and cancellation only. There is no daemon. Rejected: a supervising daemon (its own lifecycle, shared failure) and tmux as the substrate (external dependency, and the log is needed anyway). Interactive commands used to run in a PTY owned by the session process (tools `pty_start`, `pty_write`, `pty_close`); that was removed, see `notes/pty-pane.md`. Commands now run through `bash` only.
 
 ### 12.2 Compaction (planned)
 
@@ -558,32 +560,25 @@ The CLI package is responsible for:
 - event rendering
 - selecting model/provider/session
 
-Suggested commands:
+Commands, as built (every option and key is in `COMMANDS.md`; `forge --help` is the live text):
 
 ```bash
-forge
-forge "explain this repository"
-forge -p "fix the failing test"
-forge --model deepseek/<model>
-forge --resume <session-id>
+forge                              # no prompt: the full-screen interface (--plain: a line chat)
+forge "explain this repository"    # one run
+forge --model <MODEL> --mode plan|work|full|sandbox
+forge --resume <session-id> "next message"
 forge --detach "fix the failing test"
-forge ps
-forge attach <session-id>
+forge tui [--session <id>]         # the same screen, or watch one session
+forge ps | attach <id> | cancel <id> | rename <id> <name...>
+forge agents | update
+forge plugin install|list|remove
+forge skill install|list|remove
 ```
 
-Suggested interactive commands:
-
-```text
-/help
-/model
-/mode
-/status
-/new
-/resume
-/compact
-/clear
-/exit
-```
+Interactive commands are the slash commands of the screen, listed in `COMMANDS.md` (`/help`, `/model`, `/connect`,
+`/sessions`, `/new`, `/rename`, `/diff`, `/skills`, `/plugins`, `/config`, `/exit` and more). The earlier plan listed
+`/mode`, `/status`, `/compact` and `/clear`; those do not exist as commands (the mode is a key, Shift+Tab, and
+compaction is automatic).
 
 Do not place provider HTTP calls or tool logic inside CLI command handlers.
 
@@ -723,16 +718,18 @@ forge-agent/
 ├── src/
 │   ├── lib.rs
 │   ├── main.rs, render.rs   # arguments and rendering only
+│   ├── plugin_cli.rs, skill_cli.rs, marketplace.rs, plugins.rs   # plugins and skills: install, list, remove
+│   ├── update.rs            # `forge update`
 │   ├── agent/               # events, runtime, context, (compaction)
 │   ├── providers/           # provider, fake, openai_compatible
 │   ├── tools/               # one file per tool; registry, dispatcher, (output_shaper)
 │   ├── security/            # permissions, paths, (sandbox)
-│   ├── session/             # event log, store, state, (ipc for attach)
-│   └── (tui/)               # attach and fleet view
+│   ├── session/             # event log, store, state, name, control socket
+│   └── tui/                 # the full-screen interface: chat, sessions, screens (/skills, /plugins, /config)
 └── tests/
 ```
 
-Names in parentheses do not exist yet. One package: a library and the `forge` binary.
+Names in parentheses do not exist yet. One package: a library and the `forge` binary. `npm/` and `scripts/` hold the install channels (`notes/distribution.md`).
 
 ---
 
@@ -770,7 +767,7 @@ forge "find the failing test, fix the problem, and run the relevant tests"
 
 ### Checkpoint 4: compaction and background sessions
 
-Two-tier compaction, resume, `--detach`, `forge ps`, `forge attach`, PTY, `ratatui` view.
+Two-tier compaction, resume, `--detach`, `forge ps`, `forge attach`, `ratatui` view. (A PTY tool was built here and later removed; see `notes/pty-pane.md`.)
 
 ### Checkpoint 5: subagents and isolation
 

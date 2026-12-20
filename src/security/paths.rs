@@ -57,7 +57,10 @@ pub fn is_secret(relative: &Path) -> bool {
         "id_ed25519",
         "id_rsa",
     ];
-    const TEMPLATES: [&str; 3] = [".env.example", ".env.sample", ".env.template"];
+    // A template names the variables and holds no values, so it may be read:
+    // `.env.example`, and as well `.env.staging.example` or
+    // `.env.production.sample`. Anything else that starts with `.env` is not.
+    const TEMPLATE_ENDS: [&str; 3] = [".example", ".sample", ".template"];
 
     let lower: Vec<String> = relative
         .components()
@@ -69,7 +72,7 @@ pub fn is_secret(relative: &Path) -> bool {
     let Some(name) = lower.last().map(String::as_str) else {
         return false;
     };
-    if TEMPLATES.contains(&name) {
+    if name.starts_with(".env.") && TEMPLATE_ENDS.iter().any(|end| name.ends_with(end)) {
         return false;
     }
     NAMES.contains(&name)
@@ -80,7 +83,8 @@ pub fn is_secret(relative: &Path) -> bool {
 }
 
 /// Resolve a path that is about to be read. Besides the workspace, this
-/// session's own saved command output is readable.
+/// session's own artifacts folder is readable: saved command output. A folder inside it may be named too (so one `grep`
+/// can search every saved segment), nothing else outside the workspace may, and nothing here is writable (see `resolve_for_write`).
 pub fn resolve_for_read(
     input: &str,
     workspace_root: &Path,
@@ -92,7 +96,7 @@ pub fn resolve_for_read(
         && let Some(Ok(dir)) = artifacts_dir.map(Path::canonicalize)
         && let Ok(file) = requested.canonicalize()
         && file.starts_with(&dir)
-        && file.is_file()
+        && (file.is_file() || file.is_dir())
     {
         return Ok(Resolved {
             absolute: file.clone(),
@@ -104,16 +108,20 @@ pub fn resolve_for_read(
 
 /// Resolve a path that is about to be changed.
 ///
-/// On top of the read rules, `.git` and `.forge-agent` are off limits. A file
-/// written into `.git/hooks` runs on the next commit without any approval, and
-/// forge's own settings and skills must not be edited by the model they govern.
+/// On top of the read rules, `.git`, `.forge-agent` and `.agents/skills` are off
+/// limits. A file written into `.git/hooks` runs on the next commit without any
+/// approval, and forge's own settings and skills must not be edited by the model
+/// they govern. `.agents/skills` is where `npx skills add` puts skills, which forge
+/// reads too (see `skills`); the rest of `.agents/` is other tools' and stays open.
 pub fn resolve_for_write(input: &str, workspace_root: &Path) -> Result<Resolved, String> {
     let found = resolve_in_workspace(input, workspace_root)?;
     let requested = Path::new(input);
     let protected = [found.relative.as_path(), requested].iter().any(|path| {
-        path.components().any(|c| {
-            let name = c.as_os_str();
+        let names: Vec<_> = path.components().map(|c| c.as_os_str()).collect();
+        names.iter().any(|name| {
             name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".forge-agent")
+        }) || names.windows(2).any(|pair| {
+            pair[0].eq_ignore_ascii_case(".agents") && pair[1].eq_ignore_ascii_case("skills")
         })
     });
     if protected {
@@ -164,6 +172,12 @@ fn resolve_links(path: &Path) -> Result<PathBuf, String> {
         }
         // Pushing "/" replaces the whole path, which is what an absolute link means.
         resolved.push(&part);
+        // A drive prefix (`\\?\C:`) or a root has no name and is never a link.
+        // Windows refuses to read its metadata ("Incorrect function"), so a
+        // canonical Windows path would fail here before its first folder.
+        if resolved.file_name().is_none() {
+            continue;
+        }
 
         match resolved.symlink_metadata() {
             Ok(meta) if meta.file_type().is_symlink() => {

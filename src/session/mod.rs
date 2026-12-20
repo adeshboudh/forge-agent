@@ -2,11 +2,12 @@
 
 pub mod control;
 pub mod follow;
+pub mod ipc;
 pub mod list;
+pub mod name;
 pub mod repair;
 pub mod state;
 pub mod store;
-pub mod terminals;
 
 use std::fmt;
 

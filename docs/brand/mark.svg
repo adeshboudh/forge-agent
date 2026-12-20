@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="forge">
+  <title>forge</title>
+  <defs>
+    <linearGradient id="hot" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffb347"/><stop offset="1" stop-color="#ff6b1a"/>
+    </linearGradient>
+  </defs>
+  <!-- the prompt: a chevron, mitred like a bar of struck metal -->
+  <path d="M62 54l92 74-92 74" fill="none" stroke="#ff6b1a" stroke-width="38" stroke-linejoin="miter" stroke-miterlimit="10"/>
+  <!-- the spark thrown off where it was struck -->
+  <path fill="#ffb347" d="M200 76l8 28 28 8-28 8-8 28-8-28-28-8 28-8z"/>
+  <!-- the cursor, cast as an ingot -->
+  <path fill="url(#hot)" d="M150 190h70l-8 26h-54z"/>
+</svg>

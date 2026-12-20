@@ -1,8 +1,12 @@
 pub mod catalog;
 pub mod credentials;
 pub mod fake;
+pub mod kinds;
 pub mod openai_compatible;
+pub mod pricing;
 pub mod provider;
 pub mod qualify;
+pub mod secret_store;
 pub mod selection;
 pub mod switchboard;
+pub mod vault;

@@ -1,5 +1,6 @@
 use std::fs;
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 
 use forge::tools::read_file::ReadFile;
@@ -31,6 +32,8 @@ async fn read_with(dir: &TempDir, args: Value, max_output_bytes: usize) -> ToolO
         max_output_bytes,
         call_id: "t".into(),
         artifacts_dir: None,
+        mode: forge::security::permissions::PermissionMode::Work,
+        write_lock: None,
     };
     match tool.prepare(args) {
         Ok(invocation) => invocation.execute(ctx).await,
@@ -144,6 +147,8 @@ async fn failures_are_data_with_a_useful_message() {
     }
 }
 
+// Windows has no FIFOs (named pipes live in another namespace).
+#[cfg(unix)]
 #[tokio::test]
 async fn fifo_is_refused_without_blocking() {
     let dir = fixture();

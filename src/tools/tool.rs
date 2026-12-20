@@ -14,6 +14,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::events::EventPayload;
+
 /// A boxed, sendable future. Needed wherever a trait object returns async work.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
@@ -70,6 +72,30 @@ pub struct ToolContext {
     pub call_id: String,
     /// Where this session keeps full command output.
     pub artifacts_dir: Option<PathBuf>,
+    /// The permission mode this call was judged under. A tool that starts
+    /// another agent hands it on, so the worker is never more permitted than
+    /// the agent that started it.
+    pub mode: crate::security::permissions::PermissionMode,
+    /// Which files this agent may change, when it was started with a scope (a
+    /// worker). `None` for the agent a person is talking to. Checked by the
+    /// tools that write, after the protected-folder rule.
+    pub write_lock: Option<std::sync::Arc<crate::security::lock::WriteLock>>,
+}
+
+impl ToolContext {
+    /// Where a write to `path` would go: the protected-folder rule first, then,
+    /// for an agent with a scope, the lock. Every tool that changes a file asks
+    /// here, so the two cannot be checked in one tool and forgotten in another.
+    pub fn resolve_for_write(
+        &self,
+        path: &str,
+    ) -> Result<crate::security::paths::Resolved, String> {
+        let found = crate::security::paths::resolve_for_write(path, &self.workspace_root)?;
+        if let Some(lock) = &self.write_lock {
+            lock.check(&found.relative)?;
+        }
+        Ok(found)
+    }
 }
 
 /// Cut `text` to the limit and say so. The model must know the view is partial.
@@ -102,6 +128,14 @@ pub trait Tool: Send + Sync {
 /// A validated call, ready to run once permitted.
 pub trait Invocation: Send {
     fn execute(self: Box<Self>, ctx: ToolContext) -> BoxFuture<ToolOutcome>;
+
+    /// An event to write to the log after the call is permitted and before it
+    /// runs, for a tool whose work should be visible while it is still going
+    /// (a sub-agent's session id, so a screen can follow it). Almost every
+    /// tool has none. `call_id` is the call this belongs to.
+    fn announce(&self, _call_id: &str) -> Option<EventPayload> {
+        None
+    }
 }
 
 /// What a tool author writes. Every `TypedTool` is automatically a `Tool`.

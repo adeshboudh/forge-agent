@@ -50,6 +50,7 @@ fn history(turns: u32, tokens: usize) -> MemoryLog {
                 error: None,
                 duration_ms: 1,
                 truncated: false,
+                site: None,
             },
         )
         .unwrap();

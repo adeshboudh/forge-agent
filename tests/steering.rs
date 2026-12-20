@@ -270,6 +270,30 @@ async fn a_message_sent_over_the_socket_reaches_the_inbox_and_cancel_empties_it(
     assert!(inbox.is_empty(), "typed for a run that was cancelled");
 }
 
+#[tokio::test]
+async fn a_message_of_a_hundred_thousand_words_arrives_whole_and_one_too_big_is_refused_loudly() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _approver) = serve(dir.path(), "s1", CancellationToken::new()).unwrap();
+    let inbox = server.inbox();
+    // About 100,000 words, with line breaks and quotes that JSON must escape.
+    let long = "word \"quoted\"\n".repeat(50_000);
+    assert!(long.len() > 600_000);
+    send(dir.path(), "s1", &Request::Say { text: long.clone() })
+        .await
+        .unwrap();
+    wait_until(|| !inbox.is_empty()).await;
+    assert_eq!(inbox.drain(), [long]);
+
+    // Past the limit: an error the person can read, not a vanished message.
+    let huge = "x".repeat(17 * 1024 * 1024);
+    let error = send(dir.path(), "s1", &Request::Say { text: huge })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("takes at most 16 MB"), "{error}");
+    assert!(inbox.is_empty());
+}
+
 async fn wait_until(mut done: impl FnMut() -> bool) {
     for _ in 0..200 {
         if done() {

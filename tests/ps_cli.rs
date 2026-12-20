@@ -11,7 +11,9 @@ fn forge(home: &Path, url: &str, key: bool) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_forge"));
     command
         .env_clear()
+        .envs(support::os_basics())
         .env("HOME", home)
+        .env("FORGE_SECRET_STORE", "file")
         .env("FORGE_BASE_URL", url)
         .current_dir(home);
     if key {

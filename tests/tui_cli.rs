@@ -1,3 +1,7 @@
+//! These drive the real program in a pseudo-terminal, with Unix-only plumbing
+//! (see tests/support/tty.rs). Not run on Windows yet.
+#![cfg(unix)]
+
 //! `forge tui`, run as the real binary in a pseudo-terminal, against a session
 //! that is really waiting on a real control socket. The unit tests draw into a
 //! buffer; this is the check that the whole thing works as a program: raw
@@ -49,6 +53,7 @@ fn waiting_session(sessions: &Path, id: &str) {
                 provider: "p".into(),
                 model: "m".into(),
                 context_window: None,
+                mode: None,
             },
             EventPayload::UserMessage {
                 text: "build it".into(),
@@ -76,7 +81,7 @@ async fn within<T>(future: impl Future<Output = T>) -> T {
 }
 
 #[tokio::test]
-async fn a_typed_y_reaches_the_session_that_is_waiting() {
+async fn enter_reaches_the_session_that_is_waiting_as_an_allow() {
     let home = tempfile::tempdir().unwrap();
     let sessions = sessions_dir(home.path());
     waiting_session(&sessions, "s1");
@@ -92,22 +97,22 @@ async fn a_typed_y_reaches_the_session_that_is_waiting() {
             .await
     });
 
-    let mut tty = Tty::forge(home.path(), &[], &["tui"]);
-    tty.wait_for("Sessions").await;
-    tty.wait_for("build").await;
-    tty.send(b"\r");
+    let mut tty = Tty::forge(home.path(), &[], &["tui", "--session", "s1"]);
     // The dialog shows the whole command before anyone can allow it.
     tty.wait_for("wants").await;
     // A space between words may be skipped by ratatui's frame diff, so each
     // needle is one word.
     tty.wait_for("release").await;
-    tty.send(b"y");
+    // Enter ignores a question's first instant, so a stray press cannot allow.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    tty.send(b"\r");
 
     assert_eq!(within(waiting).await.unwrap(), ApprovalChoice::Allow);
 
-    // `q` goes back to the list, a second `q` leaves, and the exit is clean.
-    tty.send(b"q");
-    tty.send(b"q");
+    // Ctrl-C leaves (there is no list to go back to), and the exit is clean.
+    // Twice: the first Ctrl-C only warns.
+    tty.send(&[0x03]);
+    tty.send(&[0x03]);
     assert_eq!(tty.exit_code().await, 0);
 }
 
@@ -119,9 +124,7 @@ async fn leaving_the_view_does_not_touch_the_session() {
     let cancel = CancellationToken::new();
     let (_server, _approver) = serve(&sessions, "s1", cancel.clone()).unwrap();
 
-    let mut tty = Tty::forge(home.path(), &[], &["tui"]);
-    tty.wait_for("build").await;
-    tty.send(b"\r");
+    let mut tty = Tty::forge(home.path(), &[], &["tui", "--session", "s1"]);
     tty.wait_for("wants").await;
     // Ctrl-C: in raw mode the terminal does not turn it into a signal.
     tty.send(&[0x03]);
@@ -138,6 +141,7 @@ async fn into_a_pipe_it_refuses_with_a_usage_error() {
         .arg("tui")
         .env_clear()
         .env("HOME", home.path())
+        .env("FORGE_SECRET_STORE", "file")
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -153,12 +157,10 @@ async fn a_message_typed_in_the_watch_pane_reaches_the_running_session() {
     let (server, _approver) = serve(&sessions, "s1", CancellationToken::new()).unwrap();
     let inbox = server.inbox();
 
-    let mut tty = Tty::forge(home.path(), &[], &["tui"]);
-    tty.wait_for("build").await;
-    tty.send(b"\r");
+    let mut tty = Tty::forge(home.path(), &[], &["tui", "--session", "s1"]);
     tty.wait_for("wants").await;
-    // `i` starts typing; after that `y` and `q` are letters, not commands.
-    tty.send(b"i");
+    // The input is always live and `y` and `q` are letters, not commands.
+    // With the question open, a typed line is the reason for denying it.
     tty.send(b"yes quit\r");
 
     let mut got = Vec::new();
@@ -172,120 +174,181 @@ async fn a_message_typed_in_the_watch_pane_reaches_the_running_session() {
     assert_eq!(got, ["yes quit"]);
     tty.wait_for("queued").await;
 
-    // Still running: neither letter did anything. Esc stops typing, `q` goes
-    // back, a second `q` leaves.
-    tty.send(b"\x1b");
-    // Esc and `q` in one write would arrive as the single key Alt-q; a person
-    // types them apart.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    tty.send(b"q");
-    tty.send(b"q");
+    // Twice: the first Ctrl-C only warns.
+    tty.send(&[0x03]);
+    tty.send(&[0x03]);
     assert_eq!(tty.exit_code().await, 0);
 }
 
-struct Compiling;
+/// The whole path a person takes: no session exists, `forge tui` asks what to
+/// do, the task is typed, a real worker starts against a mock model, and its
+/// answer shows on the watch pane. Nothing here is faked on the forge side.
+#[tokio::test]
+async fn a_typed_task_starts_the_agent_and_its_answer_shows() {
+    let home = tempfile::tempdir().unwrap();
+    let body = json!({"choices": [{"finish_reason": "stop", "message": {
+        "role": "assistant", "content": "pineapple done"}}]});
+    let mock = support::serve(vec![(200, body.to_string())]).await;
 
-impl forge::session::terminals::Terminals for Compiling {
-    fn list(&self) -> Vec<forge::session::terminals::TerminalInfo> {
-        vec![forge::session::terminals::TerminalInfo {
-            id: 1,
-            command: "cargo-build".into(),
-            running: true,
-        }]
-    }
-    fn read(&self, _: u32, from: u64) -> Option<forge::session::terminals::TerminalRead> {
-        Some(forge::session::terminals::TerminalRead {
-            text: if from == 0 {
-                "Compiling-forge\n".into()
-            } else {
-                String::new()
-            },
-            next: 16,
-            lost: false,
-            running: true,
-            exit: None,
-        })
-    }
+    let mut tty = Tty::forge(
+        home.path(),
+        &[
+            ("FORGE_BASE_URL", mock.url.as_str()),
+            ("MODEL_API_KEY", "k"),
+        ],
+        &["tui"],
+    );
+    tty.wait_for("agent").await;
+    tty.send(b"say the word\r");
+    tty.wait_for("pineapple").await;
+    // Ctrl-C leaves; the session already finished, and forge says how to get back.
+    // Twice: the first Ctrl-C only warns.
+    tty.send(&[0x03]);
+    tty.send(&[0x03]);
+    assert_eq!(tty.exit_code().await, 0);
 }
 
 #[tokio::test]
-async fn the_watch_pane_shows_a_terminal_the_session_is_running() {
+async fn a_slash_lists_the_commands_and_exit_leaves() {
     let home = tempfile::tempdir().unwrap();
-    let sessions = sessions_dir(home.path());
-    waiting_session(&sessions, "s1");
-    let (server, _approver) = serve(&sessions, "s1", CancellationToken::new()).unwrap();
-    server.offer_terminals(std::sync::Arc::new(Compiling));
-
     let mut tty = Tty::forge(home.path(), &[], &["tui"]);
-    tty.wait_for("build").await;
-    tty.send(b"\r");
-    tty.wait_for("Compiling").await;
-    tty.wait_for("pty").await;
-
-    tty.send(b"q");
-    tty.send(b"q");
+    tty.wait_for("agent").await;
+    tty.send(b"/");
+    // The list names its commands, and no task was started by typing.
+    tty.wait_for("sessions").await;
+    tty.send(b"exit\r");
     assert_eq!(tty.exit_code().await, 0);
-}
-
-/// A terminal that remembers what a person typed.
-#[derive(Default)]
-struct Records(std::sync::Mutex<Vec<String>>);
-
-impl forge::session::terminals::Terminals for Records {
-    fn list(&self) -> Vec<forge::session::terminals::TerminalInfo> {
-        vec![forge::session::terminals::TerminalInfo {
-            id: 1,
-            command: "python".into(),
-            running: true,
-        }]
-    }
-    fn read(&self, _: u32, _: u64) -> Option<forge::session::terminals::TerminalRead> {
-        Some(forge::session::terminals::TerminalRead {
-            text: String::new(),
-            next: 0,
-            lost: false,
-            running: true,
-            exit: None,
-        })
-    }
-    fn write(&self, _: u32, text: &str) -> Result<(), String> {
-        self.0.lock().unwrap().push(text.to_owned());
-        Ok(())
-    }
 }
 
 #[tokio::test]
-async fn a_line_typed_in_the_pane_arrives_at_the_terminal() {
+async fn a_pasted_line_break_stays_in_the_prompt_and_does_not_start_a_task() {
     let home = tempfile::tempdir().unwrap();
-    let sessions = sessions_dir(home.path());
-    waiting_session(&sessions, "s1");
-    let (server, _approver) = serve(&sessions, "s1", CancellationToken::new()).unwrap();
-    let records = std::sync::Arc::new(Records::default());
-    server.offer_terminals(records.clone());
-
     let mut tty = Tty::forge(home.path(), &[], &["tui"]);
-    tty.wait_for("build").await;
-    tty.send(b"\r");
-    // The strip shows once the session has listed its terminals.
-    tty.wait_for("pty").await;
-    // F3 as a terminal sends it: ESC O R. Then a line, where y, n and q are
-    // only letters.
-    tty.send(b"\x1bOR");
-    tty.send(b"yes q\r");
-
-    for _ in 0..200 {
-        if !records.0.lock().unwrap().is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert_eq!(*records.0.lock().unwrap(), ["yes q\n"]);
-
-    // Esc stops typing (apart from the next key, or it reads as Alt+key), then
-    // `q` goes back and a second `q` leaves.
-    tty.send(b"\x1b");
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    tty.send(b"q");
-    tty.send(b"q");
+    tty.wait_for("agent").await;
+    // The real check that forge asked the terminal to mark pastes: the escape
+    // that turns it on (the markers below parse either way).
+    assert!(
+        tty.screen().contains("\x1b[?2004h"),
+        "bracketed paste not enabled"
+    );
+    // A paste as a terminal sends it: wrapped in the bracketed-paste markers,
+    // which forge asks for. Without them the \r would be an Enter keypress.
+    tty.send(b"\x1b[200~first\r\nsecond\x1b[201~");
+    tty.wait_for("2 lines").await;
+    // Still the start screen, still asking, nothing started.
+    let screen = tty.screen();
+    assert!(screen.contains("what should the agent do?"), "{screen}");
+    // Twice: the first Ctrl-C only warns.
+    tty.send(&[0x03]);
+    tty.send(&[0x03]);
     assert_eq!(tty.exit_code().await, 0);
+    // And off again on the way out, so the shell is not left in that mode.
+    assert!(tty.screen().contains("\x1b[?2004l"));
+}
+
+/// A task of about 100,000 words, pasted whole: past the old 8,000-character
+/// cap, past the socket's old 64 KiB, and past what one command-line argument
+/// can hold. It must reach the model unchanged.
+#[tokio::test]
+async fn a_pasted_task_of_a_hundred_thousand_words_reaches_the_agent_whole() {
+    let home = tempfile::tempdir().unwrap();
+    let body = json!({"choices": [{"finish_reason": "stop", "message": {
+        "role": "assistant", "content": "pineapple done"}}]});
+    let mock = support::serve(vec![(200, body.to_string())]).await;
+    let long = "alpha beta gamma delta\n".repeat(25_000);
+    assert!(long.split_whitespace().count() >= 100_000);
+
+    let mut tty = Tty::forge(
+        home.path(),
+        &[
+            ("FORGE_BASE_URL", mock.url.as_str()),
+            ("MODEL_API_KEY", "k"),
+        ],
+        &["tui"],
+    );
+    tty.wait_for("agent").await;
+    let mut paste = b"\x1b[200~".to_vec();
+    paste.extend(long.replace('\n', "\r").as_bytes());
+    paste.extend(b"\x1b[201~");
+    tty.send(&paste);
+    tty.wait_for("25001").await; // the header line counts the lines pasted
+    tty.send(b"\r");
+    tty.wait_for("pineapple").await;
+
+    let sessions = home.path().join(".forge-agent/sessions");
+    let log = std::fs::read_dir(&sessions)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "jsonl"))
+        .expect("a session log");
+    let first = std::fs::read_to_string(log).unwrap();
+    let start: serde_json::Value = first
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|e| e["type"] == "run.start")
+        .unwrap();
+    // Trimmed at the ends, as a typed task is; nothing in the middle is lost.
+    assert_eq!(start["input"].as_str().unwrap(), long.trim());
+    // Twice: the first Ctrl-C only warns.
+    tty.send(&[0x03]);
+    tty.send(&[0x03]);
+    assert_eq!(tty.exit_code().await, 0);
+}
+
+#[tokio::test]
+async fn bare_forge_opens_the_screen_and_ctrl_c_leaves() {
+    let home = tempfile::tempdir().unwrap();
+    // No `tui`, no prompt: the full-screen interface, not the line chat.
+    let mut tty = Tty::forge(home.path(), &[("MODEL_API_KEY", "k")], &[]);
+    tty.wait_for("forge").await;
+    let screen = tty.screen();
+    assert!(!screen.contains("chat: /help"), "the line chat started: {screen}");
+    tty.send(&[0x03]);
+    tty.send(&[0x03]);
+    assert_eq!(tty.exit_code().await, 0);
+}
+
+#[test]
+fn bare_forge_into_a_pipe_refuses_with_a_usage_error() {
+    let home = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_forge"))
+        .env("HOME", home.path())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("not a terminal"), "{err}");
+}
+
+#[tokio::test]
+async fn a_first_run_offers_the_workflow_plugin_once_and_installs_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let mut tty = Tty::first_run(home.path(), &[("MODEL_API_KEY", "k")], &[]);
+    tty.wait_for("workflow").await;
+    let screen = tty.screen();
+    assert!(screen.contains("asks"), "the offer says it asks once: {screen}");
+    // Esc skips it; the screen it was opened over is the start screen.
+    tty.send(&[0x1b]);
+    tty.send(&[0x1b]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!home.path().join(".forge-agent/plugins").exists(), "nothing was installed");
+    assert!(home.path().join(".forge-agent/offered-workflow").exists());
+    tty.send(&[0x03]);
+    tty.send(&[0x03]);
+    assert_eq!(tty.exit_code().await, 0);
+
+    // The second run is not asked.
+    let mut again = Tty::first_run(home.path(), &[("MODEL_API_KEY", "k")], &[]);
+    tty_waits_for_the_start_screen(&mut again).await;
+    assert!(!again.screen().contains("asks only once"), "{}", again.screen());
+    again.send(&[0x03]);
+    again.send(&[0x03]);
+    assert_eq!(again.exit_code().await, 0);
+}
+
+async fn tty_waits_for_the_start_screen(tty: &mut Tty) {
+    tty.wait_for("forge").await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
 }

@@ -156,6 +156,20 @@ pub fn describe(payload: &EventPayload) -> Vec<String> {
             vec!["context: summarized the earlier conversation".into()]
         }
         EventPayload::Error { message, .. } => vec![format!("error: {}", clean(message))],
+        EventPayload::SubagentStart {
+            session, profile, ..
+        } => {
+            vec![format!("sub-agent {}: {}", clean(profile), clean(session))]
+        }
+        EventPayload::ModeChange { from, to } => {
+            vec![format!("mode: {} to {}", clean(from), clean(to))]
+        }
+        EventPayload::SessionRename { name } => vec![format!("named: {}", clean(name))],
+        EventPayload::RunOpen { facts } => {
+            let mut lines = vec!["left open:".to_owned()];
+            lines.extend(facts.iter().map(|f| format!("  - {}", clean(f))));
+            lines
+        }
         EventPayload::RunEnd { reason } if *reason != StopReason::FinalResponse => {
             vec![format!("stopped: {reason:?}")]
         }
@@ -208,6 +222,19 @@ pub fn one_line(text: &str, max: usize) -> String {
     format!("{cut}…")
 }
 
+/// Text pasted into the prompt: keeps the line breaks (they are part of what
+/// was pasted), turns tabs into spaces, and drops what `one_line` drops: control
+/// characters and the ones that reorder or hide. A terminal sends `\r\n` or
+/// `\r` for a break, so those become `\n`.
+pub fn paste_text(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "    ")
+        .chars()
+        .filter(|c| (!c.is_control() || *c == '\n') && !reorders_or_hides(*c))
+        .collect()
+}
+
 /// The `forge ps` table. One unreadable log is a row saying so, not an error.
 pub fn session_table(sessions: &[Listed], now: SystemTime) -> String {
     if sessions.is_empty() {
@@ -223,7 +250,7 @@ pub fn session_table(sessions: &[Listed], now: SystemTime) -> String {
                     id,
                     s.state.label().into(),
                     age,
-                    one_line(s.prompt.as_deref().unwrap_or(""), 50),
+                    one_line(s.name.as_deref().unwrap_or(""), 50),
                     one_line(s.cwd.as_deref().unwrap_or(""), 200),
                 ],
                 Err(error) => [
@@ -237,7 +264,7 @@ pub fn session_table(sessions: &[Listed], now: SystemTime) -> String {
         })
         .collect();
 
-    let header = ["ID", "STATE", "AGE", "PROMPT", "CWD"].map(String::from);
+    let header = ["ID", "STATE", "AGE", "NAME", "CWD"].map(String::from);
     // The last column is not padded, so a long path cannot widen the others.
     let widths: [usize; 4] = std::array::from_fn(|i| {
         rows.iter()
@@ -261,9 +288,17 @@ pub fn session_table(sessions: &[Listed], now: SystemTime) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pasted_text_keeps_its_breaks_and_loses_what_could_rewrite_the_screen() {
+        assert_eq!(paste_text("a\r\nb\rc\nd"), "a\nb\nc\nd");
+        assert_eq!(paste_text("a\tb"), "a    b");
+        // An escape sequence and a direction override are dropped.
+        assert_eq!(paste_text("x\u{1b}[2Jy\u{202e}z"), "x[2Jyz");
+    }
+
     use std::time::{Duration, SystemTime};
 
-    use super::{Renderer, age, preview, session_table};
+    use super::{Renderer, age, paste_text, preview, session_table};
     use forge::agent::events::{Event, EventPayload};
     use forge::session::SessionError;
     use forge::session::list::Listed;
@@ -276,6 +311,7 @@ mod tests {
             modified: SystemTime::now(),
             summary: Ok(Summary {
                 state,
+                name: Some(prompt.into()),
                 cwd: Some(cwd.into()),
                 prompt: Some(prompt.into()),
                 model: None,
@@ -300,6 +336,7 @@ mod tests {
             EventPayload::Usage {
                 input_tokens: 1,
                 output_tokens: 1,
+                cache_read_tokens: None,
                 cost_usd: None,
             },
             EventPayload::AssistantMessage {

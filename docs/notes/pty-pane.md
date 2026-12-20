@@ -1,3 +1,12 @@
+> **Removed (December 2026).** The PTY tools (`pty_start`, `pty_write`, `pty_close`), the terminal strip in `forge tui`, the
+> control requests that listed, read and typed into terminals, the terminal logs, the built-in `terminals` skill and the
+> `vt100` dependency are all deleted. Why: nothing the agent needed required a person to type into the model's terminal,
+> and the multiplexer was about 4,000 lines (a screen emulator, a key-name table, a log writer, a poll loop in the TUI) for
+> that. Interactive programs now have no tool at all: the model has `bash` (one command, run to the end). `portable-pty`
+> stays as a dev-dependency only, because `tests/support/tty.rs` runs the real `forge tui` in a pseudo-terminal. This note
+> is kept as a record of what was weighed. The next step if interactive programs matter again is to start from what it
+> says about Codex and opencode, not from the deleted code (it is in git history before the removal commit).
+
 # Showing a session's terminals in `forge tui`
 
 The model can start terminals (`pty_start`, `pty_write`, `pty_close`; see `pty.md`). Today a person sees only what the

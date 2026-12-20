@@ -1,4 +1,5 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use forge::providers::catalog::{CATALOG, find};
@@ -6,6 +7,7 @@ use forge::providers::credentials::{Credentials, KeySource, Resolved, resolve_ke
 
 const KEY: &str = "sk-test-0123456789abcdef";
 
+#[cfg(unix)]
 fn mode(path: &std::path::Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
@@ -25,8 +27,11 @@ fn a_stored_key_comes_back_and_the_file_is_owner_only() {
 
     store.set("openai", KEY).unwrap();
     assert_eq!(store.get("openai").unwrap().unwrap().expose(), KEY);
-    assert_eq!(mode(&dir.join("credentials.json")), 0o600);
-    assert_eq!(mode(&dir), 0o700);
+    #[cfg(unix)]
+    {
+        assert_eq!(mode(&dir.join("credentials.json")), 0o600);
+        assert_eq!(mode(&dir), 0o700);
+    }
     // The temp file used to write it does not linger.
     let names: Vec<_> = fs::read_dir(&dir).unwrap().collect();
     assert_eq!(names.len(), 1, "{names:?}");
@@ -70,6 +75,7 @@ fn provider_ids_that_could_confuse_the_file_are_refused() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_file_other_users_can_read_is_not_trusted_and_the_fix_is_named() {
     let home = tempfile::tempdir().unwrap();
@@ -94,6 +100,7 @@ fn a_file_other_users_can_read_is_not_trusted_and_the_fix_is_named() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_damaged_file_is_an_error_that_does_not_quote_its_contents() {
     let home = tempfile::tempdir().unwrap();
@@ -112,6 +119,7 @@ fn a_damaged_file_is_an_error_that_does_not_quote_its_contents() {
     assert!(!error.contains(KEY), "{error}");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_file_from_a_newer_forge_is_refused_not_overwritten() {
     let home = tempfile::tempdir().unwrap();

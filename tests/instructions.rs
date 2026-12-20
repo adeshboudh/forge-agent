@@ -1,4 +1,5 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::sync::Arc;
 
@@ -32,6 +33,7 @@ fn loads_known_files_in_a_fixed_order() {
     assert!(order.is_sorted(), "{}", found.text);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_symlink_cannot_pull_in_a_secret_or_an_outside_file() {
     let dir = tempfile::tempdir().unwrap();

@@ -25,7 +25,7 @@ pub enum SessionState {
 ///
 /// NAIVE: a writer that opens during the probe is wrongly told the session is
 /// in use. The window is microseconds; a per-session socket replaces this.
-fn is_held(dir: &Path, id: &str) -> Result<bool, SessionError> {
+pub(super) fn is_held(dir: &Path, id: &str) -> Result<bool, SessionError> {
     let path = lock_path(dir, id);
     let file = match File::open(&path) {
         Ok(file) => file,
@@ -56,11 +56,14 @@ fn derive(events: &[Event], held: bool) -> SessionState {
         }
     }
     match ended {
-        Some(StopReason::FinalResponse) => SessionState::Completed,
+        // NAIVE: a worker waiting for its manager's answer is shown as done;
+        // a state of its own (paused) comes when something needs to tell them apart.
+        Some(StopReason::FinalResponse | StopReason::NeedsInput) => SessionState::Completed,
         Some(StopReason::Cancelled) => SessionState::Cancelled,
         Some(
             StopReason::MaxTurns
             | StopReason::MaxToolCalls
+            | StopReason::TimeLimit
             | StopReason::BudgetExhausted
             | StopReason::PolicyBlocked
             | StopReason::Error,
@@ -93,6 +96,9 @@ const RECENT: usize = 5;
 #[derive(Debug)]
 pub struct Summary {
     pub state: SessionState,
+    /// What the session is called: a rename if there is one, else the first
+    /// message of the first run (`session::name`).
+    pub name: Option<String>,
     pub cwd: Option<String>,
     pub prompt: Option<String>,
     pub model: Option<String>,
@@ -121,8 +127,13 @@ pub fn summarize(dir: &Path, id: &str) -> Result<Summary, SessionError> {
         } => Some((cwd.clone(), input.clone(), model.clone(), *context_window)),
         _ => None,
     });
+    let mut name = super::name::Name::default();
+    for event in &events {
+        name.see(&event.payload);
+    }
     Ok(Summary {
         state: derive(&events, held),
+        name: name.get().map(str::to_owned),
         cwd: latest.as_ref().map(|(cwd, ..)| cwd.clone()),
         prompt: latest.as_ref().map(|(_, input, ..)| input.clone()),
         model: latest.as_ref().map(|(_, _, model, _)| model.clone()),

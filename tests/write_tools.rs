@@ -1,4 +1,5 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::sync::Arc;
 
@@ -30,6 +31,8 @@ async fn call(tool: Arc<dyn Tool>, dir: &TempDir, args: Value, cancel: bool) -> 
         max_output_bytes: 20_000,
         call_id: "t".into(),
         artifacts_dir: None,
+        mode: forge::security::permissions::PermissionMode::Work,
+        write_lock: None,
     };
     match tool.prepare(args) {
         Ok(invocation) => invocation.execute(ctx).await,
@@ -42,6 +45,7 @@ async fn edit(dir: &TempDir, path: &str, old: &str, new: &str) -> ToolOutcome {
     call(Arc::new(EditFile), dir, args, false).await
 }
 
+#[cfg(unix)]
 async fn write(dir: &TempDir, path: &str, content: &str) -> ToolOutcome {
     let args = json!({"path": path, "content": content});
     call(Arc::new(WriteFile), dir, args, false).await
@@ -65,6 +69,22 @@ async fn edit_replaces_a_unique_match() {
     let outcome = edit(&dir, "a.txt", "three", "3").await;
     assert!(outcome.ok, "{:?}", outcome.error);
     assert_eq!(read(&dir, "a.txt"), "one\ntwo\ntwo\n3\n");
+}
+
+#[tokio::test]
+async fn an_edit_reports_where_it_landed_for_the_log() {
+    let dir = fixture();
+    let outcome = edit(&dir, "a.txt", "three", "3").await;
+    let site = &outcome.metadata.as_ref().unwrap()["site"];
+    assert_eq!(site["line"], 4);
+    assert_eq!(site["before"], json!(["one", "two", "two"]));
+    // Nothing below it, so the key is absent from the log, not an empty list.
+    let typed: forge::agent::events::EditSite = serde_json::from_value(site.clone()).unwrap();
+    assert!(typed.after.is_empty());
+    assert!(!serde_json::to_string(&typed).unwrap().contains("after"));
+    // A refused edit has no site.
+    let refused = edit(&dir, "a.txt", "nowhere", "x").await;
+    assert!(!refused.ok && refused.metadata.is_none());
 }
 
 #[tokio::test]
@@ -104,6 +124,7 @@ async fn edit_explains_a_line_ending_mismatch() {
     assert!(outcome.error.unwrap().contains("CRLF"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn write_creates_parents_and_replaces_keeping_permissions() {
     let dir = fixture();
@@ -126,6 +147,7 @@ async fn write_creates_parents_and_replaces_keeping_permissions() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn writes_cannot_reach_protected_places() {
     let dir = fixture();
@@ -138,6 +160,8 @@ async fn writes_cannot_reach_protected_places() {
         ".GIT/config",
         "hooks/pre-commit",
         ".forge-agent/config.json",
+        ".agents/skills/plan/SKILL.md",
+        ".AGENTS/Skills/new/SKILL.md",
         ".env",
         "../escape",
         "dangling",
@@ -146,8 +170,18 @@ async fn writes_cannot_reach_protected_places() {
         assert!(!outcome.ok, "{path} was written");
     }
     assert!(!dir.path().join(".git/hooks/pre-commit").exists());
+    assert!(!dir.path().join(".agents").exists());
     assert_eq!(read(&dir, ".env"), "KEY=1\n");
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+/// Only the skills folder is protected: `.agents/` also holds other tools' files.
+#[tokio::test]
+async fn the_rest_of_the_agents_folder_is_still_writable() {
+    let dir = fixture();
+    let outcome = write(&dir, ".agents/notes/x.md", "hello").await;
+    assert!(outcome.ok, "{outcome:?}");
+    assert_eq!(read(&dir, ".agents/notes/x.md"), "hello");
 }
 
 #[tokio::test]
@@ -157,4 +191,47 @@ async fn a_cancelled_call_changes_nothing() {
     let outcome = call(Arc::new(WriteFile), &dir, args, true).await;
     assert!(!outcome.ok);
     assert_eq!(read(&dir, "a.txt"), "one\ntwo\ntwo\nthree\n");
+}
+
+/// The whole path: the model asks for an edit, the tool runs, and the logged
+/// `tool.result` says where it landed. That is what the viewer reads.
+#[tokio::test]
+async fn the_logged_result_of_an_edit_says_where_it_landed() {
+    use forge::agent::events::EventPayload;
+    use forge::agent::runtime::{RunConfig, Runtime};
+    use forge::providers::fake::{FakeProvider, calls_tool, says};
+    use forge::security::permissions::PermissionMode;
+    use forge::session::{EventLog, MemoryLog};
+    use forge::tools::registry::ToolRegistry;
+
+    let dir = fixture();
+    let provider = Arc::new(FakeProvider::new(vec![
+        calls_tool(
+            "edit_file",
+            json!({"path": "a.txt", "old_text": "three", "new_text": "3"}),
+        ),
+        says("done"),
+    ]));
+    let mut registry = ToolRegistry::default();
+    registry.register(Arc::new(EditFile)).unwrap();
+    let mut config = RunConfig::new("fake-1", dir.path().into());
+    config.mode = PermissionMode::Full;
+    let runtime = Runtime::new(provider, Arc::new(registry), config);
+    let mut log = MemoryLog::default();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    runtime
+        .run("edit it", &mut log, tx, CancellationToken::new())
+        .await
+        .unwrap();
+    let site = log
+        .events()
+        .iter()
+        .find_map(|e| match &e.payload {
+            EventPayload::ToolResult { site, .. } => site.clone(),
+            _ => None,
+        })
+        .expect("the result carries a site");
+    assert_eq!(site.line, 4);
+    assert_eq!(site.before, ["one", "two", "two"]);
 }

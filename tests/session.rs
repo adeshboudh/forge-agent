@@ -37,6 +37,7 @@ fn started() -> EventPayload {
         provider: "fake".into(),
         model: "fake-1".into(),
         context_window: None,
+        mode: None,
     }
 }
 
@@ -166,6 +167,7 @@ fn session_ids_cannot_leave_the_directory() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn logs_are_private_to_the_user() {
     use std::os::unix::fs::PermissionsExt;

@@ -16,6 +16,8 @@ fn ctx(cancel: CancellationToken) -> ToolContext {
         max_output_bytes: 1024,
         call_id: "t".into(),
         artifacts_dir: None,
+        mode: forge::security::permissions::PermissionMode::Work,
+        write_lock: None,
     }
 }
 

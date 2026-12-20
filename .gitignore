@@ -2,6 +2,5 @@
 .env
 .env.*
 !.env.example
-.forge-agent/
 target/
 .idea/
