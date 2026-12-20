@@ -1,16 +1,5 @@
-<p align="center"><img src="docs/brand/lockup.svg" alt="forge" width="360"></p>
-
-<p align="center"><b>How it looks in a terminal</b></p>
-
-```text
-   ✦
- ██████▙   ███████╗ ██████╗ ██████╗  ██████╗ ███████╗
-  ▀██▛     ██╔════╝██╔═══██╗██╔══██╗██╔════╝ ██╔════╝
- ▗█████▙   █████╗  ██║   ██║██████╔╝██║  ███╗█████╗
-           ██╔══╝  ██║   ██║██╔══██╗██║   ██║██╔══╝
-           ██║     ╚██████╔╝██║  ██║╚██████╔╝███████╗
-           ╚═╝      ╚═════╝ ╚═╝  ╚═╝ ╚═════╝ ╚══════╝
-```
+<p align="center"><img src="assets/logo.svg" alt="forge: an anvil with a spark" width="96"></p>
+<h1 align="center">forge</h1>
 
 <p align="center"><b>A coding agent for your terminal, written in Rust.</b><br>
 It explores your code, edits it, runs commands and tests, and asks before anything that changes your machine.</p>
@@ -95,10 +84,9 @@ development build alone and says which command to use instead.
 ## Quick start
 
 ```bash
-forge                      # start a chat; the first time, type /connect
+forge                      # the full-screen interface; the first time, type /connect
 forge "read Cargo.toml and explain what this project does"
-forge                      # the full-screen view: type a task, watch the agent, answer its questions
-forge --plain              # the same, as a plain line chat
+forge --plain              # no prompt, on plain lines instead of the full screen
 ```
 
 `/connect` asks for a provider, a key (not shown) and a model. A key set in the provider's
@@ -106,8 +94,8 @@ environment variable is used in preference to a stored one.
 
 | Command | What it does |
 |---|---|
-| `forge [PROMPT]` | One run for a prompt, or a chat without one |
-| `forge` (or `forge tui`) | Type a task and watch the agent; `forge tui --session <id>` reopens one |
+| `forge [PROMPT]` | One run for a prompt. Without one, the full-screen interface (`--plain` for a line chat) |
+| `forge tui` | The same screen; `forge tui --session <id>` reopens one |
 | `forge ps` | List sessions and what each is doing |
 | `forge attach <id>` | Watch a running session and answer its approvals |
 | `forge cancel <id>` | Stop a running session |

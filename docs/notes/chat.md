@@ -1,6 +1,7 @@
 # The interactive chat
 
-`forge` with no prompt (or `forge --resume <id>` with none) starts it. ARCHITECTURE.md section 16 lists the
+`forge --plain` (or `forge --resume <id>` with no prompt) starts it. Plain `forge` with no prompt opens the full-screen
+interface since 2026-12-20 (`docs/notes/tui.md`); this line chat is what is left for scripts, small terminals and tests. ARCHITECTURE.md section 16 lists the
 "interactive REPL" and slash commands as CLI duties; this is that. The design below is ours, from common practice.
 I did not read how Codex CLI or pi structure theirs, so I make no claim about them.
 
