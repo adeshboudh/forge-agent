@@ -110,6 +110,10 @@ environment variable is used in preference to a stored one.
 
 ### Plugins
 
+The first time the screen opens, forge offers the `workflow` plugin (skills to clarify, plan, build and review). It
+reads the plugin first and copies nothing until you confirm, asks once, and never updates it for you. Skip it and
+install it later with the line below.
+
 A plugin is a folder of skills. One line installs one from GitHub:
 
 ```bash

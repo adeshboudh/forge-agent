@@ -321,3 +321,34 @@ fn bare_forge_into_a_pipe_refuses_with_a_usage_error() {
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(err.contains("not a terminal"), "{err}");
 }
+
+#[tokio::test]
+async fn a_first_run_offers_the_workflow_plugin_once_and_installs_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let mut tty = Tty::first_run(home.path(), &[("MODEL_API_KEY", "k")], &[]);
+    tty.wait_for("workflow").await;
+    let screen = tty.screen();
+    assert!(screen.contains("asks"), "the offer says it asks once: {screen}");
+    // Esc skips it; the screen it was opened over is the start screen.
+    tty.send(&[0x1b]);
+    tty.send(&[0x1b]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!home.path().join(".forge-agent/plugins").exists(), "nothing was installed");
+    assert!(home.path().join(".forge-agent/offered-workflow").exists());
+    tty.send(&[0x03]);
+    tty.send(&[0x03]);
+    assert_eq!(tty.exit_code().await, 0);
+
+    // The second run is not asked.
+    let mut again = Tty::first_run(home.path(), &[("MODEL_API_KEY", "k")], &[]);
+    tty_waits_for_the_start_screen(&mut again).await;
+    assert!(!again.screen().contains("asks only once"), "{}", again.screen());
+    again.send(&[0x03]);
+    again.send(&[0x03]);
+    assert_eq!(again.exit_code().await, 0);
+}
+
+async fn tty_waits_for_the_start_screen(tty: &mut Tty) {
+    tty.wait_for("forge").await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+}

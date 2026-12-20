@@ -58,6 +58,9 @@ pub struct Plugins {
     pending: Option<String>,
     mode: Mode,
     notice: Option<(String, Level)>,
+    /// Set when forge itself opened this screen to offer one plugin: the address
+    /// it filled in. The prompt explains why, while the text is still that address.
+    offer: Option<String>,
 }
 
 /// What the keys mean right now.
@@ -144,7 +147,18 @@ impl Plugins {
             pending: None,
             mode: Mode::List,
             notice: None,
+            offer: None,
         }
+    }
+
+    /// The screen as forge opens it for a first-run offer: the install prompt, with
+    /// `source` typed in. Enter looks at it (a clone, nothing copied), Enter again
+    /// copies, Esc skips. Nothing is installed by opening it.
+    pub fn offer(home: &Path, source: &str) -> Self {
+        let mut screen = Self::open(home);
+        screen.mode = Mode::Prompt(source.to_owned());
+        screen.offer = Some(source.to_owned());
+        screen
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Next {
@@ -566,6 +580,12 @@ impl Plugins {
                 lines.push(Line::raw(" Open a marketplace: a git address or a folder that holds"));
                 lines.push(Line::styled(
                     " .claude-plugin/marketplace.json. Type an https:// URL or a path (~ is your home).",
+                    dim,
+                ));
+            } else if self.offer.as_deref() == Some(text.as_str()) {
+                lines.push(Line::raw(" forge is made to work with the workflow plugin: skills to clarify, plan, build and review."));
+                lines.push(Line::styled(
+                    " Enter reads it first and shows what is in it; nothing is copied until you press Enter again. Esc skips. forge asks only once.",
                     dim,
                 ));
             } else {
@@ -1032,6 +1052,31 @@ mod tests {
         screen.on_key(press(KeyCode::Char('u')));
         screen.on_key(press(KeyCode::Char('u')));
         assert_eq!(screen.on_key(press(KeyCode::Esc)), Next::Close);
+    }
+
+    // The first-run offer: the install prompt with an address filled in.
+
+    #[test]
+    fn an_offer_opens_the_prompt_filled_in_says_why_and_installs_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let screen = Plugins::offer(home.path(), "https://example.org/o/workflow");
+        let shown = text(&screen);
+        assert!(shown.contains("https://example.org/o/workflow"), "{shown}");
+        assert!(shown.contains("workflow plugin") && shown.contains("nothing is copied"), "{shown}");
+        assert!(shown.contains("asks only once"), "{shown}");
+        assert!(!home.path().join(plugins::DIR).exists(), "opening it copied something");
+    }
+
+    #[test]
+    fn an_offer_goes_back_to_the_list_on_esc_and_the_reason_goes_once_the_text_changes() {
+        let home = tempfile::tempdir().unwrap();
+        let mut screen = Plugins::offer(home.path(), "https://example.org/o/workflow");
+        screen.on_key(press(KeyCode::Backspace));
+        assert!(!text(&screen).contains("asks only once"), "the explanation is for the address as offered");
+        let mut screen = Plugins::offer(home.path(), "https://example.org/o/workflow");
+        assert_eq!(screen.on_key(press(KeyCode::Esc)), Next::Stay);
+        let shown = text(&screen);
+        assert!(!shown.contains("asks only once") && !shown.contains("Type a path"), "{shown}");
     }
 
     // Install from a folder on this machine: `i`, type a path, Enter to look,

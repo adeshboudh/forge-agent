@@ -272,3 +272,17 @@ reviewer cannot edit, `clarify` says what it did not read). They are the plugin'
 Checked: all 16 pass against a local copy of the public repository at its latest commit. The harness tests that need
 a plugin (47 in `tests/plugins.rs`) build their own small ones and do not need the real one. Cost: a plain `cargo test`
 no longer notices a change to the plugin's wording; whoever edits the plugin runs the line above.
+
+### First-run offer (2026-12-20)
+
+The first time the screen opens (no prompt, no `--session`) with no `workflow` plugin installed, forge opens the `/plugins`
+install prompt with `https://github.com/adeshboudh/workflow` filled in (`App::offer_workflow`, `Plugins::offer`). It reuses the
+whole look-then-confirm path, so nothing is copied until the second Enter, and the preview shows the commit and the skills.
+Chosen over an installer step (`install.sh` running `forge plugin install`) because npm, Homebrew, Scoop, winget, AUR and Nix
+run no install scripts, and over document-only because a new user may never find it. It is asked once: the marker
+`~/.forge-agent/offered-workflow` is written before the screen opens, so a no, a failed clone or an Esc is not repeated; if the
+marker cannot be written there is no offer (it would repeat every start). NAIVE: no "ask again later", no record of which
+version was offered, and `forge plugin update` does not exist, so a new version is taken by removing and installing again.
+Evidence: 4 unit tests, a real-binary test in a pseudo-terminal (`tests/tui_cli.rs`: offered, nothing installed after Esc, not
+offered on the second run; the other pseudo-terminal tests start as a second run), and by hand against github.com with a
+throwaway HOME: Enter cloned it and showed "Install workflow? 6 skills, commit d4ba106" with nothing copied.
