@@ -88,11 +88,19 @@ whose risk is always `ExternalEffect`), `servers.rs` (start each server, collect
 that fails is a warning). `main.rs` registers the tools after the skills. Servers start one after
 another, at most 50 tools each, and a tool whose `inputSchema` is not an object schema is skipped.
 
+## Argument validation
+
+`RemoteTool::prepare` validates the model's arguments against the server's `inputSchema`
+(the `jsonschema` crate), so a bad call fails in our process with a message naming the field, not
+in the server. Reported errors are capped at 5 of 200 characters each, because a validator quotes
+the offending value. The schema comes from a server we do not trust, and the crate's defaults
+resolve `$ref`s by reading files and fetching URLs, so it is built with `default-features = false`;
+a schema with an external `$ref` makes the tool be skipped. A test uses a *valid* schema file as the
+target, so it fails if the file resolver is ever turned on (checked by turning it on once).
+This is the server's contract applied locally. It does not make the server's behavior safe.
+
 ## Not handled in the first version
 
-- **Argument validation against the server's `inputSchema`.** `prepare` only checks for a JSON
-  object; the server is trusted to reject the rest. That is weaker than the boundary the
-  architecture asks for. Needs a JSON Schema validator.
 - Tool results are not marked as untrusted text before the model sees them.
 - Sub-agents do not get MCP tools (their registry is built separately in `tools/subagent.rs`).
 

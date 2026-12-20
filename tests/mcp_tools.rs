@@ -81,6 +81,14 @@ async fn a_remote_tool_goes_through_the_same_boundary_as_bash() {
         &call("mcp__sh__echo", json!("hi")),
     );
     assert!(refused.is_err());
+    // 1b. Arguments the server's own schema forbids stop here too.
+    let wrong = check(
+        &registry,
+        PermissionMode::Work,
+        &call("mcp__sh__echo", json!({"q": 5})),
+    );
+    let message = wrong.err().unwrap().error.unwrap();
+    assert!(message.contains("/q"), "{message}");
     // 2. A name the model made up is a failed result it can learn from.
     assert!(
         check(

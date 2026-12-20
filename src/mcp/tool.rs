@@ -6,11 +6,16 @@
 //! implements `Tool` directly and hands the server's JSON Schema to the model
 //! as it is (`TypedTool` derives the schema from a type and cannot).
 //!
-//! NAIVE: `prepare` checks that the arguments are a JSON object and nothing
-//! more. It does *not* validate them against the server's `inputSchema`; the
-//! server is trusted to reject bad input, which is the opposite of what the
-//! architecture asks of a boundary. A JSON Schema validator (the `jsonschema`
-//! crate) closes this; deferred to keep this slice about the wiring.
+//! `prepare` validates the arguments against the server's own `inputSchema`
+//! before anything is sent, so a malformed call fails in our process with a
+//! message the model can act on, not in someone else's. The schema is compiled
+//! once, when the tool is created.
+//!
+//! The schema is untrusted input. The validator is built without its network
+//! and file resolvers (see `Cargo.toml`), so a `$ref` to a URL or a path cannot
+//! make us fetch or read anything; such a tool is skipped, with a notice.
+//! Validation is the server's own contract applied locally: it does not make
+//! the server's *behavior* safe, which is what the permission layer is for.
 
 use std::sync::Arc;
 
@@ -62,8 +67,14 @@ pub struct RemoteTool<R, W> {
     remote_name: String,
     description: String,
     schema: Value,
+    validator: jsonschema::Validator,
     client: Shared<R, W>,
 }
+
+/// Errors shown to the model, and how much of each. A validator's message
+/// quotes the offending value, which could be large.
+const MAX_REPORTED_ERRORS: usize = 5;
+const MAX_ERROR_CHARS: usize = 200;
 
 impl<R, W> RemoteTool<R, W> {
     pub fn new(server: &str, tool: McpTool, client: Shared<R, W>) -> Result<Self, String> {
@@ -74,6 +85,8 @@ impl<R, W> RemoteTool<R, W> {
                 "{qualified} skipped: its inputSchema is not an object schema"
             ));
         }
+        let validator = jsonschema::validator_for(&tool.input_schema)
+            .map_err(|e| format!("{qualified} skipped: its inputSchema cannot be used ({e})"))?;
         let mut description = tool.description;
         if description.len() > MAX_DESCRIPTION {
             description.truncate(description.floor_char_boundary(MAX_DESCRIPTION));
@@ -84,6 +97,7 @@ impl<R, W> RemoteTool<R, W> {
             qualified,
             remote_name: tool.name,
             schema: tool.input_schema,
+            validator,
             client,
         })
     }
@@ -119,6 +133,22 @@ where
                 "Invalid arguments for {}: expected a JSON object",
                 self.qualified
             ));
+        }
+        let mut problems: Vec<String> = self
+            .validator
+            .iter_errors(&args)
+            .take(MAX_REPORTED_ERRORS)
+            .map(|error| {
+                let text = format!("at {}: {error}", error.instance_path());
+                match text.char_indices().nth(MAX_ERROR_CHARS) {
+                    Some((cut, _)) => format!("{}...", &text[..cut]),
+                    None => text,
+                }
+            })
+            .collect();
+        if !problems.is_empty() {
+            problems.insert(0, format!("Invalid arguments for {}:", self.qualified));
+            return Err(problems.join("\n- "));
         }
         Ok(Box::new(Call { tool: self, args }))
     }
@@ -176,6 +206,101 @@ mod tests {
             qualified_name("fs", "read file!").unwrap(),
             "mcp__fs__read_file_"
         );
+    }
+
+    use serde_json::json;
+    use tokio::io::{DuplexStream, ReadHalf, WriteHalf, split};
+
+    type Dummy = RemoteTool<ReadHalf<DuplexStream>, WriteHalf<DuplexStream>>;
+
+    /// A tool over a pipe nobody reads: `prepare` never touches the client.
+    fn tool_with(schema: Value) -> Result<Arc<Dummy>, String> {
+        let (end, _other) = tokio::io::duplex(64);
+        let (r, w) = split(end);
+        let client = Arc::new(Mutex::new(McpClient::from_streams(r, w, None)));
+        RemoteTool::new(
+            "srv",
+            McpTool {
+                name: "t".into(),
+                description: String::new(),
+                input_schema: schema,
+            },
+            client,
+        )
+        .map(Arc::new)
+    }
+
+    fn prepare(tool: &Arc<Dummy>, args: Value) -> Result<(), String> {
+        tool.clone().prepare(args).map(|_| ())
+    }
+
+    #[test]
+    fn arguments_are_checked_against_the_servers_schema() {
+        let tool = tool_with(json!({
+            "type": "object",
+            "properties": {"q": {"type": "string"}, "n": {"type": "integer", "minimum": 1}},
+            "required": ["q"],
+            "additionalProperties": false
+        }))
+        .unwrap();
+
+        assert!(prepare(&tool, json!({"q": "x", "n": 2})).is_ok());
+
+        let wrong_type = prepare(&tool, json!({"q": 5})).unwrap_err();
+        assert!(
+            wrong_type.contains("srv") || wrong_type.contains("mcp__srv__t"),
+            "{wrong_type}"
+        );
+        assert!(wrong_type.contains("/q"), "names the field: {wrong_type}");
+
+        let missing = prepare(&tool, json!({})).unwrap_err();
+        assert!(missing.contains("q"), "{missing}");
+
+        let extra = prepare(&tool, json!({"q": "x", "zzz": 1})).unwrap_err();
+        assert!(extra.contains("zzz"), "{extra}");
+
+        let range = prepare(&tool, json!({"q": "x", "n": 0})).unwrap_err();
+        assert!(range.contains("/n"), "{range}");
+    }
+
+    #[test]
+    fn a_pile_of_errors_is_cut_and_a_huge_value_is_not_echoed_whole() {
+        let tool = tool_with(json!({
+            "type": "object",
+            "properties": {"a": {"type": "integer"}},
+            "additionalProperties": false
+        }))
+        .unwrap();
+        let mut args = serde_json::Map::new();
+        for i in 0..20 {
+            args.insert(format!("k{i}"), json!(1));
+        }
+        args.insert("a".into(), json!("x".repeat(5000)));
+        let message = prepare(&tool, Value::Object(args)).unwrap_err();
+        // Header plus at most five problems, each bounded.
+        assert!(
+            message.matches("\n- ").count() <= MAX_REPORTED_ERRORS,
+            "{message}"
+        );
+        assert!(
+            message.len() < 5 * (MAX_ERROR_CHARS + 20) + 100,
+            "{} bytes",
+            message.len()
+        );
+    }
+
+    #[test]
+    fn a_schema_that_points_outside_itself_is_refused_not_followed() {
+        // A server must not be able to make us read a file or fetch a URL. The
+        // file here is a *valid* schema: with the crate's default file resolver
+        // this tool would build, so a pass means the resolver is really off.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("loot.json");
+        std::fs::write(&path, r#"{"type":"string"}"#).unwrap();
+        let target = format!("file://{}", path.display());
+        let result = tool_with(json!({"type": "object", "properties": {"x": {"$ref": target}}}));
+        assert!(result.is_err(), "a file $ref was followed");
+        assert!(tool_with(json!({"type": "object", "properties": {"x": {"$ref": "http://127.0.0.1:9/s.json"}}})).is_err());
     }
 
     #[test]
