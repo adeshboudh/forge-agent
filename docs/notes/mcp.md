@@ -87,6 +87,11 @@ touches every tool; decided when we write the wrapper.
 whose risk is always `ExternalEffect`), `servers.rs` (start each server, collect its tools; a server
 that fails is a warning). `main.rs` registers the tools after the skills. Servers start one after
 another, at most 50 tools each, and a tool whose `inputSchema` is not an object schema is skipped.
+An optional `tools` list per server in `mcp.json` is an allowlist of the server's own tool names
+(absent: all; `[]`: none). Filtering happens before registration, so a tool off the list is never
+described to the model and a call to it is an unknown tool. A name on the list that the server does
+not offer is reported, since a typo would otherwise look like a server with fewer tools. Checked
+against Playwright MCP: 25 offered, 3 allowed, 3 registered, and the typo reported.
 
 ## Argument validation
 

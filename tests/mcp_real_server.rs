@@ -1,6 +1,7 @@
 //! Opt-in smoke test against a real MCP server. Ignored by default: it needs
 //! a program we do not ship. Set FORGE_MCP_SMOKE to a JSON object like
 //! `{"command":"node","args":["cli.js"],"url":"data:text/html,<h1>hi</h1>"}`
+//! (optionally with `"tools": ["browser_navigate", ...]` for an allowlist)
 //! and run `cargo test --test mcp_real_server -- --ignored --nocapture`.
 //! It prints what the server offered and what a call returned, so a person can
 //! see the real protocol traffic our fake servers only imitate.
@@ -47,6 +48,13 @@ async fn a_real_server_lists_validates_and_runs_a_tool() {
             .map(|a| a.as_str().unwrap().to_owned())
             .collect(),
         env: vec![],
+        tools: spec.get("tools").map(|t| {
+            t.as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n.as_str().unwrap().to_owned())
+                .collect()
+        }),
     };
     let started = servers::start(&[server]).await;
     println!(

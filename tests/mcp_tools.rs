@@ -140,3 +140,28 @@ async fn a_server_that_cannot_start_is_a_warning_not_an_error() {
         started.warnings
     );
 }
+
+#[tokio::test]
+async fn a_tool_outside_the_allowlist_is_not_registered_so_it_cannot_be_called() {
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(home.path().join(".forge-agent")).unwrap();
+    // The server offers `echo`; the person allows only a tool it does not have.
+    let file = json!({"mcpServers": {"sh": {"command": "sh", "args": ["-c", SERVER], "tools": ["other"]}}});
+    fs::write(home.path().join(config::FILE), file.to_string()).unwrap();
+
+    let started = servers::start(&config::load(home.path()).servers).await;
+    assert!(started.tools.is_empty());
+    assert!(
+        started.warnings.iter().any(|w| w.contains("\"other\"")),
+        "{:?}",
+        started.warnings
+    );
+    let registry = ToolRegistry::default();
+    let refused = check(
+        &registry,
+        PermissionMode::Full,
+        &call("mcp__sh__echo", json!({})),
+    );
+    let message = refused.err().unwrap().error.unwrap();
+    assert!(message.contains("Unknown tool"), "{message}");
+}

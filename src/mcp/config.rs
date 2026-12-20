@@ -15,6 +15,12 @@
 //! { "mcpServers": { "fs": { "command": "npx", "args": ["-y", "server"], "env": {"K": "v"} } } }
 //! ```
 //!
+//! `tools` is an optional allowlist of the server's own tool names. Absent
+//! means every tool the server offers; `[]` means none. A tool not on the list
+//! is never registered, so the model is not told it exists and a call to it is
+//! an unknown tool, not a refused one. The person writes this list; a server
+//! has no say in it.
+//!
 //! One bad entry is reported and skipped; it does not stop the others.
 
 use std::collections::BTreeMap;
@@ -39,10 +45,13 @@ pub struct ServerConfig {
     pub command: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// `None` is "all of them". Names are the server's, before our `mcp__` prefix.
+    pub tools: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
 struct Entry {
+    tools: Option<Vec<String>>,
     command: String,
     #[serde(default)]
     args: Vec<String>,
@@ -117,6 +126,7 @@ pub fn load(home: &Path) -> Loaded {
                     command: entry.command,
                     args: entry.args,
                     env: entry.env.into_iter().collect(),
+                    tools: entry.tools,
                 });
             }
             Ok(_) => out
@@ -161,6 +171,7 @@ mod tests {
                 command: "npx".into(),
                 args: vec!["-y".into(), "x".into()],
                 env: vec![("K".into(), "v".into())],
+                tools: None,
             }]
         );
     }
@@ -186,6 +197,28 @@ mod tests {
             "{:?}",
             loaded.warnings
         );
+    }
+
+    #[test]
+    fn a_tools_list_is_kept_and_an_empty_one_is_not_the_same_as_none() {
+        let home = home_with(
+            r#"{"mcpServers":{"a":{"command":"x","tools":["one","two"]},"b":{"command":"x","tools":[]},"c":{"command":"x"}}}"#,
+        );
+        let loaded = load(home.path());
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        let tools: Vec<_> = loaded.servers.iter().map(|s| s.tools.clone()).collect();
+        assert_eq!(
+            tools,
+            [Some(vec!["one".into(), "two".into()]), Some(vec![]), None]
+        );
+    }
+
+    #[test]
+    fn a_tools_value_that_is_not_a_list_of_names_skips_that_server() {
+        let home = home_with(r#"{"mcpServers":{"a":{"command":"x","tools":"browser_click"}}}"#);
+        let loaded = load(home.path());
+        assert!(loaded.servers.is_empty());
+        assert_eq!(loaded.warnings.len(), 1);
     }
 
     #[test]

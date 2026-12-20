@@ -14,7 +14,7 @@ use std::sync::Arc;
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
 
-use super::client::McpClient;
+use super::client::{McpClient, McpTool};
 use super::config::ServerConfig;
 use super::tool::RemoteTool;
 use crate::tools::tool::Tool;
@@ -47,6 +47,33 @@ pub async fn start(servers: &[ServerConfig]) -> Started {
     started
 }
 
+/// Apply the person's allowlist. Runs before anything is registered, so a tool
+/// that is not allowed never reaches the model or the registry. A name on the
+/// list that the server does not offer is said aloud: a typo would otherwise
+/// look like a server with fewer tools.
+fn select_tools(
+    server: &str,
+    listed: Vec<McpTool>,
+    allow: Option<&[String]>,
+) -> (Vec<McpTool>, Vec<String>) {
+    let Some(allow) = allow else {
+        return (listed, Vec::new());
+    };
+    let mut notes = Vec::new();
+    for wanted in allow {
+        if !listed.iter().any(|t| &t.name == wanted) {
+            notes.push(format!(
+                "mcp server \"{server}\": the tools list names \"{wanted}\", which the server does not offer"
+            ));
+        }
+    }
+    let kept: Vec<McpTool> = listed
+        .into_iter()
+        .filter(|t| allow.contains(&t.name))
+        .collect();
+    (kept, notes)
+}
+
 async fn connect(server: &ServerConfig) -> Result<(Vec<Arc<dyn Tool>>, Vec<String>), String> {
     let mut client: McpClient<ChildStdout, ChildStdin> =
         McpClient::spawn(&server.command, &server.args, &server.env)
@@ -54,7 +81,7 @@ async fn connect(server: &ServerConfig) -> Result<(Vec<Arc<dyn Tool>>, Vec<Strin
     client.initialize().await.map_err(|e| e.to_string())?;
     let listed = client.list_tools().await.map_err(|e| e.to_string())?;
 
-    let mut notes = Vec::new();
+    let (listed, mut notes) = select_tools(&server.name, listed, server.tools.as_deref());
     if listed.len() > MAX_TOOLS_PER_SERVER {
         notes.push(format!(
             "mcp server \"{}\" has {} tools; only the first {MAX_TOOLS_PER_SERVER} are offered",
@@ -71,4 +98,48 @@ async fn connect(server: &ServerConfig) -> Result<(Vec<Arc<dyn Tool>>, Vec<Strin
         }
     }
     Ok((tools, notes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tool(name: &str) -> McpTool {
+        McpTool {
+            name: name.into(),
+            description: String::new(),
+            input_schema: json!({"type": "object"}),
+        }
+    }
+
+    fn names(tools: &[McpTool]) -> Vec<&str> {
+        tools.iter().map(|t| t.name.as_str()).collect()
+    }
+
+    #[test]
+    fn no_list_keeps_everything_and_says_nothing() {
+        let (kept, notes) = select_tools("s", vec![tool("a"), tool("b")], None);
+        assert_eq!(names(&kept), ["a", "b"]);
+        assert!(notes.is_empty());
+    }
+
+    #[test]
+    fn a_list_keeps_only_what_it_names_and_an_empty_list_keeps_nothing() {
+        let all = || vec![tool("a"), tool("b"), tool("c")];
+        let (kept, notes) = select_tools("s", all(), Some(&["c".into(), "a".into()]));
+        // The server's order stays, not the list's: the prompt prefix is cached.
+        assert_eq!(names(&kept), ["a", "c"]);
+        assert!(notes.is_empty());
+        let (kept, _) = select_tools("s", all(), Some(&[]));
+        assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn a_name_the_server_does_not_offer_is_reported() {
+        let (kept, notes) = select_tools("s", vec![tool("a")], Some(&["a".into(), "typo".into()]));
+        assert_eq!(names(&kept), ["a"]);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("typo"), "{notes:?}");
+    }
 }
