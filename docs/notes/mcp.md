@@ -206,3 +206,27 @@ saw), not the raw result.
 **Not done.** Other tools return untrusted text too (`read_file` on a downloaded file, `grep`,
 `bash` output) and are not framed. A flag on the tool result, applied where the context is built,
 would cover them and keep the stored output raw; it needs a change to the event and to `ToolOutcome`.
+
+## Per-tool risk (2026-12-21)
+
+**Problem.** Every MCP tool is `ExternalEffect`, so work mode asks before each `browser_snapshot` and
+plan mode refuses it, though a snapshot only reads. The spec says a server's `readOnlyHint` is
+untrusted, so the server cannot be the one to say.
+
+**What we do.** A per-server `readOnly` list in `~/.forge-agent/mcp.json`, written by the person:
+those tools register as `ReadOnly`. It only ever lowers a tool to read-only; there is no way to mark
+one more dangerous than the default. A name the server does not offer is reported (a typo would leave
+a tool silently asking). It is in the user file only, for the same reason as the rest of that file.
+Rejected: a risk value per tool (`"tools": {"x": {"risk": ...}}`), which would change `tools` from a
+list to a map and add levels nobody asked for; and using the server's hint.
+
+**What "read-only" does and does not mean.** `ReadOnly` is allowed in every mode, including plan, and
+the dispatcher may abandon it mid-run on cancel. Vouching is a claim about *effects on the world*, not
+about *inputs*. `browser_snapshot` reads the page: fine. `browser_navigate` also only "reads", but it
+makes a request to a URL the model chose, and a page that injects instructions can have the model put
+data in that URL. So do not vouch for a tool that takes a URL or a path from the model.
+
+**Known gap.** The dispatcher races a read-only tool against cancellation and drops it when the token
+fires. Our client sends `notifications/cancelled` from inside the call, so in a close race the drop can
+land before that notification is written and the server keeps working on an abandoned request. The
+next request is unaffected (a late response is skipped by id).

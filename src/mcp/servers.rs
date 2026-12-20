@@ -63,6 +63,21 @@ fn explain(error: String, stderr: Vec<String>) -> String {
     format!("{error}. The server said on stderr: {said}")
 }
 
+/// Names a person's list mentions that the server does not offer. A typo would
+/// otherwise look like a server with fewer tools, or a tool that quietly keeps
+/// asking for approval.
+fn missing_names(server: &str, field: &str, listed: &[McpTool], names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|wanted| !listed.iter().any(|t| &t.name == *wanted))
+        .map(|wanted| {
+            format!(
+                "mcp server \"{server}\": {field} names \"{wanted}\", which the server does not offer"
+            )
+        })
+        .collect()
+}
+
 /// Apply the person's allowlist. Runs before anything is registered, so a tool
 /// that is not allowed never reaches the model or the registry. A name on the
 /// list that the server does not offer is said aloud: a typo would otherwise
@@ -75,14 +90,7 @@ fn select_tools(
     let Some(allow) = allow else {
         return (listed, Vec::new());
     };
-    let mut notes = Vec::new();
-    for wanted in allow {
-        if !listed.iter().any(|t| &t.name == wanted) {
-            notes.push(format!(
-                "mcp server \"{server}\": the tools list names \"{wanted}\", which the server does not offer"
-            ));
-        }
-    }
+    let notes = missing_names(server, "tools", &listed, allow);
     let kept: Vec<McpTool> = listed
         .into_iter()
         .filter(|t| allow.contains(&t.name))
@@ -106,7 +114,9 @@ async fn connect(server: &ServerConfig) -> Result<(Vec<Arc<dyn Tool>>, Vec<Strin
         Err(error) => return Err(explain(error.to_string(), client.stderr_tail().await)),
     };
 
-    let (listed, mut notes) = select_tools(&server.name, listed, server.tools.as_deref());
+    let mut notes = missing_names(&server.name, "readOnly", &listed, &server.read_only);
+    let (listed, more) = select_tools(&server.name, listed, server.tools.as_deref());
+    notes.extend(more);
     if listed.len() > MAX_TOOLS_PER_SERVER {
         notes.push(format!(
             "mcp server \"{}\" has {} tools; only the first {MAX_TOOLS_PER_SERVER} are offered",
@@ -117,7 +127,8 @@ async fn connect(server: &ServerConfig) -> Result<(Vec<Arc<dyn Tool>>, Vec<Strin
     let shared = Arc::new(Mutex::new(client));
     let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
     for tool in listed.into_iter().take(MAX_TOOLS_PER_SERVER) {
-        match RemoteTool::new(&server.name, tool, shared.clone()) {
+        let read_only = server.read_only.contains(&tool.name);
+        match RemoteTool::new(&server.name, tool, shared.clone(), read_only) {
             Ok(tool) => tools.push(Arc::new(tool)),
             Err(note) => notes.push(format!("mcp server \"{}\": {note}", server.name)),
         }

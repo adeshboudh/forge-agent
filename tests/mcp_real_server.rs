@@ -49,6 +49,7 @@ async fn a_real_server_lists_validates_and_runs_a_tool() {
             .map(|a| a.as_str().unwrap().to_owned())
             .collect(),
         env: vec![],
+        read_only: vec![],
         tools: spec.get("tools").map(|t| {
             t.as_array()
                 .unwrap()

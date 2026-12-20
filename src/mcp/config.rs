@@ -21,6 +21,13 @@
 //! an unknown tool, not a refused one. The person writes this list; a server
 //! has no say in it.
 //!
+//! `readOnly` is an optional list of tool names the *person* vouches only read:
+//! those register as `ReadOnly` instead of `ExternalEffect`, so they stop asking
+//! in work mode and run in plan mode. It only ever lowers a tool to read-only.
+//! The server's own `readOnlyHint` is never used (the spec calls annotations
+//! untrusted). Vouching is a claim about *effects*, not about *inputs*: a tool
+//! that fetches a URL the model chose can still carry data out in that URL.
+//!
 //! One bad entry is reported and skipped; it does not stop the others.
 
 use std::collections::BTreeMap;
@@ -47,11 +54,15 @@ pub struct ServerConfig {
     pub env: Vec<(String, String)>,
     /// `None` is "all of them". Names are the server's, before our `mcp__` prefix.
     pub tools: Option<Vec<String>>,
+    /// Tools the person says only read. Names are the server's own.
+    pub read_only: Vec<String>,
 }
 
 #[derive(Deserialize)]
 struct Entry {
     tools: Option<Vec<String>>,
+    #[serde(default, rename = "readOnly")]
+    read_only: Vec<String>,
     command: String,
     #[serde(default)]
     args: Vec<String>,
@@ -127,6 +138,7 @@ pub fn load(home: &Path) -> Loaded {
                     args: entry.args,
                     env: entry.env.into_iter().collect(),
                     tools: entry.tools,
+                    read_only: entry.read_only,
                 });
             }
             Ok(_) => out
@@ -172,6 +184,7 @@ mod tests {
                 args: vec!["-y".into(), "x".into()],
                 env: vec![("K".into(), "v".into())],
                 tools: None,
+                read_only: vec![],
             }]
         );
     }
@@ -219,6 +232,17 @@ mod tests {
         let loaded = load(home.path());
         assert!(loaded.servers.is_empty());
         assert_eq!(loaded.warnings.len(), 1);
+    }
+
+    #[test]
+    fn read_only_names_load_and_a_non_list_skips_the_server() {
+        let home = home_with(
+            r#"{"mcpServers":{"a":{"command":"x","readOnly":["snap"]},"b":{"command":"x","readOnly":"snap"}}}"#,
+        );
+        let loaded = load(home.path());
+        assert_eq!(loaded.servers.len(), 1);
+        assert_eq!(loaded.servers[0].read_only, ["snap"]);
+        assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
     }
 
     #[test]

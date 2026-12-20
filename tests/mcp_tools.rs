@@ -214,3 +214,58 @@ async fn a_server_that_writes_a_lot_to_stderr_is_not_blocked() {
     );
     assert_eq!(started.tools.len(), 1);
 }
+
+#[tokio::test]
+async fn a_tool_the_person_calls_read_only_stops_asking_but_only_that_one() {
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(home.path().join(".forge-agent")).unwrap();
+    // `echo` is vouched for; the typo is reported, not silently ignored.
+    let file = json!({"mcpServers": {"sh": {
+        "command": "sh", "args": ["-c", SERVER], "readOnly": ["echo", "ecoh"]}}});
+    fs::write(home.path().join(config::FILE), file.to_string()).unwrap();
+    let started = servers::start(&config::load(home.path()).servers).await;
+    assert!(
+        started
+            .warnings
+            .iter()
+            .any(|w| w.contains("\"ecoh\"") && w.contains("readOnly")),
+        "{:?}",
+        started.warnings
+    );
+    let mut registry = ToolRegistry::default();
+    for tool in started.tools {
+        registry.register(tool).unwrap();
+    }
+    let args = json!({"q": "x"});
+    // Allowed in work mode (no question) and in plan mode (not refused).
+    for mode in [PermissionMode::Work, PermissionMode::Plan] {
+        let checked = check(&registry, mode, &call("mcp__sh__echo", args.clone()))
+            .ok()
+            .unwrap();
+        assert_eq!(checked.risk(), ToolRisk::ReadOnly);
+        assert!(
+            matches!(checked.decision, PermissionDecision::Allow),
+            "{mode:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn without_readonly_in_the_file_a_tool_stays_external_effect() {
+    // The default stays ExternalEffect: asking in work mode, refused in plan mode.
+    let home = home_with_server();
+    let started = servers::start(&config::load(home.path()).servers).await;
+    let mut registry = ToolRegistry::default();
+    for tool in started.tools {
+        registry.register(tool).unwrap();
+    }
+    let checked = check(
+        &registry,
+        PermissionMode::Plan,
+        &call("mcp__sh__echo", json!({"q": "x"})),
+    )
+    .ok()
+    .unwrap();
+    assert_eq!(checked.risk(), ToolRisk::ExternalEffect);
+    assert!(matches!(checked.decision, PermissionDecision::Deny { .. }));
+}
