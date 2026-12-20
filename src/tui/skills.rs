@@ -8,8 +8,12 @@
 //! copied, Enter again copies. Nothing is copied before that last Enter, and
 //! nothing in a skill folder is run.
 //!
-//! NAIVE: install only. `forge skill remove` has no key here yet, a skill is
-//! picked from one source at a time, and there is no marketplace (skills.sh's
+//! `u` removes the highlighted skill, as two presses in a row on the same row
+//! (any other key cancels): a guard against a slip, not against a person who
+//! means it, since there is no trash. What may be deleted is decided by
+//! `skill_cli::removal`, the same check `forge skill remove` uses.
+//!
+//! NAIVE: a skill is picked from one source at a time, and there is no marketplace (skills.sh's
 //! catalogue is a website, not a file we can read). The path is typed; a
 //! terminal's own paste arrives as keys, which works.
 
@@ -46,6 +50,9 @@ pub struct Skills {
     protocols: &'static [&'static str],
     rows: Vec<Installed>,
     sel: usize,
+    /// The skill `u` was pressed on once (name, global). Any other key drops
+    /// it, so deleting takes two presses in a row on the same row.
+    pending: Option<(String, bool)>,
     mode: Mode,
     notice: Option<(String, Level)>,
 }
@@ -103,6 +110,7 @@ impl Skills {
             protocols,
             rows: skill_cli::installed(home, cwd),
             sel: 0,
+            pending: None,
             mode: Mode::List,
             notice: None,
         }
@@ -127,16 +135,55 @@ impl Skills {
     }
 
     fn on_list_key(&mut self, key: KeyEvent) -> Next {
-        self.notice = None;
+        let pending = self.pending.take();
+        // A notice is about the skill it was made on; moving on drops it.
+        if key.code != KeyCode::Char('u') {
+            self.notice = None;
+        }
         match key.code {
             KeyCode::Esc => return Next::Close,
             KeyCode::Char('i') => self.mode = Mode::Prompt(String::new()),
             _ if self.rows.is_empty() => {}
+            KeyCode::Char('u') => self.remove(pending),
             KeyCode::Up => self.sel = (self.sel + self.rows.len() - 1) % self.rows.len(),
             KeyCode::Down => self.sel = (self.sel + 1) % self.rows.len(),
             _ => {}
         }
         Next::Stay
+    }
+
+    /// First press asks, second (on the same skill, nothing in between) deletes.
+    fn remove(&mut self, pending: Option<(String, bool)>) {
+        let row = &self.rows[self.sel];
+        let (name, global) = (row.name.clone(), row.scope == "global");
+        let target = match skill_cli::removal(&self.home, &self.cwd, &name, global) {
+            Ok(t) => t,
+            Err(why) => {
+                self.notice = Some((why, Level::Bad));
+                return;
+            }
+        };
+        if pending.as_ref() != Some(&(name.clone(), global)) {
+            self.notice = Some((
+                format!(
+                    "Delete {name}? It cannot be undone.\n{} folder {}\nPress u again to delete it. Any other key cancels.",
+                    row.scope,
+                    tail(&target.path.display().to_string(), 70)
+                ),
+                Level::Bad,
+            ));
+            self.pending = Some((name, global));
+            return;
+        }
+        self.notice = Some(match skill_cli::delete(&target) {
+            Ok(()) => (
+                format!("Removed {name}. A session already running may still list it."),
+                Level::Good,
+            ),
+            Err(why) => (why, Level::Bad),
+        });
+        self.rows = skill_cli::installed(&self.home, &self.cwd);
+        self.sel = self.sel.min(self.rows.len().saturating_sub(1));
     }
 
     fn on_prompt_key(&mut self, key: KeyEvent) {
@@ -472,7 +519,7 @@ impl Skills {
                         style,
                     ));
                 }
-                "↑↓ · i install · Esc"
+                "↑↓ · u remove · i install · Esc"
             }
         };
         if let Some((text, level)) = &self.notice {
@@ -487,6 +534,16 @@ impl Skills {
         }
         (format!(" skills · {keys} "), lines, selected)
     }
+}
+
+/// The end of a path, which is the part that tells folders apart.
+fn tail(path: &str, max: usize) -> String {
+    let n = path.chars().count();
+    if n <= max {
+        return path.to_owned();
+    }
+    let end: String = path.chars().skip(n - (max - 1)).collect();
+    format!("…{end}")
 }
 
 fn count(n: usize) -> String {
@@ -584,6 +641,84 @@ mod tests {
         let shown = text(&Skills::open(home.path(), cwd.path()));
         assert!(shown.contains("alpha") && shown.contains("project") && shown.contains("does alpha"), "{shown}");
         assert!(shown.contains("gamma") && shown.contains("global"), "{shown}");
+    }
+
+    fn list_with(names: &[&str]) -> (tempfile::TempDir, tempfile::TempDir, Skills) {
+        let (home, cwd) = dirs();
+        for n in names {
+            skill_at(&cwd.path().join(".agents/skills").join(n), "d");
+        }
+        let s = Skills::open(home.path(), cwd.path());
+        (home, cwd, s)
+    }
+
+    #[test]
+    fn u_asks_first_and_a_second_u_deletes_only_that_folder() {
+        let (home, cwd, mut s) = list_with(&["a", "b"]);
+        skill_at(&home.path().join(".agents/skills/a"), "global a");
+        s.on_key(press(KeyCode::Char('u')));
+        let shown = text(&s);
+        assert!(shown.contains("cannot be undone") && shown.contains("Press u again"), "{shown}");
+        assert_eq!(installed(cwd.path()), ["a", "b"], "the first press deletes nothing");
+        s.on_key(press(KeyCode::Char('u')));
+        assert_eq!(installed(cwd.path()), ["b"]);
+        assert_eq!(installed(home.path()), ["a"], "the global one of the same name is another skill");
+        let shown = text(&s);
+        assert!(shown.contains("Removed a") && shown.contains("global"), "{shown}");
+    }
+
+    #[test]
+    fn any_other_key_between_the_two_presses_cancels_it() {
+        let (_home, cwd, mut s) = list_with(&["a", "b"]);
+        for between in [KeyCode::Down, KeyCode::Up, KeyCode::Char('x'), KeyCode::Enter] {
+            s.on_key(press(KeyCode::Char('u')));
+            s.on_key(press(between));
+            s.on_key(press(KeyCode::Char('u')));
+            assert_eq!(installed(cwd.path()), ["a", "b"], "{between:?}");
+            s.on_key(press(KeyCode::Esc));
+            s = Skills::open(_home.path(), cwd.path());
+        }
+        // The same two presses on another row do not carry over.
+        s.on_key(press(KeyCode::Char('u')));
+        s.on_key(press(KeyCode::Down));
+        s.on_key(press(KeyCode::Char('u')));
+        assert_eq!(installed(cwd.path()), ["a", "b"]);
+    }
+
+    #[test]
+    fn removing_the_last_skill_leaves_the_empty_screen_and_u_does_nothing_there() {
+        let (_home, cwd, mut s) = list_with(&["solo"]);
+        s.on_key(press(KeyCode::Char('u')));
+        s.on_key(press(KeyCode::Char('u')));
+        assert!(installed(cwd.path()).is_empty());
+        assert!(text(&s).contains("Press i"), "{}", text(&s));
+        s.on_key(press(KeyCode::Char('u')));
+        s.on_key(press(KeyCode::Char('u')));
+        assert_eq!(s.on_key(press(KeyCode::Esc)), Next::Close);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_standing_in_for_a_skill_is_refused_and_what_it_points_at_is_safe() {
+        let (home, cwd) = dirs();
+        let outside = cwd.path().join("outside");
+        skill_at(&outside, "elsewhere");
+        fs::create_dir_all(cwd.path().join(".agents/skills")).unwrap();
+        std::os::unix::fs::symlink(&outside, cwd.path().join(".agents/skills/linked")).unwrap();
+        let mut s = Skills::open(home.path(), cwd.path());
+        s.on_key(press(KeyCode::Char('u')));
+        s.on_key(press(KeyCode::Char('u')));
+        assert!(text(&s).contains("a link"), "{}", text(&s));
+        assert!(outside.join("SKILL.md").is_file() && cwd.path().join(".agents/skills/linked").exists());
+    }
+
+    #[test]
+    fn the_delete_question_fits_the_box() {
+        let (_home, _cwd, mut s) = list_with(&[&"a".repeat(64)]);
+        s.on_key(press(KeyCode::Char('u')));
+        for line in text(&s).lines() {
+            assert!(line.chars().count() <= 98, "{} cols: {line}", line.chars().count());
+        }
     }
 
     #[test]

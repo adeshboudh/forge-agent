@@ -538,41 +538,19 @@ pub fn remove(
         let _ = writeln!(err, "forge skill remove: {}", clean(why));
         code
     };
-    let (label, base) = if global { ("global", home) } else { ("project", cwd) };
-    let here = local(base);
-    let mut hits = here.iter().filter(|l| l.name == name);
-    let (Some(found), second) = (hits.next(), hits.next()) else {
-        let have: Vec<&str> = here.iter().map(|l| l.name.as_str()).collect();
-        let hint = if global { "" } else { " (add -g for the ones in your home folder)" };
-        return fail(
-            err,
-            1,
-            &format!("no {label} skill named {name}{hint} (installed: {})", if have.is_empty() { "none".into() } else { have.join(", ") }),
-        );
+    let target = match removal(home, cwd, name, global) {
+        Ok(t) => t,
+        Err(why) => return fail(err, 1, &why),
     };
-    if second.is_some() {
-        return fail(err, 1, &format!("{name} is in both .forge-agent/skills and .agents/skills; delete the folder you mean by hand"));
-    }
-    if found.link {
-        return fail(err, 1, &format!("{name} is a link to another folder; delete the link yourself ({})", found.path.display()));
-    }
     if !yes && !interactive {
         return fail(err, 2, "there is no terminal to ask on; add --yes to remove without asking");
-    }
-    // The folder's real parent must still be the skills folder we scanned.
-    let parent_ok = match (fs::canonicalize(&found.path), fs::canonicalize(base.join(found.dir))) {
-        (Ok(p), Ok(skills_dir)) => p.parent() == Some(skills_dir.as_path()),
-        _ => false,
-    };
-    if !parent_ok {
-        return fail(err, 1, &format!("{name} does not sit directly in {}; not removed", found.dir));
     }
     if !yes {
         let _ = writeln!(
             out,
             "Remove {} from {}? It deletes that folder and cannot be undone.",
             clean(name),
-            clean(&found.path.display().to_string())
+            clean(&target.path.display().to_string())
         );
         let _ = write!(out, "Remove {}? [y/N] ", clean(name));
         let _ = out.flush();
@@ -583,11 +561,55 @@ pub fn remove(
             return 1;
         }
     }
-    match fs::remove_dir_all(&found.path) {
+    match delete(&target) {
         Ok(()) => {
             let _ = writeln!(out, "Removed {}.", clean(name));
             0
         }
-        Err(e) => fail(err, 1, &format!("cannot remove {}: {e}", found.path.display())),
+        Err(why) => fail(err, 1, &why),
     }
+}
+
+/// A skill folder that may be deleted: the checks have passed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Removal {
+    pub path: PathBuf,
+}
+
+/// Decide whether `name` may be deleted, and which folder it is. Nothing is
+/// changed. The name must match one this module's scan returned (so no path can
+/// be typed); a link is refused; the folder must still sit directly in the
+/// skills folder that was scanned.
+pub fn removal(home: &Path, cwd: &Path, name: &str, global: bool) -> Result<Removal, String> {
+    let (label, base) = if global { ("global", home) } else { ("project", cwd) };
+    let here = local(base);
+    let mut hits = here.iter().filter(|l| l.name == name);
+    let (Some(found), second) = (hits.next(), hits.next()) else {
+        let have: Vec<&str> = here.iter().map(|l| l.name.as_str()).collect();
+        let hint = if global { "" } else { " (add -g for the ones in your home folder)" };
+        return Err(format!(
+            "no {label} skill named {name}{hint} (installed: {})",
+            if have.is_empty() { "none".into() } else { have.join(", ") }
+        ));
+    };
+    if second.is_some() {
+        return Err(format!("{name} is in both .forge-agent/skills and .agents/skills; delete the folder you mean by hand"));
+    }
+    if found.link {
+        return Err(format!("{name} is a link to another folder; delete the link yourself ({})", found.path.display()));
+    }
+    // The folder's real parent must still be the skills folder we scanned.
+    let parent_ok = match (fs::canonicalize(&found.path), fs::canonicalize(base.join(found.dir))) {
+        (Ok(p), Ok(skills_dir)) => p.parent() == Some(skills_dir.as_path()),
+        _ => false,
+    };
+    if !parent_ok {
+        return Err(format!("{name} does not sit directly in {}; not removed", found.dir));
+    }
+    Ok(Removal { path: found.path.clone() })
+}
+
+/// Delete what `removal` approved. `remove_dir_all` does not follow links inside.
+pub fn delete(r: &Removal) -> Result<(), String> {
+    fs::remove_dir_all(&r.path).map_err(|e| format!("cannot remove {}: {e}", r.path.display()))
 }

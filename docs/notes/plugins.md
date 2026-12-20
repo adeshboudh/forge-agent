@@ -237,6 +237,20 @@ have said so below.
 - Nothing is copied before the second Enter. Text from the repository goes through `render::one_line`.
 - Evidence: 14 screen tests and one app test (the `/skills` command opens it; `/skill` is still its own
   command). Break-it: the already-installed check, Esc while cloning, and `g` each failed a test when disabled.
-- NAIVE: install only. No `u` to remove (`forge skill remove` exists), no marketplace (skills.sh's catalogue
+- NAIVE: no marketplace (skills.sh's catalogue
   is a website, not a file we can read), one source at a time. Not run in a live terminal; the screen is
   tested through `view()` and keys, as `/plugins` is.
+
+### `u` on `/skills` (2026-12-20)
+
+- Two presses of `u` on the same row; any other key cancels (the `/plugins` rule). The first press shows
+  the folder and says it cannot be undone; the second deletes.
+- What may be deleted is decided by `skill_cli::removal` (the name must match the scan, a link is refused,
+  the folder must still sit directly in the scanned skills folder); `forge skill remove` now uses the same
+  function, so the key and the command cannot disagree. `delete` is `remove_dir_all`, which does not follow
+  links inside.
+- Found by a test: the first wording of the question was 187 columns wide with a long path; the path now has
+  its own line (its tail) and the box test covers a 64-character name.
+- Evidence: 5 new screen tests (two presses, cancel by any key, last skill, a link, width). Not done: no
+  break-it check on the two-press rule or the removal guards (see above for why), and not run in a live
+  terminal.
