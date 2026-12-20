@@ -161,7 +161,12 @@ started headless with the system Chromium (`--headless --isolated --executable-p
   `"a": "two"` was refused before it was sent: `at /a: "two" is not of type "integer"`.
 - Not run: the agent itself with a model. That needs an API key inside the sandbox, which is a
   choice for the person (`sbx secret`), not something to do on their behalf.
-- **A finding:** my first server crashed on start (the SDK renamed `FastMCP` to `MCPServer` in 2.x) and
-  forge reported only "MCP server closed the connection", because `McpClient::spawn` discards the
-  server's stderr. The reason was found by running the server by hand. Keeping the last few lines
-  of stderr and adding them to that warning is the fix, and it is the deferred item from `client.rs`.
+- **A finding, now fixed:** my first server crashed on start (the SDK renamed `FastMCP` to `MCPServer`
+  in 2.x) and forge reported only "MCP server closed the connection", because `McpClient::spawn`
+  discarded the server's stderr. The client now reads stderr all the time (a pipe nobody reads fills
+  up and blocks the server; a test writes 1 MB to it and still handshakes), keeps the last 8 lines
+  of at most 300 bytes each with control characters removed (it is untrusted text on its way to a
+  terminal), and a startup failure reads, for the same crash:
+  `MCP server closed the connection. The server said on stderr: Traceback ... | ModuleNotFoundError:
+  No module named 'mcp'`. Writing to a server that had already exited gave `Broken pipe` instead of
+  "closed" depending on timing; that is now the same error.

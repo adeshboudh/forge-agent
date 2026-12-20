@@ -10,16 +10,27 @@
 //! needs two calls at once (subagents, checkpoint 5).
 //!
 //! Also deferred: shutdown (the spec says close stdin, wait, SIGTERM,
-//! SIGKILL; we only `kill_on_drop`), reading the server's stderr, and
-//! answering server-initiated requests such as `ping`.
+//! SIGKILL; we only `kill_on_drop`) and answering server-initiated requests
+//! such as `ping`.
+//!
+//! stderr: a server may log there freely (spec, "Transports"). We read it all
+//! the time, because a pipe nobody reads fills up and blocks the server, and
+//! keep only the last few lines, so that a server that dies at startup can be
+//! explained (`stderr_tail`). It is untrusted text meant for a person's
+//! terminal, so control characters are removed before it is kept.
 
+use std::collections::VecDeque;
 use std::fmt;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, Lines,
+};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 /// The one protocol version we speak. If the server answers with another, the
@@ -34,6 +45,12 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// gets longer than the handshake and the listing. Codex also keeps these
 /// separate. 120s is our guess, not a number taken from a source.
 const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How much of a server's stderr we keep: the last lines, each cut short.
+const STDERR_LINES: usize = 8;
+const STDERR_LINE_BYTES: usize = 300;
+/// After a failure, how long to wait for the reader to reach the end of stderr.
+const STDERR_SETTLE: Duration = Duration::from_millis(300);
 
 /// Guards against a server that returns `nextCursor` forever.
 const MAX_LIST_PAGES: usize = 100;
@@ -113,6 +130,64 @@ struct ListResult {
     next_cursor: Option<String>,
 }
 
+/// The last lines a server wrote to stderr, filled by a task that reads it
+/// until the server exits.
+struct StderrTail {
+    lines: Arc<StdMutex<VecDeque<String>>>,
+    task: JoinHandle<()>,
+}
+
+impl StderrTail {
+    fn start(mut stderr: ChildStderr) -> Self {
+        let lines = Arc::new(StdMutex::new(VecDeque::new()));
+        let kept = lines.clone();
+        let task = tokio::spawn(async move {
+            let mut chunk = [0u8; 4096];
+            let mut line: Vec<u8> = Vec::new();
+            loop {
+                let n = match stderr.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                for &byte in &chunk[..n] {
+                    if byte == b'\n' {
+                        keep_line(&kept, std::mem::take(&mut line));
+                    } else if line.len() < STDERR_LINE_BYTES {
+                        // A line with no newline must not grow without bound.
+                        line.push(byte);
+                    }
+                }
+            }
+            keep_line(&kept, line);
+        });
+        Self { lines, task }
+    }
+}
+
+impl Drop for StderrTail {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Text from a program we do not trust, on its way to a terminal: an escape
+/// sequence in it could rewrite what the person sees. Controls are dropped.
+fn keep_line(lines: &StdMutex<VecDeque<String>>, raw: Vec<u8>) {
+    let clean: String = String::from_utf8_lossy(&raw)
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let clean = clean.trim();
+    if clean.is_empty() {
+        return;
+    }
+    let mut lines = lines.lock().unwrap_or_else(|e| e.into_inner());
+    if lines.len() == STDERR_LINES {
+        lines.pop_front();
+    }
+    lines.push_back(clean.to_owned());
+}
+
 /// Generic over the byte streams so tests can use an in-memory pipe instead of
 /// a child process: the same idea as injecting a fake provider into the loop.
 pub struct McpClient<R, W> {
@@ -125,6 +200,7 @@ pub struct McpClient<R, W> {
     server_has_tools: bool,
     /// Held so `kill_on_drop` fires when the client is dropped.
     _child: Option<Child>,
+    stderr: Option<StderrTail>,
 }
 
 impl McpClient<ChildStdout, ChildStdin> {
@@ -140,13 +216,15 @@ impl McpClient<ChildStdout, ChildStdin> {
             .envs(env.iter().map(|(k, v)| (k, v)))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            // Toy: discarded. A pipe nobody reads fills up and blocks the child.
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
         let mut child = command.spawn()?;
         let stdin = child.stdin.take().ok_or(McpError::Closed)?;
         let stdout = child.stdout.take().ok_or(McpError::Closed)?;
-        Ok(Self::from_streams(stdout, stdin, Some(child)))
+        let stderr = child.stderr.take().map(StderrTail::start);
+        let mut client = Self::from_streams(stdout, stdin, Some(child));
+        client.stderr = stderr;
+        Ok(client)
     }
 }
 
@@ -160,7 +238,22 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> McpClient<R, W> {
             call_timeout: DEFAULT_CALL_TIMEOUT,
             server_has_tools: false,
             _child: child,
+            stderr: None,
         }
+    }
+
+    /// What the server last wrote to stderr (at most 8 short lines), for
+    /// explaining a failure. Usually called after the server has exited, so it
+    /// first gives the reader a moment to reach the end.
+    pub async fn stderr_tail(&mut self) -> Vec<String> {
+        let Some(tail) = self.stderr.as_mut() else {
+            return Vec::new();
+        };
+        if !tail.task.is_finished() {
+            let _ = tokio::time::timeout(STDERR_SETTLE, &mut tail.task).await;
+        }
+        let lines = tail.lines.lock().unwrap_or_else(|e| e.into_inner());
+        lines.iter().cloned().collect()
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -349,9 +442,17 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> McpClient<R, W> {
         // message is always one line, which is what the transport requires.
         let mut line = message.to_string();
         line.push('\n');
-        self.writer.write_all(line.as_bytes()).await?;
-        self.writer.flush().await?;
-        Ok(())
+        let written = async {
+            self.writer.write_all(line.as_bytes()).await?;
+            self.writer.flush().await
+        }
+        .await;
+        match written {
+            // A server that exited before we wrote to it: same fact as reading
+            // end-of-file from it, and which one we see is a race.
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Err(McpError::Closed),
+            other => other.map_err(McpError::from),
+        }
     }
 }
 
@@ -463,6 +564,33 @@ mod tests {
             trace
         });
         (McpClient::from_streams(cr, cw, None), handle)
+    }
+
+    #[test]
+    fn stderr_lines_are_cleaned_and_only_the_last_few_are_kept() {
+        let kept = StdMutex::new(VecDeque::new());
+        keep_line(&kept, b"\x1b[31mred\x1b[0m\x07 text".to_vec());
+        keep_line(&kept, b"   ".to_vec());
+        let first: Vec<_> = kept.lock().unwrap().iter().cloned().collect();
+        // The escape *bytes* are gone; what is left is plain text.
+        assert_eq!(first, ["[31mred[0m text"]);
+        for i in 0..20 {
+            keep_line(&kept, format!("line {i}").into_bytes());
+        }
+        let last: Vec<_> = kept.lock().unwrap().iter().cloned().collect();
+        assert_eq!(last.len(), STDERR_LINES);
+        assert_eq!(last.last().unwrap(), "line 19");
+        assert_eq!(last.first().unwrap(), "line 12");
+    }
+
+    #[tokio::test]
+    async fn writing_to_a_server_that_is_already_gone_is_closed_not_an_io_error() {
+        let (client_end, server_end) = tokio::io::duplex(64);
+        drop(server_end);
+        let (r, w) = split(client_end);
+        let mut client = McpClient::from_streams(r, w, None);
+        let err = client.initialize().await.unwrap_err();
+        assert!(matches!(err, McpError::Closed), "{err}");
     }
 
     #[tokio::test]

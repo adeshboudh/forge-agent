@@ -165,3 +165,39 @@ async fn a_tool_outside_the_allowlist_is_not_registered_so_it_cannot_be_called()
     let message = refused.err().unwrap().error.unwrap();
     assert!(message.contains("Unknown tool"), "{message}");
 }
+
+#[tokio::test]
+async fn a_server_that_dies_at_startup_is_explained_by_its_stderr() {
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(home.path().join(".forge-agent")).unwrap();
+    // The escape sequence must not reach the person's terminal.
+    let script = r#"printf 'Traceback: no module named mcp_demo\n' >&2; printf '\033[31mred\033[0m\n' >&2; exit 1"#;
+    let file = json!({"mcpServers": {"dies": {"command": "sh", "args": ["-c", script]}}});
+    fs::write(home.path().join(config::FILE), file.to_string()).unwrap();
+
+    let started = servers::start(&config::load(home.path()).servers).await;
+    assert_eq!(started.warnings.len(), 1);
+    let warning = &started.warnings[0];
+    assert!(warning.contains("closed the connection"), "{warning}");
+    assert!(warning.contains("no module named mcp_demo"), "{warning}");
+    assert!(!warning.contains('\u{1b}'), "{warning:?}");
+}
+
+#[tokio::test]
+async fn a_server_that_writes_a_lot_to_stderr_is_not_blocked() {
+    // Over a pipe's buffer (64 KiB on Linux). If nobody read stderr, the server
+    // would block on this write and the handshake would time out.
+    let script = format!("head -c 1000000 /dev/zero | tr '\\0' x >&2; {SERVER}");
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(home.path().join(".forge-agent")).unwrap();
+    let file = json!({"mcpServers": {"loud": {"command": "sh", "args": ["-c", script]}}});
+    fs::write(home.path().join(config::FILE), file.to_string()).unwrap();
+
+    let started = servers::start(&config::load(home.path()).servers).await;
+    assert!(
+        started.warnings.iter().all(|w| !w.contains("timed out")),
+        "{:?}",
+        started.warnings
+    );
+    assert_eq!(started.tools.len(), 1);
+}

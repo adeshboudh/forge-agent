@@ -24,6 +24,8 @@ use crate::tools::tool::Tool;
 /// shortlist (tool search / retrieval), which is a later slice.
 const MAX_TOOLS_PER_SERVER: usize = 50;
 
+const MAX_STDERR_IN_WARNING: usize = 600;
+
 #[derive(Default)]
 pub struct Started {
     pub tools: Vec<Arc<dyn Tool>>,
@@ -45,6 +47,20 @@ pub async fn start(servers: &[ServerConfig]) -> Started {
         }
     }
     started
+}
+
+/// The error, plus what the server said on stderr, on one line. A server's
+/// text is capped here as well as when it was read.
+fn explain(error: String, stderr: Vec<String>) -> String {
+    if stderr.is_empty() {
+        return error;
+    }
+    let mut said = stderr.join(" | ");
+    if said.len() > MAX_STDERR_IN_WARNING {
+        said.truncate(said.floor_char_boundary(MAX_STDERR_IN_WARNING));
+        said.push_str("...");
+    }
+    format!("{error}. The server said on stderr: {said}")
 }
 
 /// Apply the person's allowlist. Runs before anything is registered, so a tool
@@ -78,8 +94,17 @@ async fn connect(server: &ServerConfig) -> Result<(Vec<Arc<dyn Tool>>, Vec<Strin
     let mut client: McpClient<ChildStdout, ChildStdin> =
         McpClient::spawn(&server.command, &server.args, &server.env)
             .map_err(|e| format!("cannot start \"{}\": {e}", server.command))?;
-    client.initialize().await.map_err(|e| e.to_string())?;
-    let listed = client.list_tools().await.map_err(|e| e.to_string())?;
+    let listed = match async {
+        client.initialize().await?;
+        client.list_tools().await
+    }
+    .await
+    {
+        Ok(listed) => listed,
+        // "closed the connection" alone does not say why. The server's own last
+        // words usually do.
+        Err(error) => return Err(explain(error.to_string(), client.stderr_tail().await)),
+    };
 
     let (listed, mut notes) = select_tools(&server.name, listed, server.tools.as_deref());
     if listed.len() > MAX_TOOLS_PER_SERVER {
