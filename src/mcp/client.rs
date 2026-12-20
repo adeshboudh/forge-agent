@@ -29,6 +29,11 @@ pub const PROTOCOL_VERSION: &str = "2025-06-18";
 /// server hangs the whole agent.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// A tool call can legitimately run for a while (a build, a page load), so it
+/// gets longer than the handshake and the listing. Codex also keeps these
+/// separate. 120s is our guess, not a number taken from a source.
+const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Guards against a server that returns `nextCursor` forever.
 const MAX_LIST_PAGES: usize = 100;
 
@@ -77,6 +82,18 @@ pub struct McpTool {
     pub input_schema: Value,
 }
 
+/// What `tools/call` returned, reduced to what the model can be shown today.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpToolResult {
+    /// Text blocks joined, plus a one-line note for any block we could not
+    /// show. The model must know its view is partial.
+    pub text: String,
+    /// The tool ran and reported a failure (`isError: true`). A protocol-level
+    /// failure is `McpError::Rpc` instead; the model should treat both as a
+    /// failed call, but they mean different things to a person debugging.
+    pub is_error: bool,
+}
+
 #[derive(Deserialize)]
 struct RawTool {
     name: String,
@@ -99,6 +116,7 @@ pub struct McpClient<R, W> {
     writer: W,
     next_id: u64,
     timeout: Duration,
+    call_timeout: Duration,
     /// Set by `initialize`. The spec says to use only negotiated capabilities.
     server_has_tools: bool,
     /// Held so `kill_on_drop` fires when the client is dropped.
@@ -135,6 +153,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> McpClient<R, W> {
             writer,
             next_id: 1,
             timeout: DEFAULT_TIMEOUT,
+            call_timeout: DEFAULT_CALL_TIMEOUT,
             server_has_tools: false,
             _child: child,
         }
@@ -142,6 +161,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> McpClient<R, W> {
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    pub fn with_call_timeout(mut self, timeout: Duration) -> Self {
+        self.call_timeout = timeout;
         self
     }
 
@@ -206,12 +230,45 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> McpClient<R, W> {
         )))
     }
 
+    /// Runs one tool. `Err` means the exchange itself failed (timeout, closed
+    /// pipe, a JSON-RPC error such as an unknown tool). `Ok` with `is_error`
+    /// means the tool ran and said it failed.
+    pub async fn call_tool(
+        &mut self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<McpToolResult, McpError> {
+        if !self.server_has_tools {
+            return Err(McpError::Protocol(
+                "server did not declare the tools capability".into(),
+            ));
+        }
+        let result = self
+            .request_with_timeout(
+                "tools/call",
+                json!({ "name": name, "arguments": arguments }),
+                self.call_timeout,
+            )
+            .await?;
+        Ok(parse_tool_result(&result))
+    }
+
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, McpError> {
+        self.request_with_timeout(method, params, self.timeout)
+            .await
+    }
+
+    async fn request_with_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, McpError> {
         let id = self.next_id;
         self.next_id += 1;
         self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
             .await?;
-        match tokio::time::timeout(self.timeout, self.read_response(id)).await {
+        match tokio::time::timeout(timeout, self.read_response(id)).await {
             Ok(outcome) => outcome,
             Err(_elapsed) => {
                 // Spec: on timeout, tell the server and stop waiting. The one
@@ -274,6 +331,46 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> McpClient<R, W> {
     }
 }
 
+/// The server's `content` array is untrusted. Text blocks are kept; any other
+/// kind (image, audio, resource) is counted and named in a note, because we
+/// cannot pass it to the model yet and silence would look like "no output".
+fn parse_tool_result(result: &Value) -> McpToolResult {
+    let mut texts: Vec<String> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    for block in result
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        match (block.get("type").and_then(Value::as_str), block.get("text")) {
+            (Some("text"), Some(Value::String(text))) => texts.push(text.clone()),
+            (kind, _) => skipped.push(kind.unwrap_or("unknown").to_owned()),
+        }
+    }
+    // The spec says a tool with structured output SHOULD also send it as text.
+    // If one did not, the structured value is better than nothing.
+    if texts.is_empty()
+        && let Some(structured) = result.get("structuredContent")
+    {
+        texts.push(structured.to_string());
+    }
+    if !skipped.is_empty() {
+        texts.push(format!(
+            "[{} content block(s) not shown ({}): only text is supported so far]",
+            skipped.len(),
+            skipped.join(", ")
+        ));
+    }
+    McpToolResult {
+        text: texts.join("\n"),
+        is_error: result
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,6 +400,21 @@ mod tests {
                         "protocolVersion": PROTOCOL_VERSION,
                         "capabilities": {"tools": {"listChanged": false}},
                         "serverInfo": {"name": "fake", "version": "0"}}})),
+                    ("tools/call", _) => {
+                        let name = msg["params"]["name"].as_str().unwrap_or("");
+                        replies.push(match name {
+                            "echo" => json!({"jsonrpc":"2.0","id":id,"result":{"content":[
+                                {"type":"text","text": msg["params"]["arguments"]["q"].clone()}]}}),
+                            "boom" => json!({"jsonrpc":"2.0","id":id,"result":{
+                                "isError": true,
+                                "content":[{"type":"text","text":"rate limited"}]}}),
+                            "pic" => json!({"jsonrpc":"2.0","id":id,"result":{"content":[
+                                {"type":"text","text":"here"},
+                                {"type":"image","data":"AAAA","mimeType":"image/png"}]}}),
+                            _ => json!({"jsonrpc":"2.0","id":id,"error":{
+                                "code":-32602,"message":"Unknown tool: nope"}}),
+                        });
+                    }
                     ("tools/list", _) if silent_after_init => continue,
                     // A notification arrives *before* the response: the client must skip it.
                     ("tools/list", None) => {
@@ -382,6 +494,60 @@ mod tests {
         }
         let last = trace.last().unwrap();
         assert!(last.contains("notifications/cancelled") && last.contains("\"requestId\":2"));
+    }
+
+    #[tokio::test]
+    async fn call_tool_returns_text_and_the_three_kinds_of_failure() {
+        let (mut client, server) = fake_server(false);
+        client.initialize().await.unwrap();
+
+        let ok = client
+            .call_tool("echo", json!({"q": "hello"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            ok,
+            McpToolResult {
+                text: "hello".into(),
+                is_error: false
+            }
+        );
+
+        // The tool ran and said it failed: Ok, with the flag set.
+        let failed = client.call_tool("boom", json!({})).await.unwrap();
+        assert_eq!(
+            failed,
+            McpToolResult {
+                text: "rate limited".into(),
+                is_error: true
+            }
+        );
+
+        // An image cannot be shown yet. The model is told, not left guessing.
+        let mixed = client.call_tool("pic", json!({})).await.unwrap();
+        assert!(!mixed.is_error);
+        assert_eq!(
+            mixed.text,
+            "here\n[1 content block(s) not shown (image): only text is supported so far]"
+        );
+
+        // The exchange failed: Err, not a tool result.
+        let err = client.call_tool("nope", json!({})).await.unwrap_err();
+        assert!(matches!(err, McpError::Rpc { code: -32602, .. }), "{err}");
+
+        drop(client);
+        for line in server.await.unwrap() {
+            println!("{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn call_tool_before_initialize_is_refused_without_sending_anything() {
+        let (mut client, server) = fake_server(false);
+        let err = client.call_tool("echo", json!({})).await.unwrap_err();
+        assert!(matches!(err, McpError::Protocol(_)), "{err}");
+        drop(client);
+        assert!(server.await.unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -6,4 +6,4 @@
 
 pub mod client;
 
-pub use client::{McpClient, McpError, McpTool};
+pub use client::{McpClient, McpError, McpTool, McpToolResult};
