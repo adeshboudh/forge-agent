@@ -115,9 +115,12 @@ pub(crate) fn truncation_notice(bytes: u64, limit: usize) -> String {
 
 /// The registry-facing shape: arguments are still untyped JSON here.
 pub trait Tool: Send + Sync {
-    fn name(&self) -> &'static str;
+    /// Borrowed from `self`, not `'static`: a tool that arrives at runtime (an
+    /// MCP server's) owns its name. Built-in tools still return literals,
+    /// which satisfy the shorter lifetime for free.
+    fn name(&self) -> &str;
     /// Written for the model. This is prompt surface.
-    fn description(&self) -> &'static str;
+    fn description(&self) -> &str;
     fn risk(&self) -> ToolRisk;
     /// JSON Schema sent to the model.
     fn parameters(&self) -> Value;
