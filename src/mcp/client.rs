@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio_util::sync::CancellationToken;
 
 /// The one protocol version we speak. If the server answers with another, the
 /// spec says the client SHOULD disconnect, and we do.
@@ -50,6 +51,8 @@ pub enum McpError {
         message: String,
     },
     Timeout(String),
+    /// The caller's token fired while the request was in flight.
+    Cancelled,
 }
 
 impl fmt::Display for McpError {
@@ -60,6 +63,7 @@ impl fmt::Display for McpError {
             Self::Protocol(m) => write!(f, "MCP protocol error: {m}"),
             Self::Rpc { code, message } => write!(f, "MCP server error {code}: {message}"),
             Self::Timeout(method) => write!(f, "MCP request \"{method}\" timed out"),
+            Self::Cancelled => write!(f, "cancelled"),
         }
     }
 }
@@ -237,6 +241,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> McpClient<R, W> {
         &mut self,
         name: &str,
         arguments: Value,
+        cancel: &CancellationToken,
     ) -> Result<McpToolResult, McpError> {
         if !self.server_has_tools {
             return Err(McpError::Protocol(
@@ -248,13 +253,14 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> McpClient<R, W> {
                 "tools/call",
                 json!({ "name": name, "arguments": arguments }),
                 self.call_timeout,
+                Some(cancel),
             )
             .await?;
         Ok(parse_tool_result(&result))
     }
 
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, McpError> {
-        self.request_with_timeout(method, params, self.timeout)
+        self.request_with_timeout(method, params, self.timeout, None)
             .await
     }
 
@@ -263,25 +269,43 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> McpClient<R, W> {
         method: &str,
         params: Value,
         timeout: Duration,
+        cancel: Option<&CancellationToken>,
     ) -> Result<Value, McpError> {
         let id = self.next_id;
         self.next_id += 1;
         self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
             .await?;
-        match tokio::time::timeout(timeout, self.read_response(id)).await {
+        let waiting = async {
+            tokio::time::timeout(timeout, self.read_response(id))
+                .await
+                .map_err(|_elapsed| McpError::Timeout(method.to_owned()))
+        };
+        let waited = match cancel {
+            Some(token) => tokio::select! {
+                r = waiting => r,
+                () = token.cancelled() => Err(McpError::Cancelled),
+            },
+            None => waiting.await,
+        };
+        match waited {
             Ok(outcome) => outcome,
-            Err(_elapsed) => {
-                // Spec: on timeout, tell the server and stop waiting. The one
-                // request that must never be cancelled is `initialize`.
+            Err(stop) => {
+                // Spec: on timeout or cancel, tell the server and stop waiting.
+                // The one request that must never be cancelled is `initialize`.
                 if method != "initialize" {
+                    let reason = if matches!(stop, McpError::Cancelled) {
+                        "cancelled by the caller"
+                    } else {
+                        "timed out"
+                    };
                     let _ = self
                         .notify(
                             "notifications/cancelled",
-                            json!({ "requestId": id, "reason": "timed out" }),
+                            json!({ "requestId": id, "reason": reason }),
                         )
                         .await;
                 }
-                Err(McpError::Timeout(method.to_owned()))
+                Err(stop)
             }
         }
     }
@@ -411,6 +435,8 @@ mod tests {
                             "pic" => json!({"jsonrpc":"2.0","id":id,"result":{"content":[
                                 {"type":"text","text":"here"},
                                 {"type":"image","data":"AAAA","mimeType":"image/png"}]}}),
+                            // Never answers: for the cancellation test.
+                            "hang" => continue,
                             _ => json!({"jsonrpc":"2.0","id":id,"error":{
                                 "code":-32602,"message":"Unknown tool: nope"}}),
                         });
@@ -502,7 +528,7 @@ mod tests {
         client.initialize().await.unwrap();
 
         let ok = client
-            .call_tool("echo", json!({"q": "hello"}))
+            .call_tool("echo", json!({"q": "hello"}), &CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(
@@ -514,7 +540,10 @@ mod tests {
         );
 
         // The tool ran and said it failed: Ok, with the flag set.
-        let failed = client.call_tool("boom", json!({})).await.unwrap();
+        let failed = client
+            .call_tool("boom", json!({}), &CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(
             failed,
             McpToolResult {
@@ -524,7 +553,10 @@ mod tests {
         );
 
         // An image cannot be shown yet. The model is told, not left guessing.
-        let mixed = client.call_tool("pic", json!({})).await.unwrap();
+        let mixed = client
+            .call_tool("pic", json!({}), &CancellationToken::new())
+            .await
+            .unwrap();
         assert!(!mixed.is_error);
         assert_eq!(
             mixed.text,
@@ -532,7 +564,10 @@ mod tests {
         );
 
         // The exchange failed: Err, not a tool result.
-        let err = client.call_tool("nope", json!({})).await.unwrap_err();
+        let err = client
+            .call_tool("nope", json!({}), &CancellationToken::new())
+            .await
+            .unwrap_err();
         assert!(matches!(err, McpError::Rpc { code: -32602, .. }), "{err}");
 
         drop(client);
@@ -542,9 +577,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_a_call_tells_the_server_and_returns_at_once() {
+        let (mut client, server) = fake_server(false);
+        client.initialize().await.unwrap();
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            trigger.cancel();
+        });
+        let started = std::time::Instant::now();
+        let err = client
+            .call_tool("hang", json!({}), &cancel)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, McpError::Cancelled), "{err}");
+        // Well under the 120s call timeout: the token, not the clock, ended it.
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(client);
+        let trace = server.await.unwrap();
+        let last = trace.last().unwrap();
+        assert!(last.contains("notifications/cancelled") && last.contains("\"requestId\":2"));
+    }
+
+    #[tokio::test]
     async fn call_tool_before_initialize_is_refused_without_sending_anything() {
         let (mut client, server) = fake_server(false);
-        let err = client.call_tool("echo", json!({})).await.unwrap_err();
+        let err = client
+            .call_tool("echo", json!({}), &CancellationToken::new())
+            .await
+            .unwrap_err();
         assert!(matches!(err, McpError::Protocol(_)), "{err}");
         drop(client);
         assert!(server.await.unwrap().is_empty());
