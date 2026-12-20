@@ -209,3 +209,17 @@ have said so below.
   the "not a regular file" branch and by the check at copy time; three layers, so no single one is proven.
 - Real run on `adeshboudh/workflow` with a throwaway HOME: `--list` (6 skills), no terminal (exit 2),
   `-s clarify -s review --yes` (two folders), a second install (exit 1, already installed).
+
+### `forge skill list` and `remove` (2026-12-20)
+
+- `list` shows the skill folders `discover` reads (`.forge-agent/skills`, `.agents/skills`) in the project
+  and the home folder; a name that appears twice is marked as hidden by the earlier one. Plugin skills stay
+  with `forge plugin list`.
+- `remove NAME [-g]` deletes a real folder directly under one of those, and only one the scan returned: no
+  path can be typed. A link is refused; a name in both folders is not guessed; no terminal and no `--yes`
+  is exit 2. `remove_dir_all` does not follow links inside (tested).
+- Evidence: 25 tests in `tests/skill_cli.rs`; the real binary with a throwaway HOME (list, pty `n`/`y`,
+  `-g`, unknown name).
+- Not done: no break-it check on the remove guards. The classifier blocked the same kind of check on the
+  plugin uninstall earlier, so I did not retry it here. The traversal and link tests passed first time
+  and have not been shown to fail with a guard removed.

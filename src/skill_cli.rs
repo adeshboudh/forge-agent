@@ -415,3 +415,153 @@ fn count(n: usize) -> String {
 fn clean(s: &str) -> String {
     s.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
 }
+
+/// One skill folder that `discover` would read from a base folder.
+struct Local {
+    name: String,
+    /// `.agents/skills` or `.forge-agent/skills`.
+    dir: &'static str,
+    path: PathBuf,
+    /// A link: listed, never removed (the folder it leads to is not ours).
+    link: bool,
+    description: String,
+}
+
+/// The skills under `base`, in the order `discover` prefers them
+/// (`.forge-agent` before `.agents`, then by name).
+fn local(base: &Path) -> Vec<Local> {
+    let mut all = Vec::new();
+    for dir in skills::DIRS {
+        let Ok(entries) = fs::read_dir(base.join(dir)) else { continue };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let Ok(name) = entry.file_name().into_string() else { continue };
+            let path = entry.path();
+            if !skills::is_name(&name) || !path.join(FILE).is_file() {
+                continue;
+            }
+            let link = fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
+            let description = skills::read_plugin(&path.join(FILE), &path)
+                .map(|f| skills::description(&f.text))
+                .unwrap_or_default();
+            all.push(Local { name, dir, path, link, description });
+        }
+    }
+    all
+}
+
+/// The two bases, project first, as `(label, folder)`. Nothing is listed
+/// twice when the project is the home folder.
+fn bases<'a>(home: &'a Path, cwd: &'a Path) -> Vec<(&'static str, &'a Path)> {
+    let same = matches!((fs::canonicalize(home), fs::canonicalize(cwd)), (Ok(a), Ok(b)) if a == b);
+    if same { vec![("global", home)] } else { vec![("project", cwd), ("global", home)] }
+}
+
+/// `forge skill list`: the skills `discover` reads from the project and the
+/// home folder. Plugin skills are `forge plugin list`'s.
+pub fn list(home: &Path, cwd: &Path, out: &mut dyn Write, _err: &mut dyn Write) -> u8 {
+    let mut rows: Vec<(String, &str, &str, String, bool, bool)> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (label, base) in bases(home, cwd) {
+        for l in local(base) {
+            // The first of a name is the one that loads; later ones are hidden by it.
+            let hidden = !seen.insert(l.name.clone());
+            rows.push((l.name, label, l.dir, l.description, l.link, hidden));
+        }
+    }
+    if rows.is_empty() {
+        let _ = writeln!(out, "No skills in .agents/skills or ~/.agents/skills. Add one with: forge skill install owner/repo");
+        return 0;
+    }
+    let _ = writeln!(out, "{:<26} {:<8} {:<22} NOTE", "NAME", "WHERE", "FOLDER");
+    for (name, label, dir, description, link, hidden) in rows {
+        let mut note = Vec::new();
+        if hidden {
+            note.push("hidden by an earlier one".to_owned());
+        }
+        if link {
+            note.push("a link".to_owned());
+        }
+        note.push(short(&description));
+        let _ = writeln!(out, "{:<26} {:<8} {:<22} {}", clean(&name), label, dir, note.join("; "));
+    }
+    0
+}
+
+/// `forge skill remove NAME [-g]`. Exit codes as `install`.
+///
+/// What may be deleted: a real folder directly under `.agents/skills` or
+/// `.forge-agent/skills` of the project (or of the home folder with `-g`), named
+/// by a name this module's own scan returned. A name is never joined to a path
+/// until it matched; a link is refused; `remove_dir_all` does not follow links
+/// inside. NAIVE: no trash, no undo, and a folder you edited is deleted as is.
+#[allow(clippy::too_many_arguments)]
+pub fn remove(
+    home: &Path,
+    cwd: &Path,
+    name: &str,
+    global: bool,
+    yes: bool,
+    interactive: bool,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    let fail = |err: &mut dyn Write, code: u8, why: &str| {
+        let _ = writeln!(err, "forge skill remove: {}", clean(why));
+        code
+    };
+    let (label, base) = if global { ("global", home) } else { ("project", cwd) };
+    let here = local(base);
+    let mut hits = here.iter().filter(|l| l.name == name);
+    let (Some(found), second) = (hits.next(), hits.next()) else {
+        let have: Vec<&str> = here.iter().map(|l| l.name.as_str()).collect();
+        let hint = if global { "" } else { " (add -g for the ones in your home folder)" };
+        return fail(
+            err,
+            1,
+            &format!("no {label} skill named {name}{hint} (installed: {})", if have.is_empty() { "none".into() } else { have.join(", ") }),
+        );
+    };
+    if second.is_some() {
+        return fail(err, 1, &format!("{name} is in both .forge-agent/skills and .agents/skills; delete the folder you mean by hand"));
+    }
+    if found.link {
+        return fail(err, 1, &format!("{name} is a link to another folder; delete the link yourself ({})", found.path.display()));
+    }
+    if !yes && !interactive {
+        return fail(err, 2, "there is no terminal to ask on; add --yes to remove without asking");
+    }
+    // The folder's real parent must still be the skills folder we scanned.
+    let parent_ok = match (fs::canonicalize(&found.path), fs::canonicalize(base.join(found.dir))) {
+        (Ok(p), Ok(skills_dir)) => p.parent() == Some(skills_dir.as_path()),
+        _ => false,
+    };
+    if !parent_ok {
+        return fail(err, 1, &format!("{name} does not sit directly in {}; not removed", found.dir));
+    }
+    if !yes {
+        let _ = writeln!(
+            out,
+            "Remove {} from {}? It deletes that folder and cannot be undone.",
+            clean(name),
+            clean(&found.path.display().to_string())
+        );
+        let _ = write!(out, "Remove {}? [y/N] ", clean(name));
+        let _ = out.flush();
+        let mut line = String::new();
+        let _ = input.read_line(&mut line);
+        if !matches!(line.trim().to_lowercase().as_str(), "y" | "yes") {
+            let _ = writeln!(out, "\nNothing was removed.");
+            return 1;
+        }
+    }
+    match fs::remove_dir_all(&found.path) {
+        Ok(()) => {
+            let _ = writeln!(out, "Removed {}.", clean(name));
+            0
+        }
+        Err(e) => fail(err, 1, &format!("cannot remove {}: {e}", found.path.display())),
+    }
+}

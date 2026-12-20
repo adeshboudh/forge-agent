@@ -365,3 +365,169 @@ fn the_binary_lists_refuses_without_a_terminal_and_installs_with_yes() {
     let dash = forge(home.path(), cwd.path(), &["skill", "install", "--yes", "--", "-x/y"]);
     assert_eq!(dash.status.code(), Some(2));
 }
+
+// ---- list and remove ----
+
+fn here(base: &Path, dir: &str, name: &str, desc: &str) {
+    skill_at(&base.join(dir).join(name), desc);
+}
+
+fn listing(home: &Path, cwd: &Path) -> String {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(skill_cli::list(home, cwd, &mut out, &mut err), 0);
+    String::from_utf8(out).unwrap()
+}
+
+fn rm(home: &Path, cwd: &Path, name: &str, global: bool, yes: bool, tty: bool, typed: &str) -> Run {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = skill_cli::remove(
+        home,
+        cwd,
+        name,
+        global,
+        yes,
+        tty,
+        &mut Cursor::new(typed.as_bytes().to_vec()),
+        &mut out,
+        &mut err,
+    );
+    Run { code, out: String::from_utf8(out).unwrap(), err: String::from_utf8(err).unwrap() }
+}
+
+#[test]
+fn list_says_so_when_there_is_nothing_and_otherwise_shows_where_each_is() {
+    let (home, cwd) = dirs();
+    assert!(listing(home.path(), cwd.path()).contains("No skills"));
+    here(cwd.path(), ".agents/skills", "alpha", "does alpha");
+    here(cwd.path(), ".forge-agent/skills", "beta", "does beta");
+    here(home.path(), ".agents/skills", "gamma", "does gamma");
+    // Same name in both: the project's loads, the home one is hidden by it.
+    here(home.path(), ".agents/skills", "alpha", "other alpha");
+    // A folder with no SKILL.md and a name that is not a skill name are not skills.
+    fs::create_dir_all(cwd.path().join(".agents/skills/notes")).unwrap();
+    here(cwd.path(), ".agents/skills", "Bad Name", "x");
+    let out = listing(home.path(), cwd.path());
+    assert!(out.contains("alpha") && out.contains("project") && out.contains(".forge-agent/skills"), "{out}");
+    assert!(out.contains("gamma") && out.contains("global"), "{out}");
+    assert!(out.contains("hidden by an earlier one"), "{out}");
+    assert!(!out.contains("notes") && !out.contains("Bad Name"), "{out}");
+    assert_eq!(out.lines().filter(|l| l.starts_with("alpha ")).count(), 2, "{out}");
+}
+
+#[test]
+fn list_is_not_listed_twice_when_the_project_is_the_home_folder() {
+    let home = tempfile::tempdir().unwrap();
+    here(home.path(), ".agents/skills", "alpha", "d");
+    let out = listing(home.path(), home.path());
+    assert_eq!(out.lines().filter(|l| l.starts_with("alpha ")).count(), 1, "{out}");
+}
+
+#[test]
+fn remove_deletes_only_the_named_folder_after_a_yes() {
+    let (home, cwd) = dirs();
+    here(cwd.path(), ".agents/skills", "alpha", "d");
+    here(cwd.path(), ".agents/skills", "beta", "d");
+    here(home.path(), ".agents/skills", "alpha", "mine, global");
+    for typed in ["n\n", "\n", "", "yep\n"] {
+        let r = rm(home.path(), cwd.path(), "alpha", false, false, true, typed);
+        assert_eq!(r.code, 1, "{typed:?}");
+        assert_eq!(installed(cwd.path()), ["alpha", "beta"]);
+    }
+    let r = rm(home.path(), cwd.path(), "alpha", false, false, true, "y\n");
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(r.out.contains("cannot be undone"), "{}", r.out);
+    assert_eq!(installed(cwd.path()), ["beta"]);
+    assert_eq!(installed(home.path()), ["alpha"], "the global one is another scope");
+    let r = rm(home.path(), cwd.path(), "alpha", true, true, false, "");
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(installed(home.path()).is_empty());
+}
+
+#[test]
+fn remove_with_no_terminal_and_no_yes_refuses_and_deletes_nothing() {
+    let (home, cwd) = dirs();
+    here(cwd.path(), ".agents/skills", "alpha", "d");
+    let r = rm(home.path(), cwd.path(), "alpha", false, false, false, "");
+    assert_eq!(r.code, 2);
+    assert!(r.err.contains("--yes"), "{}", r.err);
+    assert_eq!(installed(cwd.path()), ["alpha"]);
+}
+
+#[test]
+fn remove_only_takes_a_name_the_scan_returns_so_no_path_can_be_typed() {
+    let (home, cwd) = dirs();
+    let victim = cwd.path().join("victim");
+    fs::create_dir_all(&victim).unwrap();
+    fs::write(victim.join("keep.txt"), "x").unwrap();
+    here(cwd.path(), ".agents/skills", "alpha", "d");
+    for bad in ["../victim", "..", ".", "", "a/b", "/etc", "alpha/../../victim", "~", "-r", "alpha/", "skills", "notes"] {
+        let r = rm(home.path(), cwd.path(), bad, false, true, false, "");
+        assert_eq!(r.code, 1, "{bad:?}: {}", r.err);
+        assert!(r.err.contains("no project skill named"), "{bad:?}: {}", r.err);
+    }
+    assert!(victim.join("keep.txt").is_file());
+    assert_eq!(installed(cwd.path()), ["alpha"]);
+    // An unknown name lists what is installed and hints at -g.
+    let r = rm(home.path(), cwd.path(), "alp", false, true, false, "");
+    assert!(r.err.contains("installed: alpha") && r.err.contains("-g"), "{}", r.err);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_standing_in_for_a_skill_is_not_deleted_and_what_it_points_at_is_safe() {
+    let (home, cwd) = dirs();
+    let outside = cwd.path().join("outside");
+    skill_at(&outside, "mine, elsewhere");
+    fs::create_dir_all(cwd.path().join(".agents/skills")).unwrap();
+    std::os::unix::fs::symlink(&outside, cwd.path().join(".agents/skills/linked")).unwrap();
+    let r = rm(home.path(), cwd.path(), "linked", false, true, false, "");
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("a link"), "{}", r.err);
+    assert!(outside.join("SKILL.md").is_file() && cwd.path().join(".agents/skills/linked").exists());
+    // A link inside a real skill is removed as a link; its target is untouched.
+    here(cwd.path(), ".agents/skills", "alpha", "d");
+    let secret = cwd.path().join("precious");
+    fs::create_dir_all(&secret).unwrap();
+    fs::write(secret.join("f"), "x").unwrap();
+    std::os::unix::fs::symlink(&secret, cwd.path().join(".agents/skills/alpha/leads-out")).unwrap();
+    let r = rm(home.path(), cwd.path(), "alpha", false, true, false, "");
+    assert_eq!(r.code, 0, "{}{}", r.out, r.err);
+    assert!(secret.join("f").is_file(), "the link was removed, not what it points at");
+}
+
+#[test]
+fn a_name_in_both_skill_folders_is_not_guessed() {
+    let (home, cwd) = dirs();
+    here(cwd.path(), ".agents/skills", "alpha", "a");
+    here(cwd.path(), ".forge-agent/skills", "alpha", "b");
+    let r = rm(home.path(), cwd.path(), "alpha", false, true, false, "");
+    assert_eq!(r.code, 1);
+    assert!(r.err.contains("both"), "{}", r.err);
+    assert!(cwd.path().join(".agents/skills/alpha").is_dir() && cwd.path().join(".forge-agent/skills/alpha").is_dir());
+}
+
+#[test]
+fn plugin_skills_are_not_skill_remove_s_to_delete() {
+    let (home, cwd) = dirs();
+    skill_at(&home.path().join(".forge-agent/plugins/acme/skills/go"), "d");
+    let r = rm(home.path(), cwd.path(), "acme:go", true, true, false, "");
+    assert_eq!(r.code, 1);
+    assert!(home.path().join(".forge-agent/plugins/acme/skills/go/SKILL.md").is_file());
+}
+
+#[test]
+fn the_binary_lists_and_removes() {
+    let (home, cwd) = dirs();
+    here(cwd.path(), ".agents/skills", "alpha", "does alpha");
+    let list = forge(home.path(), cwd.path(), &["skill", "list"]);
+    assert_eq!(list.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&list.stdout).contains("alpha"));
+    let no = forge(home.path(), cwd.path(), &["skill", "remove", "alpha"]);
+    assert_eq!(no.status.code(), Some(2));
+    assert_eq!(installed(cwd.path()), ["alpha"]);
+    let bad = forge(home.path(), cwd.path(), &["skill", "remove", "../..", "--yes"]);
+    assert_eq!(bad.status.code(), Some(1));
+    let yes = forge(home.path(), cwd.path(), &["skill", "remove", "alpha", "--yes"]);
+    assert_eq!(yes.status.code(), Some(0), "{}", String::from_utf8_lossy(&yes.stderr));
+    assert!(installed(cwd.path()).is_empty());
+}

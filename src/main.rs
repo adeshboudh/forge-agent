@@ -185,6 +185,19 @@ enum SkillAction {
         #[arg(short, long)]
         yes: bool,
     },
+    /// List the skills in this project and in your home folder.
+    List,
+    /// Delete an installed skill's folder. It asks first; there is no undo.
+    Remove {
+        /// The name `forge skill list` shows.
+        name: String,
+        /// The one in your home folder (~/.agents/skills), not this project's.
+        #[arg(short, long)]
+        global: bool,
+        /// Remove without asking. Needed when there is no terminal.
+        #[arg(short, long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -764,7 +777,31 @@ async fn skill(action: &SkillAction) -> ExitCode {
         eprintln!("forge skill: {NO_HOME}");
         return ExitCode::from(USAGE);
     };
-    let SkillAction::Install { target, skills, list, path, global, name, yes } = action;
+    let (target, skills, list, path, global, name, yes) = match action {
+        SkillAction::List => {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let code = forge::skill_cli::list(&home, &cwd, &mut std::io::stdout(), &mut std::io::stderr());
+            return ExitCode::from(code);
+        }
+        SkillAction::Remove { name, global, yes } => {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let code = forge::skill_cli::remove(
+                &home,
+                &cwd,
+                name,
+                *global,
+                *yes,
+                std::io::stdin().is_terminal(),
+                &mut std::io::stdin().lock(),
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+            );
+            return ExitCode::from(code);
+        }
+        SkillAction::Install { target, skills, list, path, global, name, yes } => {
+            (target, skills, list, path, global, name, yes)
+        }
+    };
     let (target, skills, list, path, global, name, yes) =
         (target.clone(), skills.clone(), *list, path.clone(), *global, name.clone(), *yes);
     let cwd = std::env::current_dir().unwrap_or_default();

@@ -17,7 +17,7 @@ use crate::security::paths::{is_secret, resolve_in_workspace};
 /// checked by installing into a throwaway folder), so one install serves forge and
 /// every other agent that reads it. Both are `<base>/<dir>/<name>/SKILL.md`, four
 /// levels from the base, which `allowed` relies on.
-const DIRS: [&str; 2] = [".forge-agent/skills", ".agents/skills"];
+pub(crate) const DIRS: [&str; 2] = [".forge-agent/skills", ".agents/skills"];
 const FILE: &str = "SKILL.md";
 const MAX_SKILLS: usize = 50;
 const MAX_NAME: usize = 64;
