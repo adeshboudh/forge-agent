@@ -60,7 +60,7 @@ fn run_starts(home: &Path) -> usize {
 async fn each_line_is_a_turn_of_one_conversation() {
     let home = tempfile::tempdir().unwrap();
     let mock = support::serve(vec![answer("ANSWER-ONE"), answer("ANSWER-TWO")]).await;
-    let mut tty = forge_chat(home.path(), &mock.url, &[]);
+    let mut tty = forge_chat(home.path(), &mock.url, &["--plain"]);
 
     tty.wait_for("> ").await;
     tty.line("first question");
@@ -92,7 +92,7 @@ async fn each_line_is_a_turn_of_one_conversation() {
 async fn an_approval_is_answered_at_the_same_prompt() {
     let home = tempfile::tempdir().unwrap();
     let mock = support::serve(vec![runs("touch ran-marker"), answer("DONE-ANSWER")]).await;
-    let mut tty = forge_chat(home.path(), &mock.url, &[]);
+    let mut tty = forge_chat(home.path(), &mock.url, &["--plain"]);
 
     tty.wait_for("> ").await;
     tty.line("please run it");
@@ -113,7 +113,7 @@ async fn an_approval_is_answered_at_the_same_prompt() {
 async fn ctrl_c_stops_the_run_and_the_next_line_is_not_swallowed() {
     let home = tempfile::tempdir().unwrap();
     let mock = support::serve(vec![runs("touch ran-marker"), answer("AFTER-ANSWER")]).await;
-    let mut tty = forge_chat(home.path(), &mock.url, &[]);
+    let mut tty = forge_chat(home.path(), &mock.url, &["--plain"]);
 
     tty.wait_for("> ").await;
     tty.line("please run it");
@@ -142,7 +142,7 @@ async fn ctrl_c_stops_the_run_and_the_next_line_is_not_swallowed() {
 async fn ctrl_d_leaves() {
     let home = tempfile::tempdir().unwrap();
     let mock = support::serve(vec![]).await;
-    let mut tty = forge_chat(home.path(), &mock.url, &[]);
+    let mut tty = forge_chat(home.path(), &mock.url, &["--plain"]);
     tty.wait_for("> ").await;
     tty.send(&[0x04]);
     assert_eq!(tty.exit_code().await, 0);
@@ -152,7 +152,7 @@ async fn ctrl_d_leaves() {
 async fn ctrl_c_at_the_prompt_leaves() {
     let home = tempfile::tempdir().unwrap();
     let mock = support::serve(vec![]).await;
-    let mut tty = forge_chat(home.path(), &mock.url, &[]);
+    let mut tty = forge_chat(home.path(), &mock.url, &["--plain"]);
     tty.wait_for("> ").await;
     tty.send(&[0x03]);
     assert_eq!(tty.exit_code().await, 0);

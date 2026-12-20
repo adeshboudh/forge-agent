@@ -295,3 +295,29 @@ async fn a_pasted_task_of_a_hundred_thousand_words_reaches_the_agent_whole() {
     tty.send(&[0x03]);
     assert_eq!(tty.exit_code().await, 0);
 }
+
+#[tokio::test]
+async fn bare_forge_opens_the_screen_and_ctrl_c_leaves() {
+    let home = tempfile::tempdir().unwrap();
+    // No `tui`, no prompt: the full-screen interface, not the line chat.
+    let mut tty = Tty::forge(home.path(), &[("MODEL_API_KEY", "k")], &[]);
+    tty.wait_for("forge").await;
+    let screen = tty.screen();
+    assert!(!screen.contains("chat: /help"), "the line chat started: {screen}");
+    tty.send(&[0x03]);
+    tty.send(&[0x03]);
+    assert_eq!(tty.exit_code().await, 0);
+}
+
+#[test]
+fn bare_forge_into_a_pipe_refuses_with_a_usage_error() {
+    let home = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_forge"))
+        .env("HOME", home.path())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("not a terminal"), "{err}");
+}

@@ -65,8 +65,12 @@ use tokio_util::sync::CancellationToken;
     subcommand_negates_reqs = true
 )]
 struct Cli {
-    /// What the agent should do. Without one, forge starts a chat.
+    /// What the agent should do. Without one, forge opens the full-screen
+    /// interface (the same as `forge tui`).
     prompt: Option<String>,
+    /// With no prompt, chat on plain lines instead of the full screen.
+    #[arg(long)]
+    plain: bool,
     #[command(subcommand)]
     command: Option<Command>,
     /// Model to use [env: FORGE_MODEL]
@@ -332,6 +336,15 @@ async fn main() -> ExitCode {
              with. Give a prompt: forge \"...\""
         );
         return ExitCode::from(USAGE);
+    }
+
+    // Bare `forge` opens the screen. A resumed session, a detached run, a
+    // worker and `--plain` keep the line chat: each of them is something the
+    // screen does not take (the screen starts its own workers, and resumes by
+    // watching a session, not by continuing it).
+    if cli.prompt.is_none() && !cli.plain && cli.resume.is_none() && cli.worker.is_none() {
+        let worker = worker_args(&cli.model, cli.mode, cli.context_window, cli.limits, None, None);
+        return tui(worker, None, None).await;
     }
 
     // Commands run as the same user, and would otherwise read the API key from

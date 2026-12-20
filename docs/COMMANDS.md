@@ -1,0 +1,162 @@
+# forge: commands, slash commands and keys
+
+Written 2026-12-20 from `forge --help`, `src/tui/commands.rs`, `src/tui/keymap.rs` and each screen's own key handler.
+If this file and the code disagree, the code is right: `forge <command> --help` and `/keybindings` print the live text.
+
+Exit codes for the commands that ask before acting (`plugin`, `skill`): 0 done, 1 not done, 2 invoked wrongly
+(for example no terminal to ask in and no `--yes`).
+
+## 1. CLI commands
+
+### `forge [PROMPT]` (no subcommand)
+
+Runs the agent. With a prompt it does that task and prints the events. With no prompt it opens the full-screen interface, the same as `forge tui` (it needs a terminal; into a pipe it exits 2). `--plain`, `--resume <ID>`, `--detach` and the internal worker keep the old line chat or run.
+
+| Option | What it does |
+|---|---|
+| `--model <MODEL>` | Model to use (env `FORGE_MODEL`). |
+| `--mode <plan\|work\|full\|sandbox>` | What forge may do without asking. `plan` read only; `work` (default) asks before changes; `full` edits files without asking; `sandbox` edits and runs commands without asking (disposable machine only; destructive actions still ask). |
+| `--context-window <N>` | The model's window in tokens. Turns on pruning of old tool results at 75%. Without it, the window comes from the cached models.dev list when the model is in it. |
+| `--max-turns <N>` | Most model replies in one run (default 30). |
+| `--max-tool-calls <N>` | Most tool calls in one run (default 100). |
+| `--time-limit <SECONDS>` | Most seconds a run may take (default none). At the limit it stops and records what is open. |
+| `--plain` | With no prompt, chat on plain lines instead of the full screen. |
+| `--resume <ID>` | Continue an earlier session; the prompt becomes the next message. |
+| `--detach` | Run in the background and print the session id. Approvals wait until `forge attach` answers them. |
+| `-V`, `-h` | Version, help. |
+
+Three hidden flags exist for forge to start itself (the worker flag that takes a session id, `--ask-user`, and the
+prompt-file flag); they are not for typing.
+
+### Sessions
+
+| Command | What it does |
+|---|---|
+| `forge ps` | List sessions and what each is doing. Columns: ID, STATE, AGE, NAME, CWD. |
+| `forge tui [PROMPT]` | Same as bare `forge`, kept for scripts and for `--session`. The full-screen interface: type a task, watch the agent, answer its questions. Closing it never stops the agent. Takes `--session <ID>` (watch an existing one) and the same `--model`, `--mode`, `--context-window`, `--max-turns`, `--max-tool-calls`, `--time-limit` as above. |
+| `forge attach <ID>` | Watch a session and answer its approvals. Closing it never stops the session. |
+| `forge cancel <ID>` | Stop a running session. |
+| `forge rename <ID> <NAME>...` | Name a finished session. Several words are fine. Refused while a worker holds the log; an empty or control-character name is refused. |
+
+### Other agents and updates
+
+| Command | What it does |
+|---|---|
+| `forge agents` | List the other agent programs installed here (Claude Code, Codex, OpenCode). Nothing is run to find them. |
+| `forge update` | Replace this forge with the latest release. |
+
+### Plugins (`~/.forge-agent/plugins/<name>/`)
+
+| Command | What it does |
+|---|---|
+| `forge plugin install <TARGET>` | Install a plugin from `owner/repo`, an `https://` git address, or a folder. It clones, prints the skills and what will not load, and asks before copying. Nothing in a plugin is run. Flags: `--as <NAME>`, `-y/--yes` (needed with no terminal). |
+| `forge plugin list` | What is installed, whether it is on, and what will not load. |
+| `forge plugin remove <NAME>` | Delete the plugin's folder. Asks first; no undo. `-y/--yes`. |
+
+### Skills (`.agents/skills` in the project, or `~/.agents/skills` with `-g`)
+
+| Command | What it does |
+|---|---|
+| `forge skill install <TARGET>` | Like `npx skills add`: clone, show the skills, ask, copy. Flags: `-s/--skill <NAME>` (repeat; `*` for all), `-l/--list` (only list), `--path <FOLDER>`, `-g/--global`, `--as <NAME>`, `-y/--yes`. Limits: 200 files, 5 MB, depth 4. Links, `.git` and secret-looking files are never copied. |
+| `forge skill list` | Skills in this project and in your home folder. |
+| `forge skill remove <NAME>` | Delete an installed skill's folder. Asks first; no undo. `-g/--global`, `-y/--yes`. |
+
+`forge help [COMMAND]` prints help for any of the above.
+
+## 2. Slash commands (in `forge tui`)
+
+Type `/` for the list; keep typing to filter; Enter runs it. "In session" means it is only offered while watching a
+session. Aliases work the same as the name.
+
+| Command | Aliases | In session | What it does |
+|---|---|---|---|
+| `/cancel` | `/stop` | yes | Stop the current run (the session stays). |
+| `/config` | `/settings` | no | Settings: which other agent programs forge may use, and display options. |
+| `/connect` | `/login` | no | Add a provider: pick it, paste its key, choose a model. |
+| `/diff` | `/changes` | yes | Show the files the agent changed. |
+| `/exit` | `/quit` | no | Leave; the session keeps running. |
+| `/help` | `/?` | no | Commands and keys. |
+| `/keybindings` | `/keys`, `/shortcuts` | no | Keyboard shortcuts, and where to change them. |
+| `/model` | `/models` | no | Choose another model from the connected provider. |
+| `/new` | | yes | Start another task (this session keeps running). |
+| `/plugins` | `/plugin` | no | See installed plugins; turn one on or off; install, remove. |
+| `/questions` | `/ask` | yes | Show the agent's open questions again. |
+| `/rename <name>` | | yes | Name this session. `/rename` alone shows the hint. Refused while the run is going. |
+| `/sessions` | `/resume` | no | Switch to another session. |
+| `/skill <name>` | | no | Start a skill yourself. |
+| `/skills` | | no | See installed skills; install more; remove. |
+| `/subagents` | `/agents`, `/workers` | yes | The sub-agents this session started. |
+
+`//` at the start of a message sends a literal leading slash to the model.
+
+## 3. Key mapping
+
+### 3.1 A note on "pty"
+
+forge has no PTY screen any more. The PTY tools (`pty_start`, `pty_write`, `pty_close`) and the terminal strip in
+`forge tui` were deleted in December 2026 (`docs/notes/pty-pane.md`). Interactive programs have no tool; the model has
+`bash`, which runs one command to the end. So this section covers the slash commands that open **their own screen**
+over the chat, which is what I took the request to mean. The one place a pseudo-terminal still appears is
+`tests/support/tty.rs`, which runs the real `forge tui` in one for tests.
+
+Slash commands that open no screen: `/cancel`, `/exit`, `/new`, `/rename`, `/skill <name>` (they act and return).
+
+### 3.2 Always-on keys (configurable chords)
+
+These come from `src/tui/keymap.rs`. They can be changed in `~/.forge-agent/keybindings.json`; the file
+is read at start, so restart to apply. Only chords (a modifier or a function key) can be changed; plain keys cannot.
+
+| Action | Default | What it does |
+|---|---|---|
+| `quit` | Ctrl+C | Quit, pressed twice (the agent keeps running). |
+| `kill` | Ctrl+K | Stop the agent and quit, pressed twice. |
+| `interrupt` | Esc | Deny, close the diff, or interrupt; twice clears typing. |
+| `cancel` | F4 | Cancel the run (same as interrupt). |
+| `palette` | Ctrl+P | Open the command list. |
+| `mode` | Shift+Tab | Next permission mode: plan, work, full. |
+| `newline` | Alt+Enter, Shift+Enter, Ctrl+J | A line break in the message instead of sending. |
+| `clear_input` | Ctrl+L | Clear what is typed. |
+| `paste` | Ctrl+V | Paste the clipboard; again, right after, opens a block as text. |
+| `sidebar_wider` | Alt+Left, Alt+Shift+[ | Make the side panel wider. |
+| `sidebar_narrower` | Alt+Right, Alt+Shift+] | Make the side panel narrower. |
+| `file_prev` | Ctrl+Up, Alt+Up | Pick the previous changed file. |
+| `file_next` | Ctrl+Down, Alt+Down | Pick the next changed file. |
+| `hunk_prev` | Alt+[ | Previous hunk of the open diff. |
+| `hunk_next` | Alt+] | Next hunk of the open diff. |
+
+### 3.3 Fixed keys in the chat screen
+
+| Key | What it does |
+|---|---|
+| Enter | Send; with a question open, allow. |
+| Up / Down | Earlier / later message in the input history. Down again picks the sub-agents button. |
+| PgUp / PgDn / Home / End | Scroll the transcript (with a diff open, PgUp/PgDn scroll the diff). |
+| Backspace and printable keys | Edit the message. |
+| `//` | Start a message with a slash. |
+
+### 3.4 Keys inside each screen
+
+| Screen (command) | Keys |
+|---|---|
+| `/help` | Any key closes. |
+| `/keybindings` | Any key closes. |
+| `/sessions` | Up/Down pick; Enter open; Esc close. |
+| `/config` (settings) | Up/Down pick; Space or Enter turn on or off; Tab / Shift+Tab next or previous section (Integrations, Display); Esc close. |
+| `/connect`, `/model` | Provider list: Up/Down, Enter, Esc. Key entry: paste the key (hidden), Enter, Esc. While it works: Esc cancels. With no model list: type the model id, Enter. |
+| `/diff` | Esc closes; Ctrl/Alt+Up/Down pick a file; Alt+[ and Alt+] move between hunks; PgUp/PgDn scroll. |
+| `/questions` | Left/Right or Tab/Shift+Tab switch tab; Up/Down move; Space marks; Enter picks (or goes to the next tab); typing fills "other"; Backspace edits; Esc or Ctrl+C closes. |
+| `/subagents` | Up/Down or Left/Right pick a worker; Esc back. |
+| `/plugins` | Up/Down pick; Enter details; `d` on/off; `u` uninstall (press twice on the same row); `i` install (type `owner/repo` or a folder, Enter looks at it, Enter again installs); `m` marketplace (Enter looks, then Enter installs); Esc steps back. |
+| `/skills` | Up/Down pick; `i` install (type the source; Enter looks, Space marks, `a` marks all, `g` toggles project/global, Enter again copies); `u` remove (press twice on the same row); Esc steps back; Esc during a clone cancels it. |
+
+## 4. Where this is checked
+
+- CLI text: `forge <command> --help`. Tests: `tests/cli.rs`, `tests/ps_cli.rs`, `tests/plugin_cli.rs`,
+  `tests/skill_cli.rs`, `tests/rename_cli.rs`.
+- Slash list, aliases and the alphabetical order: `src/tui/commands.rs` (its tests fail if the list is not sorted).
+- Chords and defaults: `src/tui/keymap.rs`. The `/keybindings` screen builds its list from it.
+- Screen keys: each screen's own `on_key` (`config.rs`, `accounts.rs`, `ask.rs`, `subagents.rs`, `plugins.rs`,
+  `skills.rs`, `watch.rs`).
+
+Not checked by running every key here: I read the handlers and `--help`; the per-screen keys in 3.4 for `/config`,
+`/connect`, `/questions` and `/subagents` come from reading `on_key`, not from driving each screen.
