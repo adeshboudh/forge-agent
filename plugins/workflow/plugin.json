@@ -1,6 +1,0 @@
-{
-  "name": "workflow",
-  "description": "Clarify a task, plan it as checkpoints and tickets, and have a manager run the plan with workers and a reviewer.",
-  "version": "0.1.0",
-  "license": "MIT"
-}

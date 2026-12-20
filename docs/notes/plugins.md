@@ -254,3 +254,21 @@ have said so below.
 - Evidence: 5 new screen tests (two presses, cancel by any key, last skill, a link, width). Not done: no
   break-it check on the two-press rule or the removal guards (see above for why), and not run in a live
   terminal.
+
+## The workflow plugin is not in this repository (2026-12-20)
+
+forge is a standalone harness. The `workflow` plugin (six skills and the writer and reviewer profiles) lives in
+`adeshboudh/workflow` and is installed like any plugin: `forge plugin install adeshboudh/workflow`. The copy that used to
+sit in `plugins/workflow` is deleted, so it cannot drift from the real one. Nothing updates a plugin on its own: to take
+a new version you remove it and install it again (`forge plugin update` is not built, because nothing records where an
+installed plugin came from).
+
+What the copy was for besides shipping: 16 tests read the skills' text (the manager tells a writer to load `build`, a
+reviewer cannot edit, `clarify` says what it did not read). They are the plugin's content, so they moved to
+`tests/workflow_plugin.rs`, `#[ignore]`d, and run against a checkout:
+
+    FORGE_WORKFLOW_PLUGIN=/path/to/workflow cargo test --test workflow_plugin -- --ignored
+
+Checked: all 16 pass against a local copy of the public repository at its latest commit. The harness tests that need
+a plugin (47 in `tests/plugins.rs`) build their own small ones and do not need the real one. Cost: a plain `cargo test`
+no longer notices a change to the plugin's wording; whoever edits the plugin runs the line above.
