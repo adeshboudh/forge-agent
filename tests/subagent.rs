@@ -600,3 +600,26 @@ async fn a_worker_that_is_resumed_keeps_the_same_lock() {
     assert!(refused, "{child:#?}");
     assert!(!ran.sessions.parent().unwrap().join("made-by-worker.txt").exists());
 }
+
+/// What the model reads when it decides whether to delegate. A worker costs
+/// tokens and a second context, so the model starts one only when the user or a
+/// skill asks (Codex's rule, from memory of its docs; not re-checked here).
+#[tokio::test]
+async fn the_model_is_told_to_delegate_only_when_asked() {
+    let ran = run(&[("explorer", EXPLORER)], vec![says("done")]).await;
+    let requests = ran.provider.requests();
+    let tool = requests[0]
+        .tools
+        .iter()
+        .find(|t| t.name == "spawn_subagent")
+        .unwrap();
+    let text = tool.description.to_lowercase();
+    assert!(
+        text.contains("only when the user asks or a skill says to"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("use it when the work needs many reads"),
+        "the old invitation to delegate on its own is still there"
+    );
+}

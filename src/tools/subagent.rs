@@ -152,8 +152,9 @@ impl Tool for SpawnSubagent {
     fn description(&self) -> &'static str {
         "Hand a bounded job (explore code, find where something is, review a file, or change \
          the files its profile allows) to a sub-agent that starts with a fresh context and \
-         returns only a short report. Use it when the work needs many reads you do not want \
-         in your own context. Write a complete brief: the sub-agent knows nothing of this \
+         returns only a short report. Use it only when the user asks or a skill says to: a \
+         sub-agent costs a second context, so do not start one on your own for work you can do \
+         yourself. Write a complete brief: the sub-agent knows nothing of this \
          conversation. A sub-agent that can edit must be given `files`, the only paths it may \
          change, and may be given `locked`, paths it may not change even inside those (the \
          test it must make pass). It cannot run commands, and it is never allowed more than \
