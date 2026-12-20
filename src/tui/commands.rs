@@ -21,6 +21,7 @@ pub enum Cmd {
     Connect,
     Model,
     New,
+    Plugins,
     Questions,
     Sessions,
     Skill,
@@ -103,6 +104,13 @@ pub const ALL: &[Command] = &[
         help: "start another task (this session keeps running)",
         cmd: Cmd::New,
         in_session: true,
+    },
+    Command {
+        name: "plugins",
+        aliases: &["plugin"],
+        help: "see installed plugins; turn one on or off",
+        cmd: Cmd::Plugins,
+        in_session: false,
     },
     Command {
         name: "questions",
@@ -255,6 +263,7 @@ mod tests {
                 "keybindings",
                 "model",
                 "new",
+                "plugins",
                 "questions",
                 "sessions",
                 "skill",
@@ -292,6 +301,7 @@ mod tests {
                 "help",
                 "keybindings",
                 "model",
+                "plugins",
                 "sessions",
                 "skill"
             ]

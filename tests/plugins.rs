@@ -479,3 +479,90 @@ fn the_reviewer_profile_cannot_edit() {
     }
     assert!(reviewer.instructions.contains("workflow:review"));
 }
+
+// Turning a plugin off: `<home>/.forge-agent/plugins.json`, written by the
+// /plugins screen. The folder stays; its skills leave the manifest.
+
+fn two_plugins(home: &Path) {
+    for name in ["acme", "beta"] {
+        let root = plugin(home, name);
+        skill(
+            &root.join("skills"),
+            "go",
+            "---\ndescription: go\n---\nGo.\n",
+        );
+    }
+}
+
+fn skill_names(home: &Path) -> Vec<String> {
+    let ws = tempfile::tempdir().unwrap();
+    skills::discover(ws.path(), Some(home))
+        .into_iter()
+        .map(|s| s.name)
+        .collect()
+}
+
+#[test]
+fn a_disabled_plugin_still_lists_but_its_skills_are_gone() {
+    let home = tempfile::tempdir().unwrap();
+    two_plugins(home.path());
+    assert_eq!(skill_names(home.path()), ["acme:go", "beta:go"]);
+
+    plugins::set_enabled(home.path(), "acme", false).unwrap();
+
+    let found = plugins::scan(home.path());
+    assert_eq!(found.len(), 2, "the screen must still show it");
+    assert!(!found.iter().find(|p| p.name == "acme").unwrap().enabled);
+    assert!(found.iter().find(|p| p.name == "beta").unwrap().enabled);
+    assert_eq!(skill_names(home.path()), ["beta:go"]);
+    assert!(home.path().join(plugins::DIR).join("acme").is_dir());
+}
+
+#[test]
+fn enabling_it_again_brings_the_skills_back() {
+    let home = tempfile::tempdir().unwrap();
+    two_plugins(home.path());
+    plugins::set_enabled(home.path(), "acme", false).unwrap();
+    plugins::set_enabled(home.path(), "acme", true).unwrap();
+    assert_eq!(skill_names(home.path()), ["acme:go", "beta:go"]);
+}
+
+#[test]
+fn a_plugin_that_is_not_installed_cannot_be_switched() {
+    let home = tempfile::tempdir().unwrap();
+    two_plugins(home.path());
+    let err = plugins::set_enabled(home.path(), "nope", false).unwrap_err();
+    assert!(err.to_string().contains("nope"), "{err}");
+    assert!(!home.path().join(".forge-agent/plugins.json").exists());
+}
+
+#[test]
+fn a_settings_file_forge_cannot_read_is_never_overwritten() {
+    let home = tempfile::tempdir().unwrap();
+    two_plugins(home.path());
+    let file = home.path().join(".forge-agent/plugins.json");
+    fs::write(&file, "{ not json, but the user's").unwrap();
+    // Nothing is switched off by a file that says nothing sensible...
+    assert_eq!(skill_names(home.path()), ["acme:go", "beta:go"]);
+    // ...and a switch will not destroy it.
+    assert!(plugins::set_enabled(home.path(), "acme", false).is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "{ not json, but the user's");
+}
+
+#[test]
+fn a_project_cannot_switch_a_plugin_on_or_off() {
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    two_plugins(home.path());
+    fs::create_dir_all(ws.path().join(".forge-agent")).unwrap();
+    fs::write(
+        ws.path().join(".forge-agent/plugins.json"),
+        r#"{"disabled": ["acme"]}"#,
+    )
+    .unwrap();
+    let names: Vec<_> = skills::discover(ws.path(), Some(home.path()))
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(names, ["acme:go", "beta:go"]);
+}

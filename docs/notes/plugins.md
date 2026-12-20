@@ -29,3 +29,35 @@ followed, and a file is read only if it still resolves inside its plugin.
 Install, list and remove commands; version pins and updates; profiles from
 plugins (they can name a model or another harness, so they need approval);
 hooks (a decision of their own, with the permission layer).
+
+## The `/plugins` screen (2026-12-20)
+
+`/plugins` lists what is under `~/.forge-agent/plugins/` and turns a plugin on or off from the keyboard, instead of a
+`forge plugin add / list / remove` command line. Keys: ↑↓ pick, Enter details, `d` on or off, Esc back, then close. They are
+in `/keybindings`, not on the footer.
+
+**What Codex does** (read from `codex-rs/tui/src/chatwidget/plugins.rs`, `plugin_catalog.rs` and `cloud_plugins.rs` on
+GitHub, main branch, 2026-12-20; the tail of `plugin_catalog.rs` was seen only as a summary, so details from it are second-hand):
+
+- `/plugins` opens tabs: "All Plugins", "Installed (N)", "OpenAI Curated", one per extra marketplace, and "Add Marketplace".
+  Tab toggles search. Enter opens a detail page ("name · status · marketplace" with Source, Version, Skills, Hooks, Apps,
+  MCP servers). Esc closes.
+- Actions: enable/disable (an `AppEvent` that asks the app-server; error text "Failed to update plugin config for ..."),
+  install and uninstall ("Install this plugin now", "Remove this plugin now"), and for marketplaces `ctrl+r` remove (with a
+  confirm) and `ctrl+u` upgrade (git sources). Adding a marketplace takes "owner/repo, git URL, or local marketplace path".
+- Install has no confirmation step in the TUI code I read.
+- **Not found:** where Codex keeps the enabled state (the `config.toml` key), and where `/plugins` is registered.
+  The `codex plugin add / list / remove / marketplace` command line exists too (`codex plugin --help`, v0.177.1).
+
+**Where forge differs, and why**
+
+- No marketplace tabs: forge has none, and a marketplace is where code from strangers arrives. Install gets its own design.
+- Enabled state is `~/.forge-agent/plugins.json` (`{"disabled": [...]}`), user level only. A project file of the same name is
+  not read, so a repository cannot switch a plugin on. A file forge cannot read switches nothing off, and `set_enabled`
+  never overwrites it.
+- The screen reads the rows back from disk after every change, so what it shows is what the next session loads. A running
+  session keeps its skill list (it is part of the cached prompt); the screen says so.
+- Each row says what forge will not load ("hooks not loaded"), so a plugin never looks like it does more than it does.
+
+**Not built yet:** uninstall (`u`, press twice, only a real folder directly under the plugins folder), install from a local
+folder (`i`), search (Codex's Tab) once the list is long.

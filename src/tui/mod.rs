@@ -19,6 +19,7 @@
 
 mod accounts;
 mod ask;
+mod plugins;
 mod changes;
 mod commands;
 mod config;
@@ -215,6 +216,8 @@ enum Overlay {
     Account(Box<accounts::Flow>),
     /// `/config`.
     Config(Box<config::Config>),
+    /// `/plugins`.
+    Plugins(Box<plugins::Plugins>),
     /// The questions the agent stopped on (`ask_user`).
     Ask(Box<ask::Form>),
 }
@@ -1206,6 +1209,10 @@ impl App {
                         "← → · ↑ ↓ · Space · Enter · Esc",
                         "on the agent's questions: tab · move · mark · pick or next · close",
                     ),
+                    (
+                        "↑ ↓ · Enter · d · Esc",
+                        "on /plugins: pick · details · turn on or off · back or close",
+                    ),
                 ] {
                     rows.push((k.to_owned(), what.to_owned()));
                 }
@@ -1228,6 +1235,12 @@ impl App {
             Cmd::Model => match self.accounts.model() {
                 Ok(flow) => self.overlay = Some(Overlay::Account(Box::new(flow))),
                 Err(why) => self.notify(why),
+            },
+            Cmd::Plugins => match self.skill_dirs.1.clone() {
+                Some(home) => {
+                    self.overlay = Some(Overlay::Plugins(Box::new(plugins::Plugins::open(&home))));
+                }
+                None => self.notify("no home folder, so there is nowhere plugins could be installed".into()),
             },
             Cmd::Questions => self.open_questions(true),
             Cmd::Skill => {
@@ -1336,6 +1349,12 @@ impl App {
         }
         if let Some(Overlay::Config(config)) = &mut self.overlay {
             if let config::Next::Close = config.on_key(key) {
+                self.overlay = None;
+            }
+            return Flow::Continue;
+        }
+        if let Some(Overlay::Plugins(screen)) = &mut self.overlay {
+            if screen.on_key(key) == plugins::Next::Close {
                 self.overlay = None;
             }
             return Flow::Continue;
@@ -1506,6 +1525,7 @@ fn draw_overlay(frame: &mut Frame, area: Rect, overlay: &Overlay, accounts: &acc
     let (title, lines, selected): (String, Vec<Line>, Option<usize>) = match overlay {
         Overlay::Account(flow) => accounts::view(flow, accounts),
         Overlay::Config(config) => config.view(),
+        Overlay::Plugins(screen) => screen.view(),
         // Drawn by the watch screen, not as a box over it.
         Overlay::Ask(_) => return,
         Overlay::Help => {
@@ -2925,6 +2945,58 @@ mod tests {
         assert!(render(&app).contains("any key closes"));
         app.on_key(press(KeyCode::Char('x')), SCREEN);
         assert!(app.overlay.is_none());
+    }
+
+    fn with_plugin_home(app: &mut App) -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join(forge::plugins::DIR).join("acme");
+        std::fs::create_dir_all(root.join("skills/go")).unwrap();
+        std::fs::write(root.join("plugin.json"), r#"{"description":"Acme tools"}"#).unwrap();
+        std::fs::write(root.join("skills/go/SKILL.md"), "---\ndescription: d\n---\nx\n").unwrap();
+        app.skill_dirs = (PathBuf::from("/nonexistent"), Some(home.path().to_owned()));
+        home
+    }
+
+    #[test]
+    fn plugins_opens_the_screen_d_switches_one_off_and_esc_goes_back_then_closes() {
+        let rt = runtime();
+        let mut app = App::new(Path::new("/nonexistent"), rt.handle().clone(), Vec::new());
+        let home = with_plugin_home(&mut app);
+        type_str(&mut app, "/plugins");
+        assert_eq!(app.on_key(press(KeyCode::Enter), SCREEN), Flow::Continue);
+        assert!(matches!(app.overlay, Some(Overlay::Plugins(_))));
+        let shown = render(&app);
+        assert!(shown.contains("acme") && shown.contains("1 skill"), "{shown}");
+
+        app.on_key(press(KeyCode::Char('d')), SCREEN);
+        assert!(forge::plugins::disabled(home.path()).contains("acme"));
+        assert!(render(&app).contains("off"));
+
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        assert!(render(&app).contains("acme:go"));
+        app.on_key(press(KeyCode::Esc), SCREEN);
+        assert!(matches!(app.overlay, Some(Overlay::Plugins(_))), "Esc left the detail only");
+        app.on_key(press(KeyCode::Esc), SCREEN);
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn plugins_without_a_home_folder_says_so_instead_of_opening() {
+        let rt = runtime();
+        let mut app = App::new(Path::new("/nonexistent"), rt.handle().clone(), Vec::new());
+        app.skill_dirs = (PathBuf::from("/nonexistent"), None);
+        type_str(&mut app, "/plugins");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn the_plugin_keys_are_listed_in_keybindings_and_not_on_the_footer() {
+        let rt = runtime();
+        let mut app = App::new(Path::new("/nonexistent"), rt.handle().clone(), Vec::new());
+        type_str(&mut app, "/keybindings");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        assert!(render(&app).contains("on /plugins"), "{}", render(&app));
     }
 
     #[test]

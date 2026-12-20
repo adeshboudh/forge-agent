@@ -47,6 +47,8 @@ const MANIFESTS: [&str; 3] = [
 const MAX_MANIFEST: u64 = 64 * 1024;
 const MAX_PLUGINS: usize = 20;
 const MAX_SKILLS_EACH: usize = 30;
+/// Beside the plugins folder, not inside it: a plugin can never be this file.
+const SETTINGS: &str = ".forge-agent/plugins.json";
 /// Manifest keys, and folders, that mean "this runs something". Said, not loaded.
 const RUNS_CODE: [&str; 5] = ["hooks", "mcpServers", "lspServers", "commands", "agents"];
 
@@ -59,6 +61,9 @@ pub struct Plugin {
     pub root: PathBuf,
     /// What the plugin has that forge does not load, for the listing.
     pub ignored: Vec<String>,
+    /// Off by the user's choice (`set_enabled`). The folder stays; its skills
+    /// are not offered.
+    pub enabled: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -73,6 +78,7 @@ struct Manifest {
 /// skill manifest is part of the cached prefix, so the order must not change).
 /// A folder that is not a valid name, or is a link, is passed over.
 pub fn scan(home: &Path) -> Vec<Plugin> {
+    let off = disabled(home);
     let Ok(entries) = fs::read_dir(home.join(DIR)) else {
         return Vec::new();
     };
@@ -85,7 +91,9 @@ pub fn scan(home: &Path) -> Vec<Plugin> {
             if !is_name(&name) || !entry.file_type().ok()?.is_dir() {
                 return None;
             }
-            Some(open(&name, entry.path()))
+            let mut plugin = open(&name, entry.path());
+            plugin.enabled = !off.contains(&name);
+            Some(plugin)
         })
         .collect();
     found.sort_by(|a, b| a.name.cmp(&b.name));
@@ -118,7 +126,55 @@ fn open(name: &str, root: PathBuf) -> Plugin {
             .filter(|v| !v.is_empty()),
         root,
         ignored,
+        enabled: true,
     }
+}
+
+#[derive(Deserialize, serde::Serialize, Default)]
+struct Settings {
+    #[serde(default)]
+    disabled: Vec<String>,
+}
+
+fn read_settings(home: &Path) -> Result<Settings, String> {
+    let path = home.join(SETTINGS);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Settings::default()),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    serde_json::from_slice(&bytes).map_err(|e| format!("{} is not valid: {e}", path.display()))
+}
+
+/// Names the user switched off. NAIVE: a file that cannot be read switches
+/// nothing off, so a damaged file turns plugins back on rather than hiding
+/// them. `set_enabled` will not write over such a file, so the user's own text
+/// is never lost; the cost is that the screen cannot change anything until the
+/// file is fixed, and says why.
+pub fn disabled(home: &Path) -> std::collections::BTreeSet<String> {
+    read_settings(home)
+        .map(|s| s.disabled.into_iter().collect())
+        .unwrap_or_default()
+}
+
+/// Switch an installed plugin on or off. Only the user's own file is written,
+/// never a project's: a repository must not choose which plugins run.
+pub fn set_enabled(home: &Path, name: &str, enabled: bool) -> Result<(), String> {
+    if !scan(home).iter().any(|p| p.name == name) {
+        return Err(format!("no plugin named \"{name}\" is installed"));
+    }
+    let mut settings = read_settings(home)?;
+    settings.disabled.retain(|n| n != name);
+    if !enabled {
+        settings.disabled.push(name.to_owned());
+        settings.disabled.sort();
+    }
+    let path = home.join(SETTINGS);
+    let text = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    // Write beside it and rename, so a crash leaves the old file, not half a new one.
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, text + "\n").map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 fn read_manifest(path: &Path) -> Option<Manifest> {
@@ -152,36 +208,44 @@ fn clean(text: &str) -> String {
 /// so a plugin cannot point a skill at `~/.ssh` and have it read for the model.
 /// (`skills::read` checks again where the file really leads when it is opened.)
 pub fn skills(home: &Path) -> Vec<Skill> {
+    scan(home)
+        .iter()
+        .filter(|p| p.enabled)
+        .flat_map(skills_of)
+        .collect()
+}
+
+/// One plugin's skills, whether or not it is switched on (the /plugins screen
+/// lists a disabled plugin's skills too).
+pub fn skills_of(plugin: &Plugin) -> Vec<Skill> {
     let mut out = Vec::new();
-    for plugin in scan(home) {
-        let Ok(entries) = fs::read_dir(plugin.root.join("skills")) else {
+    let Ok(entries) = fs::read_dir(plugin.root.join("skills")) else {
+        return out;
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            (is_name(&name) && e.file_type().ok()?.is_dir()).then_some(name)
+        })
+        .collect();
+    names.sort();
+    for name in names.into_iter().take(MAX_SKILLS_EACH) {
+        let path = plugin.root.join("skills").join(&name).join("SKILL.md");
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let Ok(file) = skills::read_plugin(&path, &plugin.root) else {
             continue;
         };
-        let mut names: Vec<String> = entries
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().into_string().ok()?;
-                (is_name(&name) && e.file_type().ok()?.is_dir()).then_some(name)
-            })
-            .collect();
-        names.sort();
-        for name in names.into_iter().take(MAX_SKILLS_EACH) {
-            let path = plugin.root.join("skills").join(&name).join("SKILL.md");
-            if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-                continue;
-            }
-            let Ok(file) = skills::read_plugin(&path, &plugin.root) else {
-                continue;
-            };
-            out.push(Skill {
-                name: format!("{}:{name}", plugin.name),
-                description: skills::description(&file.text),
-                user_only: skills::user_only(&file.text),
-                path,
-                builtin: None,
-                plugin_root: Some(plugin.root.clone()),
-            });
-        }
+        out.push(Skill {
+            name: format!("{}:{name}", plugin.name),
+            description: skills::description(&file.text),
+            user_only: skills::user_only(&file.text),
+            path,
+            builtin: None,
+            plugin_root: Some(plugin.root.clone()),
+        });
     }
     out
 }
