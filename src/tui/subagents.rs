@@ -197,7 +197,7 @@ impl Subs {
                 Paragraph::new(vec![
                     Line::raw(""),
                     Line::styled(
-                        "No sub-agents yet. The main agent starts one with spawn_subagent.",
+                        "No sub-agents yet. The main agent starts one with subagent.",
                         Style::new().fg(DIM),
                     ),
                 ]),
@@ -501,7 +501,7 @@ mod tests {
     fn two_workers(dir: &Path) -> Watch {
         let call = |id: &str| EventPayload::ToolCall {
             id: id.into(),
-            tool: "spawn_subagent".into(),
+            tool: "subagent".into(),
             args: json!({}),
         };
         let began = |id: &str, n: u32, profile: &str, brief: &str| EventPayload::SubagentStart {
@@ -688,6 +688,6 @@ mod tests {
         assert!(shown(&subs, 120, 24).contains("waiting for its log"));
         parent.subagents.clear();
         let empty = Subs::open(dir.path(), &parent);
-        assert!(shown(&empty, 120, 24).contains("starts one with spawn_subagent"));
+        assert!(shown(&empty, 120, 24).contains("starts one with subagent"));
     }
 }

@@ -771,7 +771,7 @@ Two-tier compaction, resume, `--detach`, `forge ps`, `forge attach`, `ratatui` v
 
 ### Checkpoint 5: subagents and isolation
 
-OS sandbox, after which `WORK` may run build and test commands unasked. A git worktree per parallel session (`.wt/<session-id>`). `spawn_subagent` for bounded jobs (explore, run tests, review) with restricted tools and a fresh context, returning only a summary.
+OS sandbox, after which `WORK` may run build and test commands unasked. A git worktree per parallel session (`.wt/<session-id>`). `subagent` for bounded jobs (explore, run tests, review) with restricted tools and a fresh context, returning only a summary.
 
 Provider switching and persistent memory stay separate modules and block nothing above.
 

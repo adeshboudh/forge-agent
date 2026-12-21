@@ -110,19 +110,19 @@ environment variable is used in preference to a stored one.
 
 ### Plugins
 
-The first time the screen opens, forge offers the `workflow` plugin (skills to clarify, plan, build and review). It
+The first time the screen opens, forge offers the `quince` plugin (skills to clarify, plan, build and review). It
 reads the plugin first and copies nothing until you confirm, asks once, and never updates it for you. Skip it and
 install it later with the line below.
 
 A plugin is a folder of skills. One line installs one from GitHub:
 
 ```bash
-forge plugin install adeshboudh/workflow
+forge plugin install adeshboudh/quince
 ```
 
 It looks first: it clones the repository, prints the skills it holds, what will not load (hooks, MCP
 servers: they run programs, so forge lists them and never starts them) and what it left out (links,
-files that look like secrets), then asks `Install workflow? [y/N]`. Nothing is copied before the `y`, and
+files that look like secrets), then asks `Install quince? [y/N]`. Nothing is copied before the `y`, and
 nothing in the plugin is ever run. With no terminal (a script) it refuses unless you add `--yes`, and it
 refuses before it downloads anything. `--as NAME` names it. It never overwrites: an installed name must
 be removed first. Only public `https://` repositories are cloned. `forge plugin list` shows what you have; `forge plugin remove NAME` deletes one after a `[y/N]` (or `--yes`),
@@ -134,9 +134,9 @@ then `i` (install) or `m` (a marketplace).
 One skill is a folder with a `SKILL.md`. This works like `npx skills add` from skills.sh:
 
 ```bash
-forge skill install adeshboudh/workflow --list          # what is in it, nothing copied
-forge skill install adeshboudh/workflow -s clarify      # one skill, asks [y/N] first
-forge skill install adeshboudh/workflow -s '*' -g       # all of them, for every project
+forge skill install adeshboudh/quince --list          # what is in it, nothing copied
+forge skill install adeshboudh/quince -s clarify      # one skill, asks [y/N] first
+forge skill install adeshboudh/quince -s '*' -g       # all of them, for every project
 ```
 
 It looks in the folder itself, `skills/`, `.agents/skills`, `.forge-agent/skills` and `.claude/skills`
@@ -165,7 +165,7 @@ different server.
 ## What it can do
 
 **Tools:** `list_directory`, `find_files`, `grep`, `read_file`, `edit_file`, `write_file`, `bash`,
-`todo_write`, `load_skill` and `spawn_subagent`.
+`todo_write`, `load_skill` and `subagent`.
 
 **Context:** it loads `AGENTS.md` from the current directory and offers skills from
 `.forge-agent/skills/` (in the project or your home directory). Long sessions are compacted in two

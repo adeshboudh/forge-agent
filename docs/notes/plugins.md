@@ -163,7 +163,7 @@ line; `src/plugin_cli.rs` is a front for the same `fetch_from`, `preview` and `i
   named with an escape code cannot move your cursor or rewrite the screen.
 - Ctrl-C sets the cancel flag the clone watches: git is killed and the scratch clone deleted. Checked by hand with `timeout -s INT`.
 - Exit codes: 0 installed; 1 not installed (declined, refused, failed); 2 invoked wrongly (bad target, nobody to ask).
-- Checked against github.com with a throwaway `HOME`: `forge plugin install adeshboudh/workflow` in a pseudo-terminal, answering `n`
+- Checked against github.com with a throwaway `HOME`: `forge plugin install adeshboudh/quince` in a pseudo-terminal, answering `n`
   (nothing installed) and `y` (6 skills, no `.git`, no scratch left); with no terminal (exit 2, no `.forge-agent` created); twice
   (already installed).
 
@@ -207,7 +207,7 @@ have said so below.
 - Evidence: 16 tests in `tests/skill_cli.rs`; break-it checks (consent off, cleaning off, secrets copied,
   overwrite check off) each failed a test. Links copied: no test failed, because a link is also refused by
   the "not a regular file" branch and by the check at copy time; three layers, so no single one is proven.
-- Real run on `adeshboudh/workflow` with a throwaway HOME: `--list` (6 skills), no terminal (exit 2),
+- Real run on `adeshboudh/quince` with a throwaway HOME: `--list` (6 skills), no terminal (exit 2),
   `-s clarify -s review --yes` (two folders), a second install (exit 1, already installed).
 
 ### `forge skill list` and `remove` (2026-12-20)
@@ -255,19 +255,19 @@ have said so below.
   break-it check on the two-press rule or the removal guards (see above for why), and not run in a live
   terminal.
 
-## The workflow plugin is not in this repository (2026-12-20)
+## The quince plugin is not in this repository (2026-12-20)
 
-forge is a standalone harness. The `workflow` plugin (six skills and the writer and reviewer profiles) lives in
-`adeshboudh/workflow` and is installed like any plugin: `forge plugin install adeshboudh/workflow`. The copy that used to
-sit in `plugins/workflow` is deleted, so it cannot drift from the real one. Nothing updates a plugin on its own: to take
+forge is a standalone harness. The `quince` plugin (six skills and the writer and reviewer profiles) lives in
+`adeshboudh/quince` and is installed like any plugin: `forge plugin install adeshboudh/quince`. The copy that used to
+sit in `plugins/quince` is deleted, so it cannot drift from the real one. Nothing updates a plugin on its own: to take
 a new version you remove it and install it again (`forge plugin update` is not built, because nothing records where an
 installed plugin came from).
 
 What the copy was for besides shipping: 16 tests read the skills' text (the manager tells a writer to load `build`, a
 reviewer cannot edit, `clarify` says what it did not read). They are the plugin's content, so they moved to
-`tests/workflow_plugin.rs`, `#[ignore]`d, and run against a checkout:
+`tests/quince_plugin.rs`, `#[ignore]`d, and run against a checkout:
 
-    FORGE_WORKFLOW_PLUGIN=/path/to/workflow cargo test --test workflow_plugin -- --ignored
+    FORGE_QUINCE_PLUGIN=/path/to/quince cargo test --test quince_plugin -- --ignored
 
 Checked: all 16 pass against a local copy of the public repository at its latest commit. The harness tests that need
 a plugin (47 in `tests/plugins.rs`) build their own small ones and do not need the real one. Cost: a plain `cargo test`
@@ -275,14 +275,23 @@ no longer notices a change to the plugin's wording; whoever edits the plugin run
 
 ### First-run offer (2026-12-20)
 
-The first time the screen opens (no prompt, no `--session`) with no `workflow` plugin installed, forge opens the `/plugins`
-install prompt with `https://github.com/adeshboudh/workflow` filled in (`App::offer_workflow`, `Plugins::offer`). It reuses the
+The first time the screen opens (no prompt, no `--session`) with no `quince` plugin installed, forge opens the `/plugins`
+install prompt with `https://github.com/adeshboudh/quince` filled in (`App::offer_plugin`, `Plugins::offer`). It reuses the
 whole look-then-confirm path, so nothing is copied until the second Enter, and the preview shows the commit and the skills.
 Chosen over an installer step (`install.sh` running `forge plugin install`) because npm, Homebrew, Scoop, winget, AUR and Nix
 run no install scripts, and over document-only because a new user may never find it. It is asked once: the marker
-`~/.forge-agent/offered-workflow` is written before the screen opens, so a no, a failed clone or an Esc is not repeated; if the
+`~/.forge-agent/offered-quince` is written before the screen opens, so a no, a failed clone or an Esc is not repeated; if the
 marker cannot be written there is no offer (it would repeat every start). NAIVE: no "ask again later", no record of which
 version was offered, and `forge plugin update` does not exist, so a new version is taken by removing and installing again.
 Evidence: 4 unit tests, a real-binary test in a pseudo-terminal (`tests/tui_cli.rs`: offered, nothing installed after Esc, not
 offered on the second run; the other pseudo-terminal tests start as a second run), and by hand against github.com with a
-throwaway HOME: Enter cloned it and showed "Install workflow? 6 skills, commit d4ba106" with nothing copied.
+throwaway HOME: Enter cloned it and showed "Install quince? 6 skills, commit d4ba106" with nothing copied.
+
+## Bare skill names find a plugin's skill (2026-12-21)
+
+Forge shows a plugin's skills as `<plugin>:<skill>`, but skills written for other harnesses (Claude Code, OpenCode, Pi,
+installed with `npx skills add`) name each other bare: "load the `plan` skill". So `skills::find` (used by `load_skill`
+and `/skill`) tries the exact name first, then a bare name that matches exactly one plugin skill. Two plugins with the
+same bare name is a guess, so the answer is none and the error lists the full names. A project or user skill of the same
+bare name is an exact match and always wins. A user-only skill is still hidden from the model: `load_skill` filters
+before it looks. Toy part: no way yet to say which plugin a bare name should mean when two have it.

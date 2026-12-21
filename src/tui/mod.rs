@@ -83,9 +83,9 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 /// get back to it.
 /// The plugin forge offers on first run, where it comes from, and the file that records
 /// that it was offered. The harness does not ship it; it is installed like any plugin.
-const OFFERED_PLUGIN: &str = "workflow";
-const OFFERED_SOURCE: &str = "https://github.com/adeshboudh/workflow";
-const OFFER_MARKER: &str = "offered-workflow";
+const OFFERED_PLUGIN: &str = "quince";
+const OFFERED_SOURCE: &str = "https://github.com/adeshboudh/quince";
+const OFFER_MARKER: &str = "offered-quince";
 
 pub fn run(
     sessions: &Path,
@@ -104,7 +104,7 @@ pub fn run(
     }
     app.graphics = graphics::detect(|name| std::env::var(name).ok());
     if session_is_none && prompt_is_none {
-        app.offer_workflow();
+        app.offer_plugin();
     }
     let mut terminal = ratatui::init();
     // Without this a pasted line break arrives as an Enter keypress and sends
@@ -1232,13 +1232,13 @@ impl App {
         Flow::Continue
     }
 
-    /// The first time the screen opens with no `workflow` plugin, offer it: the install
+    /// The first time the screen opens with no `quince` plugin, offer it: the install
     /// prompt with its address filled in. Asked once, ever: the marker is written before
     /// the offer is shown, so a no, an Esc or a failed clone is not asked again (the
     /// plugin stays one `/plugins` away). If the marker cannot be written, no offer is
     /// made, because an offer that cannot be remembered would repeat on every start.
     /// Nothing is installed here; the screen it opens does the looking and the asking.
-    fn offer_workflow(&mut self) {
+    fn offer_plugin(&mut self) {
         let Some(home) = self.skill_dirs.1.clone() else { return };
         if forge::plugins::scan(&home).iter().any(|p| p.name == OFFERED_PLUGIN) {
             return;
@@ -3158,23 +3158,23 @@ mod tests {
         assert!(shown.contains("type /rename"), "{shown}");
     }
 
-    // The first-run offer of the workflow plugin.
+    // The first-run offer of the quince plugin.
 
     fn offered(home: &Path) -> bool {
         let rt = runtime();
         let dir = tempfile::tempdir().unwrap();
         let mut app = App::new(dir.path(), rt.handle().clone(), Vec::new());
         app.skill_dirs = (PathBuf::from("/nonexistent"), Some(home.to_owned()));
-        app.offer_workflow();
+        app.offer_plugin();
         matches!(app.overlay, Some(Overlay::Plugins(_)))
     }
 
     #[test]
-    fn the_workflow_plugin_is_offered_once_and_never_again() {
+    fn the_quince_plugin_is_offered_once_and_never_again() {
         let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(home.path().join(".forge-agent")).unwrap();
         assert!(offered(home.path()), "first run: offered");
-        assert!(home.path().join(".forge-agent/offered-workflow").exists());
+        assert!(home.path().join(".forge-agent/offered-quince").exists());
         assert!(!offered(home.path()), "second run: the marker says it was asked");
         // And nothing was installed by being asked.
         assert!(!home.path().join(forge::plugins::DIR).exists());
@@ -3183,12 +3183,12 @@ mod tests {
     #[test]
     fn it_is_not_offered_when_the_plugin_is_there_or_the_answer_cannot_be_remembered() {
         let has = tempfile::tempdir().unwrap();
-        let plugin = has.path().join(forge::plugins::DIR).join("workflow/skills/x");
+        let plugin = has.path().join(forge::plugins::DIR).join("quince/skills/x");
         std::fs::create_dir_all(&plugin).unwrap();
         std::fs::write(plugin.join("SKILL.md"), "---\ndescription: d\n---\nx\n").unwrap();
         std::fs::create_dir_all(has.path().join(".forge-agent")).unwrap();
         assert!(!offered(has.path()), "already installed");
-        assert!(!has.path().join(".forge-agent/offered-workflow").exists(), "no marker written for nothing");
+        assert!(!has.path().join(".forge-agent/offered-quince").exists(), "no marker written for nothing");
         // The marker cannot be written (the config folder is a file): it would repeat. No offer.
         let stuck = tempfile::tempdir().unwrap();
         std::fs::write(stuck.path().join(".forge-agent"), "").unwrap();

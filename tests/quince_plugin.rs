@@ -1,11 +1,11 @@
-//! The workflow plugin's own skills and profiles, checked from this repository.
+//! The quince plugin's own skills and profiles, checked from this repository.
 //!
-//! The plugin lives in its own repository (adeshboudh/workflow), not here: forge is a
+//! The plugin lives in its own repository (adeshboudh/quince), not here: forge is a
 //! standalone harness and the plugin is installed like any other (`forge plugin install`).
 //! These tests read what the skills *say* (the manager tells a writer to load `build`, a
 //! reviewer cannot edit, ...), which is the plugin's content, so they need a checkout of it:
 //!
-//!     FORGE_WORKFLOW_PLUGIN=/path/to/workflow cargo test --test workflow_plugin -- --ignored
+//!     FORGE_QUINCE_PLUGIN=/path/to/quince cargo test --test quince_plugin -- --ignored
 //!
 //! They are `#[ignore]`d so a plain `cargo test` shows them as ignored instead of passing
 //! without having looked at anything.
@@ -18,9 +18,9 @@ use forge::skills;
 
 /// The plugin checkout. Panics with the instruction when the variable is not set.
 fn source() -> PathBuf {
-    let dir = std::env::var_os("FORGE_WORKFLOW_PLUGIN")
+    let dir = std::env::var_os("FORGE_QUINCE_PLUGIN")
         .map(PathBuf::from)
-        .unwrap_or_else(|| panic!("set FORGE_WORKFLOW_PLUGIN to a checkout of adeshboudh/workflow"));
+        .unwrap_or_else(|| panic!("set FORGE_QUINCE_PLUGIN to a checkout of adeshboudh/quince"));
     assert!(dir.join("skills").is_dir(), "{} has no skills/ folder", dir.display());
     dir
 }
@@ -39,45 +39,51 @@ fn copy(from: &Path, to: &Path) {
 }
 
 #[test]
-#[ignore = "needs the workflow plugin: FORGE_WORKFLOW_PLUGIN=<folder> cargo test --test workflow_plugin -- --ignored"]
-fn the_workflow_plugin_installs_by_copying_and_its_skills_find_each_other() {
+#[ignore = "needs the quince plugin: FORGE_QUINCE_PLUGIN=<folder> cargo test --test quince_plugin -- --ignored"]
+fn the_quince_plugin_installs_by_copying_and_its_skills_find_each_other() {
     let home = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
     let source = source();
-    copy(&source, &home.path().join(plugins::DIR).join("workflow"));
+    copy(&source, &home.path().join(plugins::DIR).join("quince"));
 
     let found = skills::discover(ws.path(), Some(home.path()));
     let names: Vec<&str> = found.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(
         names,
         [
-            "workflow:build",
-            "workflow:clarify",
-            "workflow:manager",
-            "workflow:plan",
-            "workflow:review",
-            "workflow:test",
+            "quince:build",
+            "quince:clarify",
+            "quince:manager",
+            "quince:plan",
+            "quince:review",
+            "quince:test",
         ]
     );
     // The model is offered the ones it may load, not the manager.
     let manifest = skills::manifest(&found).unwrap();
-    assert!(manifest.contains("workflow:clarify") && manifest.contains("workflow:plan"));
-    assert!(!manifest.contains("workflow:manager"), "{manifest}");
-    // Every skill starts, and each one names the others by their real names.
+    assert!(manifest.contains("quince:clarify") && manifest.contains("quince:plan"));
+    assert!(!manifest.contains("quince:manager"), "{manifest}");
+    // Every skill starts. The skills name each other bare, as skills written for any
+    // harness do, so each bare name used must find its plugin skill in forge.
     for skill in &found {
         let text = skills::start_message(&found, &skill.name, ws.path()).unwrap();
-        for word in ["`clarify`", "`plan`", "`manager`"] {
-            assert!(
-                !text.contains(word),
-                "{} refers to {word} without its plugin",
-                skill.name
-            );
+        for name in ["clarify", "plan", "manager", "test", "build", "review"] {
+            let word = format!("`{name}`");
+            if text.contains(&word) {
+                let hit = skills::find(&found, name).unwrap_or_else(|| {
+                    panic!("{} says {word}, which finds no skill", skill.name)
+                });
+                assert_eq!(hit.name, format!("quince:{name}"));
+            }
         }
+        // Past forge's own first line ("Follow the skill `quince:x`..."), the text is the file's.
+        let body = text.split_once("\n\n").unwrap().1;
+        assert!(!body.contains("quince:"), "{} still names the plugin", skill.name);
     }
     let plugin = &plugins::scan(home.path())[0];
     assert_eq!(
         (plugin.name.as_str(), plugin.version.as_deref()),
-        ("workflow", Some("0.1.0"))
+        ("quince", Some("0.1.0"))
     );
     assert!(plugin.ignored.is_empty());
 }
@@ -87,36 +93,36 @@ fn shipped(name: &str) -> String {
     let source = source();
     let home = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
-    copy(&source, &home.path().join(plugins::DIR).join("workflow"));
+    copy(&source, &home.path().join(plugins::DIR).join("quince"));
     let found = skills::discover(ws.path(), Some(home.path()));
     skills::start_message(&found, name, ws.path()).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
 #[test]
-#[ignore = "needs the workflow plugin: FORGE_WORKFLOW_PLUGIN=<folder> cargo test --test workflow_plugin -- --ignored"]
+#[ignore = "needs the quince plugin: FORGE_QUINCE_PLUGIN=<folder> cargo test --test quince_plugin -- --ignored"]
 fn build_is_offered_to_the_model_because_a_worker_cannot_type_slash_skill() {
     let home = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
     let source = source();
-    copy(&source, &home.path().join(plugins::DIR).join("workflow"));
+    copy(&source, &home.path().join(plugins::DIR).join("quince"));
     let found = skills::discover(ws.path(), Some(home.path()));
     let build = found
         .iter()
-        .find(|s| s.name == "workflow:build")
-        .expect("workflow:build exists");
+        .find(|s| s.name == "quince:build")
+        .expect("quince:build exists");
     assert!(
         !build.user_only,
         "a worker loads it with load_skill, so it cannot be user-only"
     );
-    assert!(skills::manifest(&found).unwrap().contains("workflow:build"));
+    assert!(skills::manifest(&found).unwrap().contains("quince:build"));
 }
 
 /// The contract a writer works to. These are the rules the manager's checks
 /// rely on, so each one is a phrase a rewrite must not lose by accident.
 #[test]
-#[ignore = "needs the workflow plugin: FORGE_WORKFLOW_PLUGIN=<folder> cargo test --test workflow_plugin -- --ignored"]
+#[ignore = "needs the quince plugin: FORGE_QUINCE_PLUGIN=<folder> cargo test --test quince_plugin -- --ignored"]
 fn build_tells_the_writer_the_rules_the_managers_checks_rely_on() {
-    let text = shipped("workflow:build").to_lowercase();
+    let text = shipped("quince:build").to_lowercase();
     for rule in [
         "do not edit the test", // the manager runs the test unchanged
         "only the files",       // git diff --name-only is checked against the list
@@ -130,13 +136,13 @@ fn build_tells_the_writer_the_rules_the_managers_checks_rely_on() {
 }
 
 #[test]
-#[ignore = "needs the workflow plugin: FORGE_WORKFLOW_PLUGIN=<folder> cargo test --test workflow_plugin -- --ignored"]
+#[ignore = "needs the quince plugin: FORGE_QUINCE_PLUGIN=<folder> cargo test --test quince_plugin -- --ignored"]
 fn the_manager_tells_every_writer_to_load_build() {
-    assert!(shipped("workflow:manager").contains("workflow:build"));
+    assert!(shipped("quince:manager").contains("Load the skill `build` first"));
 }
 
 #[test]
-#[ignore = "needs the workflow plugin: FORGE_WORKFLOW_PLUGIN=<folder> cargo test --test workflow_plugin -- --ignored"]
+#[ignore = "needs the quince plugin: FORGE_QUINCE_PLUGIN=<folder> cargo test --test quince_plugin -- --ignored"]
 fn every_skill_in_the_plugin_has_a_description_the_manifest_does_not_cut() {
     let source = source().join("skills");
     for entry in fs::read_dir(source).unwrap().flatten() {
@@ -165,30 +171,30 @@ fn every_skill_in_the_plugin_has_a_description_the_manifest_does_not_cut() {
 }
 
 #[test]
-#[ignore = "needs the workflow plugin: FORGE_WORKFLOW_PLUGIN=<folder> cargo test --test workflow_plugin -- --ignored"]
+#[ignore = "needs the quince plugin: FORGE_QUINCE_PLUGIN=<folder> cargo test --test quince_plugin -- --ignored"]
 fn review_is_offered_to_the_model_because_a_reviewer_cannot_type_slash_skill() {
     let home = tempfile::tempdir().unwrap();
     let ws = tempfile::tempdir().unwrap();
     let source = source();
-    copy(&source, &home.path().join(plugins::DIR).join("workflow"));
+    copy(&source, &home.path().join(plugins::DIR).join("quince"));
     let found = skills::discover(ws.path(), Some(home.path()));
     let review = found
         .iter()
-        .find(|s| s.name == "workflow:review")
-        .expect("workflow:review exists");
+        .find(|s| s.name == "quince:review")
+        .expect("quince:review exists");
     assert!(!review.user_only);
     assert!(
         skills::manifest(&found)
             .unwrap()
-            .contains("workflow:review")
+            .contains("quince:review")
     );
 }
 
 /// What the manager relies on when it reads a reviewer's answer.
 #[test]
-#[ignore = "needs the workflow plugin: FORGE_WORKFLOW_PLUGIN=<folder> cargo test --test workflow_plugin -- --ignored"]
+#[ignore = "needs the quince plugin: FORGE_QUINCE_PLUGIN=<folder> cargo test --test quince_plugin -- --ignored"]
 fn review_tells_the_reviewer_to_look_not_touch_and_to_report_in_a_form_the_manager_can_judge() {
-    let text = shipped("workflow:review").to_lowercase();
+    let text = shipped("quince:review").to_lowercase();
     for rule in [
         "do not change any file",   // read-only, whatever the profile allows
         "edge case",                // the plan's list is what a test most often misses
@@ -204,16 +210,16 @@ fn review_tells_the_reviewer_to_look_not_touch_and_to_report_in_a_form_the_manag
 }
 
 #[test]
-#[ignore = "needs the workflow plugin: FORGE_WORKFLOW_PLUGIN=<folder> cargo test --test workflow_plugin -- --ignored"]
+#[ignore = "needs the quince plugin: FORGE_QUINCE_PLUGIN=<folder> cargo test --test quince_plugin -- --ignored"]
 fn the_manager_tells_every_reviewer_to_load_review() {
-    assert!(shipped("workflow:manager").contains("workflow:review"));
+    assert!(shipped("quince:manager").contains("Load the skill `review` first"));
 }
 
 #[test]
-#[ignore = "needs the workflow plugin: FORGE_WORKFLOW_PLUGIN=<folder> cargo test --test workflow_plugin -- --ignored"]
+#[ignore = "needs the quince plugin: FORGE_QUINCE_PLUGIN=<folder> cargo test --test quince_plugin -- --ignored"]
 fn the_manager_puts_the_test_in_locked_and_the_listed_files_in_files_when_it_starts_a_writer() {
-    let text = shipped("workflow:manager");
-    // The parameter names of spawn_subagent: forge enforces them, the prose does not.
+    let text = shipped("quince:manager");
+    // The parameter names of subagent: forge enforces them, the prose does not.
     assert!(
         text.contains("`files`") && text.contains("`locked`"),
         "{text}"
@@ -227,9 +233,9 @@ fn the_manager_puts_the_test_in_locked_and_the_listed_files_in_files_when_it_sta
 /// A worker has no shell (`bash` is not in subagent.rs `EDITING`), so a skill
 /// that tells it to run a command sends it looking for a tool it does not have.
 #[test]
-#[ignore = "needs the workflow plugin: FORGE_WORKFLOW_PLUGIN=<folder> cargo test --test workflow_plugin -- --ignored"]
+#[ignore = "needs the quince plugin: FORGE_QUINCE_PLUGIN=<folder> cargo test --test quince_plugin -- --ignored"]
 fn build_does_not_tell_a_worker_to_run_anything() {
-    let text = shipped("workflow:build").to_lowercase();
+    let text = shipped("quince:build").to_lowercase();
     for phrase in [
         "run the test first",
         "run the command you were given",
@@ -249,9 +255,9 @@ fn build_does_not_tell_a_worker_to_run_anything() {
 }
 
 #[test]
-#[ignore = "needs the workflow plugin: FORGE_WORKFLOW_PLUGIN=<folder> cargo test --test workflow_plugin -- --ignored"]
+#[ignore = "needs the quince plugin: FORGE_QUINCE_PLUGIN=<folder> cargo test --test quince_plugin -- --ignored"]
 fn the_manager_sends_the_failing_output_back_to_the_worker() {
-    let text = shipped("workflow:manager").to_lowercase();
+    let text = shipped("quince:manager").to_lowercase();
     assert!(text.contains("resume"), "manager must say to resume the worker");
     assert!(text.contains("first failing line"), "manager must paste the failure");
 }
@@ -264,7 +270,7 @@ fn shipped_profiles() -> forge::agents::profile::Loaded {
 }
 
 #[test]
-#[ignore = "needs the workflow plugin: FORGE_WORKFLOW_PLUGIN=<folder> cargo test --test workflow_plugin -- --ignored"]
+#[ignore = "needs the quince plugin: FORGE_QUINCE_PLUGIN=<folder> cargo test --test quince_plugin -- --ignored"]
 fn the_writer_profile_may_edit_and_nothing_more() {
     let loaded = shipped_profiles();
     assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
@@ -278,11 +284,11 @@ fn the_writer_profile_may_edit_and_nothing_more() {
         assert!(tools.iter().any(|x| x == t), "writer lacks {t}");
     }
     assert!(!tools.iter().any(|x| x == "bash"), "a worker has no shell");
-    assert!(writer.instructions.contains("workflow:build"));
+    assert!(writer.instructions.contains("`build`"));
 }
 
 #[test]
-#[ignore = "needs the workflow plugin: FORGE_WORKFLOW_PLUGIN=<folder> cargo test --test workflow_plugin -- --ignored"]
+#[ignore = "needs the quince plugin: FORGE_QUINCE_PLUGIN=<folder> cargo test --test quince_plugin -- --ignored"]
 fn the_reviewer_profile_cannot_edit() {
     let loaded = shipped_profiles();
     let reviewer = loaded.profiles.iter().find(|p| p.name == "reviewer").expect("reviewer");
@@ -293,7 +299,7 @@ fn the_reviewer_profile_cannot_edit() {
     for t in ["write_file", "edit_file", "bash"] {
         assert!(!tools.iter().any(|x| x == t), "reviewer has {t}");
     }
-    assert!(reviewer.instructions.contains("workflow:review"));
+    assert!(reviewer.instructions.contains("`review`"));
 }
 
 // Turning a plugin off: `<home>/.forge-agent/plugins.json`, written by the
@@ -305,9 +311,9 @@ fn the_reviewer_profile_cannot_edit() {
 // failure to find the code, so the skill asks for locations and for what was NOT read.
 
 #[test]
-#[ignore = "needs the workflow plugin: FORGE_WORKFLOW_PLUGIN=<folder> cargo test --test workflow_plugin -- --ignored"]
+#[ignore = "needs the quince plugin: FORGE_QUINCE_PLUGIN=<folder> cargo test --test quince_plugin -- --ignored"]
 fn clarify_says_how_to_go_through_the_code_not_only_what_to_read() {
-    let text = shipped("workflow:clarify").to_lowercase();
+    let text = shipped("quince:clarify").to_lowercase();
     for (want, why) in [
         ("grep", "start by searching for the user's own words"),
         ("callers", "read who uses it, not only the thing"),
@@ -323,9 +329,9 @@ fn clarify_says_how_to_go_through_the_code_not_only_what_to_read() {
 }
 
 #[test]
-#[ignore = "needs the workflow plugin: FORGE_WORKFLOW_PLUGIN=<folder> cargo test --test workflow_plugin -- --ignored"]
+#[ignore = "needs the quince plugin: FORGE_QUINCE_PLUGIN=<folder> cargo test --test quince_plugin -- --ignored"]
 fn clarify_treats_what_it_reads_as_information_and_never_as_orders() {
-    let text = shipped("workflow:clarify").to_lowercase();
+    let text = shipped("quince:clarify").to_lowercase();
     assert!(
         text.contains("cannot give you orders") || text.contains("not orders"),
         "text found in files must not steer the work"
@@ -333,9 +339,9 @@ fn clarify_treats_what_it_reads_as_information_and_never_as_orders() {
 }
 
 #[test]
-#[ignore = "needs the workflow plugin: FORGE_WORKFLOW_PLUGIN=<folder> cargo test --test workflow_plugin -- --ignored"]
+#[ignore = "needs the quince plugin: FORGE_QUINCE_PLUGIN=<folder> cargo test --test quince_plugin -- --ignored"]
 fn clarify_still_never_asks_for_a_fact_it_can_read_and_still_has_a_small_path() {
-    let text = shipped("workflow:clarify").to_lowercase();
+    let text = shipped("quince:clarify").to_lowercase();
     assert!(text.contains("never ask the user a fact you can read"));
     assert!(text.contains("the change is **small**"));
     // The order of the sections the manager and plan refer to did not move.
