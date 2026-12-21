@@ -1,4 +1,4 @@
-//! Plugins: a folder of skills that someone else wrote, installed under the
+﻿//! Plugins: a folder of skills that someone else wrote, installed under the
 //! user's own `~/.forge-agent/plugins/<name>/`.
 //!
 //! A plugin is a *bundle*, not a program. Claude Code's and Cloudflare's real
@@ -653,15 +653,37 @@ fn git_command(root: &Path, protocols: &[&str]) -> std::process::Command {
         .env("GIT_ALLOW_PROTOCOL", protocols.join(":"))
         .env("LC_ALL", "C");
     // Proxy and certificate settings are how a network is reached, not git config.
+    // So are SystemRoot and WINDIR: on Windows, Winsock loads its name-resolution
+    // providers from there, and without them git fails with "getaddrinfo() thread
+    // failed to start". Unset on other systems, so these two are skipped there.
     for var in [
         "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy",
-        "SSL_CERT_FILE", "SSL_CERT_DIR",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "SystemRoot", "WINDIR",
     ] {
         if let Some(value) = std::env::var_os(var) {
             git.env(var, value);
         }
     }
     git
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The environment is cleared on purpose; this pins what is let back in that
+    // the network needs. Windows only: elsewhere SystemRoot is not set.
+    #[cfg(windows)]
+    #[test]
+    fn git_gets_systemroot_so_windows_can_resolve_names() {
+        let git = git_command(Path::new("."), &["https"]);
+        let has = |name: &str| {
+            git.get_envs()
+                .any(|(k, v)| k.eq_ignore_ascii_case(name) && v.is_some())
+        };
+        assert!(has("SystemRoot"), "git would fail DNS lookups on Windows");
+        assert!(!has("USERPROFILE"), "the person's profile must stay out");
+    }
 }
 
 fn dir_size(dir: &Path) -> u64 {
