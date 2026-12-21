@@ -130,6 +130,28 @@ pub fn discover(workspace_root: &Path, home: Option<&Path>) -> Vec<Skill> {
         .collect()
 }
 
+/// Find a skill by the name the user or the model gave.
+///
+/// Exact first, so a project or user skill is never replaced. Failing that, a
+/// bare name (`plan`) finds the one plugin skill called `<plugin>:plan`: skills
+/// written for other harnesses name each other bare, since only forge puts the
+/// plugin's name in front. Two plugins with the same bare name is a guess, so
+/// the answer is none and the caller lists the full names.
+pub fn find<'a>(
+    skills: impl IntoIterator<Item = &'a Skill> + Clone,
+    name: &str,
+) -> Option<&'a Skill> {
+    if let Some(exact) = skills.clone().into_iter().find(|s| s.name == name) {
+        return Some(exact);
+    }
+    let suffix = format!(":{name}");
+    let mut plugin_skills = skills
+        .into_iter()
+        .filter(|s| s.plugin_root.is_some() && s.name.ends_with(&suffix));
+    let first = plugin_skills.next()?;
+    plugin_skills.next().is_none().then_some(first)
+}
+
 /// A skill as the text of a message the user sends: what `/skill <name>` puts
 /// in the conversation. The user chose it by name, so it is theirs to start
 /// even when it is user-only (that flag keeps the *model* from loading it).
@@ -145,7 +167,7 @@ pub fn start_message(
     name: &str,
     workspace_root: &Path,
 ) -> Result<String, String> {
-    let Some(skill) = skills.iter().find(|s| s.name == name) else {
+    let Some(skill) = find(skills, name) else {
         let known: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
         return Err(format!(
             "unknown skill {name}. Skills: {}",

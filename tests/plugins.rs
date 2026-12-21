@@ -902,3 +902,37 @@ fn a_sha_fetch_is_pinned_like_a_clone() {
     let dd = branch.iter().position(|a| a == "--").unwrap();
     assert!(branch.iter().position(|a| a == "--branch=v1").unwrap() < dd);
 }
+
+/// Skills written for other harnesses name each other by the bare skill name
+/// (`plan`), because only forge puts a plugin's name in front. A bare name that
+/// matches nothing exactly finds the plugin skill, but only when one does.
+#[test]
+fn a_bare_skill_name_finds_the_one_plugin_skill_with_that_name() {
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let root = plugin(home.path(), "acme");
+    skill(&root.join("skills"), "plan", "---\ndescription: d\n---\nPlan it.\n");
+    let found = skills::discover(ws.path(), Some(home.path()));
+    let text = skills::start_message(&found, "plan", ws.path()).unwrap();
+    assert!(text.contains("Plan it."), "{text}");
+    assert_eq!(skills::find(&found, "plan").unwrap().name, "acme:plan");
+}
+
+#[test]
+fn a_bare_name_two_plugins_share_is_not_guessed_and_an_exact_name_still_wins() {
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    for p in ["acme", "beta"] {
+        let root = plugin(home.path(), p);
+        skill(&root.join("skills"), "plan", "---\ndescription: d\n---\nx\n");
+    }
+    let found = skills::discover(ws.path(), Some(home.path()));
+    assert!(skills::find(&found, "plan").is_none(), "two candidates, so none");
+    assert!(skills::start_message(&found, "plan", ws.path()).is_err());
+    assert_eq!(skills::find(&found, "beta:plan").unwrap().name, "beta:plan");
+
+    // A project skill of the same bare name is found as itself, never replaced.
+    skill(&ws.path().join(".agents/skills"), "plan", "---\ndescription: mine\n---\nmine\n");
+    let found = skills::discover(ws.path(), Some(home.path()));
+    assert_eq!(skills::find(&found, "plan").unwrap().description, "mine");
+}

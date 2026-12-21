@@ -63,16 +63,22 @@ fn the_quince_plugin_installs_by_copying_and_its_skills_find_each_other() {
     let manifest = skills::manifest(&found).unwrap();
     assert!(manifest.contains("quince:clarify") && manifest.contains("quince:plan"));
     assert!(!manifest.contains("quince:manager"), "{manifest}");
-    // Every skill starts, and each one names the others by their real names.
+    // Every skill starts. The skills name each other bare, as skills written for any
+    // harness do, so each bare name used must find its plugin skill in forge.
     for skill in &found {
         let text = skills::start_message(&found, &skill.name, ws.path()).unwrap();
-        for word in ["`clarify`", "`plan`", "`manager`"] {
-            assert!(
-                !text.contains(word),
-                "{} refers to {word} without its plugin",
-                skill.name
-            );
+        for name in ["clarify", "plan", "manager", "test", "build", "review"] {
+            let word = format!("`{name}`");
+            if text.contains(&word) {
+                let hit = skills::find(&found, name).unwrap_or_else(|| {
+                    panic!("{} says {word}, which finds no skill", skill.name)
+                });
+                assert_eq!(hit.name, format!("quince:{name}"));
+            }
         }
+        // Past forge's own first line ("Follow the skill `quince:x`..."), the text is the file's.
+        let body = text.split_once("\n\n").unwrap().1;
+        assert!(!body.contains("quince:"), "{} still names the plugin", skill.name);
     }
     let plugin = &plugins::scan(home.path())[0];
     assert_eq!(
@@ -132,7 +138,7 @@ fn build_tells_the_writer_the_rules_the_managers_checks_rely_on() {
 #[test]
 #[ignore = "needs the quince plugin: FORGE_QUINCE_PLUGIN=<folder> cargo test --test quince_plugin -- --ignored"]
 fn the_manager_tells_every_writer_to_load_build() {
-    assert!(shipped("quince:manager").contains("quince:build"));
+    assert!(shipped("quince:manager").contains("Load the skill `build` first"));
 }
 
 #[test]
@@ -206,7 +212,7 @@ fn review_tells_the_reviewer_to_look_not_touch_and_to_report_in_a_form_the_manag
 #[test]
 #[ignore = "needs the quince plugin: FORGE_QUINCE_PLUGIN=<folder> cargo test --test quince_plugin -- --ignored"]
 fn the_manager_tells_every_reviewer_to_load_review() {
-    assert!(shipped("quince:manager").contains("quince:review"));
+    assert!(shipped("quince:manager").contains("Load the skill `review` first"));
 }
 
 #[test]
@@ -278,7 +284,7 @@ fn the_writer_profile_may_edit_and_nothing_more() {
         assert!(tools.iter().any(|x| x == t), "writer lacks {t}");
     }
     assert!(!tools.iter().any(|x| x == "bash"), "a worker has no shell");
-    assert!(writer.instructions.contains("quince:build"));
+    assert!(writer.instructions.contains("`build`"));
 }
 
 #[test]
@@ -293,7 +299,7 @@ fn the_reviewer_profile_cannot_edit() {
     for t in ["write_file", "edit_file", "bash"] {
         assert!(!tools.iter().any(|x| x == t), "reviewer has {t}");
     }
-    assert!(reviewer.instructions.contains("quince:review"));
+    assert!(reviewer.instructions.contains("`review`"));
 }
 
 // Turning a plugin off: `<home>/.forge-agent/plugins.json`, written by the

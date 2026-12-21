@@ -286,3 +286,12 @@ version was offered, and `forge plugin update` does not exist, so a new version 
 Evidence: 4 unit tests, a real-binary test in a pseudo-terminal (`tests/tui_cli.rs`: offered, nothing installed after Esc, not
 offered on the second run; the other pseudo-terminal tests start as a second run), and by hand against github.com with a
 throwaway HOME: Enter cloned it and showed "Install quince? 6 skills, commit d4ba106" with nothing copied.
+
+## Bare skill names find a plugin's skill (2026-12-21)
+
+Forge shows a plugin's skills as `<plugin>:<skill>`, but skills written for other harnesses (Claude Code, OpenCode, Pi,
+installed with `npx skills add`) name each other bare: "load the `plan` skill". So `skills::find` (used by `load_skill`
+and `/skill`) tries the exact name first, then a bare name that matches exactly one plugin skill. Two plugins with the
+same bare name is a guess, so the answer is none and the error lists the full names. A project or user skill of the same
+bare name is an exact match and always wins. A user-only skill is still hidden from the model: `load_skill` filters
+before it looks. Toy part: no way yet to say which plugin a bare name should mean when two have it.
