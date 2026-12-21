@@ -129,8 +129,13 @@ jobs:
           test "$version" = "$crate" || { echo "tag $GITHUB_REF_NAME does not match Cargo.toml $crate"; exit 1; }
           node scripts/npm-build.mjs "$version" dist npm-out
       - name: publish
+        env:
+          # The guard reads the secret under its own name. NODE_AUTH_TOKEN cannot
+          # be tested: when the secret is empty, setup-node fills it with the
+          # placeholder XXXXX-XXXXX-XXXXX-XXXXX, so "is it empty" is never true.
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          if [ -z "$NODE_AUTH_TOKEN" ]; then echo "NPM_TOKEN is not set: skipping npm"; exit 0; fi
+          if [ -z "$NPM_TOKEN" ]; then echo "NPM_TOKEN is not set: skipping npm"; exit 0; fi
           # "./" matters: npm reads "npm-out/x" as the GitHub repo "npm-out/x" and tries to clone it.
           for dir in ./npm-out/forge-agent-*; do npm publish "$dir" --provenance --access public; done
           npm publish ./npm-out/forge-agent --provenance --access public
