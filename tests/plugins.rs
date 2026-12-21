@@ -579,8 +579,11 @@ fn repo(dir: &Path, name: &str) -> std::path::PathBuf {
     root
 }
 
+/// A `file://` URL as git writes one: forward slashes, and on Windows the drive
+/// after a third slash (`file:///C:/dir`), not `file://C:\dir`.
 fn file_url(path: &Path) -> String {
-    format!("file://{}", path.display())
+    let p = path.display().to_string().replace('\\', "/");
+    if p.starts_with('/') { format!("file://{p}") } else { format!("file:///{p}") }
 }
 
 fn scratch(home: &Path) -> Vec<String> {
