@@ -83,8 +83,8 @@ fn a_target_is_a_url_a_folder_here_or_a_github_owner_and_repo() {
     let r = |t: &str| plugin_cli::resolve(t, cwd.path(), home.path());
     assert_eq!(r("https://github.com/o/r").unwrap(), Resolved::Url("https://github.com/o/r".into()));
     assert_eq!(
-        r("adeshboudh/workflow").unwrap(),
-        Resolved::Url("https://github.com/adeshboudh/workflow.git".into())
+        r("adeshboudh/quince").unwrap(),
+        Resolved::Url("https://github.com/adeshboudh/quince.git".into())
     );
     // A folder that exists wins over the GitHub reading of the same words.
     assert_eq!(r("mine/plugin").unwrap(), Resolved::Folder(cwd.path().join("mine/plugin")));
@@ -98,7 +98,7 @@ fn words_that_are_not_a_target_are_refused_before_anything_runs() {
     let cwd = tempfile::tempdir().unwrap();
     for bad in [
         "",
-        "workflow",
+        "quince",
         "../nope",
         "a/b/c",
         "-x/y",

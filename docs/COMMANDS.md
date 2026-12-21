@@ -89,9 +89,9 @@ session. Aliases work the same as the name.
 
 `//` at the start of a message sends a literal leading slash to the model.
 
-First run: the first time `forge` opens its screen with no `workflow` plugin installed, it opens the `/plugins` install
-prompt with `https://github.com/adeshboudh/workflow` filled in. Enter looks (a clone, nothing copied), Enter again
-installs, Esc skips. It is asked once; the marker is `~/.forge-agent/offered-workflow`. Delete that file to be asked again.
+First run: the first time `forge` opens its screen with no `quince` plugin installed, it opens the `/plugins` install
+prompt with `https://github.com/adeshboudh/quince` filled in. Enter looks (a clone, nothing copied), Enter again
+installs, Esc skips. It is asked once; the marker is `~/.forge-agent/offered-quince`. Delete that file to be asked again.
 
 ## 3. Key mapping
 

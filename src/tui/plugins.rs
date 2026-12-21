@@ -583,7 +583,7 @@ impl Plugins {
                     dim,
                 ));
             } else if self.offer.as_deref() == Some(text.as_str()) {
-                lines.push(Line::raw(" forge is made to work with the workflow plugin: skills to clarify, plan, build and review."));
+                lines.push(Line::raw(" forge is made to work with the quince plugin: skills to clarify, plan, build and review."));
                 lines.push(Line::styled(
                     " Enter reads it first and shows what is in it; nothing is copied until you press Enter again. Esc skips. forge asks only once.",
                     dim,
@@ -1059,10 +1059,10 @@ mod tests {
     #[test]
     fn an_offer_opens_the_prompt_filled_in_says_why_and_installs_nothing() {
         let home = tempfile::tempdir().unwrap();
-        let screen = Plugins::offer(home.path(), "https://example.org/o/workflow");
+        let screen = Plugins::offer(home.path(), "https://example.org/o/quince");
         let shown = text(&screen);
-        assert!(shown.contains("https://example.org/o/workflow"), "{shown}");
-        assert!(shown.contains("workflow plugin") && shown.contains("nothing is copied"), "{shown}");
+        assert!(shown.contains("https://example.org/o/quince"), "{shown}");
+        assert!(shown.contains("quince plugin") && shown.contains("nothing is copied"), "{shown}");
         assert!(shown.contains("asks only once"), "{shown}");
         assert!(!home.path().join(plugins::DIR).exists(), "opening it copied something");
     }
@@ -1070,10 +1070,10 @@ mod tests {
     #[test]
     fn an_offer_goes_back_to_the_list_on_esc_and_the_reason_goes_once_the_text_changes() {
         let home = tempfile::tempdir().unwrap();
-        let mut screen = Plugins::offer(home.path(), "https://example.org/o/workflow");
+        let mut screen = Plugins::offer(home.path(), "https://example.org/o/quince");
         screen.on_key(press(KeyCode::Backspace));
         assert!(!text(&screen).contains("asks only once"), "the explanation is for the address as offered");
-        let mut screen = Plugins::offer(home.path(), "https://example.org/o/workflow");
+        let mut screen = Plugins::offer(home.path(), "https://example.org/o/quince");
         assert_eq!(screen.on_key(press(KeyCode::Esc)), Next::Stay);
         let shown = text(&screen);
         assert!(!shown.contains("asks only once") && !shown.contains("Type a path"), "{shown}");
