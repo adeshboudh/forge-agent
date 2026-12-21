@@ -1,4 +1,4 @@
-//! `spawn_subagent`: a second agent, read-only, with its own session log.
+//! `subagent`: a second agent, read-only, with its own session log.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use forge::security::permissions::PermissionMode;
 use forge::session::store::read_events;
 use forge::session::{EventLog, MemoryLog};
 use forge::tools::registry::ToolRegistry;
-use forge::tools::subagent::SpawnSubagent;
+use forge::tools::subagent::Subagent;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -46,7 +46,7 @@ async fn run_in(
     let dir = tempfile::tempdir().unwrap().keep();
     let sessions = dir.join("sessions");
     let provider = Arc::new(FakeProvider::new(script));
-    let spawn = SpawnSubagent::new(
+    let spawn = Subagent::new(
         provider.clone(),
         sessions.clone(),
         "p1".into(),
@@ -75,7 +75,7 @@ async fn run_in(
 
 fn spawn(profile: &str) -> forge::providers::fake::FakeTurn {
     calls_tool(
-        "spawn_subagent",
+        "subagent",
         json!({"profile": profile, "brief": "where is main?"}),
     )
 }
@@ -184,11 +184,11 @@ async fn the_child_is_offered_read_tools_and_asking_only_and_cannot_start_anothe
     assert_eq!(requests.len(), 3, "parent, child, parent");
     let names =
         |i: usize| -> Vec<String> { requests[i].tools.iter().map(|t| t.name.clone()).collect() };
-    assert_eq!(names(0), ["spawn_subagent"]);
+    assert_eq!(names(0), ["subagent"]);
     assert_eq!(
         names(1),
         ["ask_manager", "find_files", "grep", "list_directory", "read_file"],
-        "read tools and a way to ask; no write, no bash, no spawn_subagent"
+        "read tools and a way to ask; no write, no bash, no subagent"
     );
 }
 
@@ -334,7 +334,7 @@ async fn a_paused_worker_goes_on_with_the_answer_in_the_same_session_and_remembe
             ),
             // The manager answers by running the same worker again.
             calls_tool(
-                "spawn_subagent",
+                "subagent",
                 json!({"resume": "p1-sub-1", "answer": "the first one"}),
             ),
             says("main is in crates/a/src/main.rs"),
@@ -387,17 +387,17 @@ async fn only_a_paused_worker_of_this_session_can_be_resumed() {
             says("found it"),
             // Finished, not paused.
             calls_tool(
-                "spawn_subagent",
+                "subagent",
                 json!({"resume": "p1-sub-1", "answer": "go"}),
             ),
             // Not this session's.
             calls_tool(
-                "spawn_subagent",
+                "subagent",
                 json!({"resume": "other-sub-1", "answer": "go"}),
             ),
             // A path, not a name.
             calls_tool(
-                "spawn_subagent",
+                "subagent",
                 json!({"resume": "p1-sub-../x", "answer": "go"}),
             ),
             says("done"),
@@ -423,7 +423,7 @@ fn write_call() -> forge::providers::fake::FakeTurn {
 /// A writer told which file it may change: what every editing worker needs now.
 fn spawn_writer() -> forge::providers::fake::FakeTurn {
     calls_tool(
-        "spawn_subagent",
+        "subagent",
         json!({"profile": "writer", "brief": "do it", "files": ["made-by-worker.txt"]}),
     )
 }
@@ -504,7 +504,7 @@ async fn the_manager_gets_the_record_beside_the_claim_and_a_claim_with_no_edit_s
 
 fn spawn_with(profile: &str, files: serde_json::Value, locked: serde_json::Value) -> forge::providers::fake::FakeTurn {
     calls_tool(
-        "spawn_subagent",
+        "subagent",
         json!({"profile": profile, "brief": "make the test pass", "files": files, "locked": locked}),
     )
 }
@@ -585,7 +585,7 @@ async fn a_worker_that_is_resumed_keeps_the_same_lock() {
         vec![
             spawn_with("writer", json!(["allowed.txt"]), json!([])),
             asks(),
-            calls_tool("spawn_subagent", json!({"resume": "p1-sub-1", "answer": "the first"})),
+            calls_tool("subagent", json!({"resume": "p1-sub-1", "answer": "the first"})),
             write_call(), // still not on the list after the resume
             says("could not"),
             says("done"),
@@ -611,7 +611,7 @@ async fn the_model_is_told_to_delegate_only_when_asked() {
     let tool = requests[0]
         .tools
         .iter()
-        .find(|t| t.name == "spawn_subagent")
+        .find(|t| t.name == "subagent")
         .unwrap();
     let text = tool.description.to_lowercase();
     assert!(

@@ -165,7 +165,7 @@ different server.
 ## What it can do
 
 **Tools:** `list_directory`, `find_files`, `grep`, `read_file`, `edit_file`, `write_file`, `bash`,
-`todo_write`, `load_skill` and `spawn_subagent`.
+`todo_write`, `load_skill` and `subagent`.
 
 **Context:** it loads `AGENTS.md` from the current directory and offers skills from
 `.forge-agent/skills/` (in the project or your home directory). Long sessions are compacted in two

@@ -1,4 +1,4 @@
-//! `spawn_subagent`: hand a bounded job to a second agent and get back a
+//! `subagent`: hand a bounded job to a second agent and get back a
 //! summary (ARCHITECTURE.md checkpoint 5; research in docs/notes/subagents.md).
 //!
 //! What this version is, said plainly, because it is the toy:
@@ -6,7 +6,7 @@
 //! - **Blocking.** The parent waits while the child works. Claude Code and
 //!   opencode run children in the background; that needs a second approval
 //!   channel and a place for the child in the screen, so it comes later.
-//! - **One level deep.** The child's tool set has no `spawn_subagent`, so a
+//! - **One level deep.** The child's tool set has no `subagent`, so a
 //!   child cannot start a child. (opencode defaults to depth 2.)
 //! - **Read-only.** The child runs in plan mode *and* is given only read
 //!   tools. Two locks, so either one failing leaves the other. It is
@@ -62,7 +62,7 @@ const READ_ONLY: [&str; 4] = ["find_files", "grep", "list_directory", "read_file
 /// destructive refusal is meant to stop, which nothing yet tells from a safe one.
 const EDITING: [&str; 2] = ["write_file", "edit_file"];
 
-pub struct SpawnSubagent {
+pub struct Subagent {
     provider: Arc<dyn LlmProvider>,
     /// Where sessions live; the child's log goes next to the parent's.
     sessions: PathBuf,
@@ -81,7 +81,7 @@ pub struct SpawnSubagent {
 /// A worker's scope as asked for: the two lists, as the manager wrote them.
 type Lock = (Vec<String>, Vec<String>);
 
-impl SpawnSubagent {
+impl Subagent {
     /// `profiles` are the person's own, already loaded. Only native ones are
     /// kept: an external harness is launched differently.
     pub fn new(
@@ -144,9 +144,9 @@ fn child_registry(wanted: Option<&[String]>) -> Result<ToolRegistry, String> {
     Ok(registry)
 }
 
-impl Tool for SpawnSubagent {
+impl Tool for Subagent {
     fn name(&self) -> &'static str {
-        "spawn_subagent"
+        "subagent"
     }
 
     fn description(&self) -> &'static str {
@@ -227,7 +227,7 @@ impl Tool for SpawnSubagent {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
-                .ok_or_else(|| format!("Invalid arguments for spawn_subagent: {key} is required"))
+                .ok_or_else(|| format!("Invalid arguments for subagent: {key} is required"))
         };
         if args.get("resume").is_some() {
             return self.prepare_resume(&text("resume")?, &text("answer")?);
@@ -293,7 +293,7 @@ impl Tool for SpawnSubagent {
     }
 }
 
-impl SpawnSubagent {
+impl Subagent {
     /// Run a worker that stopped on a question again, with the answer. Only a
     /// session of this parent, and only one whose last run ended on a
     /// question: anything else is refused, so `resume` cannot be used to
@@ -390,7 +390,7 @@ impl SpawnSubagent {
 }
 
 struct Prepared {
-    tool: Arc<SpawnSubagent>,
+    tool: Arc<Subagent>,
     profile: Profile,
     brief: String,
     registry: ToolRegistry,
@@ -516,7 +516,7 @@ impl Prepared {
         let mut outcome = match (reason, report) {
             (Ok(StopReason::NeedsInput), _) => ToolOutcome::success(format!(
                 "sub-agent {} needs an answer before it can go on:\n{}\nAnswer it yourself if \
-                 you can, or ask the user in your reply. Then call spawn_subagent with \
+                 you can, or ask the user in your reply. Then call subagent with \
                  resume \"{}\" and your answer to let it go on.",
                 self.session,
                 question.unwrap_or_else(|| "(no question was recorded)".into()),

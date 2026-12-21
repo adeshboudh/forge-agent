@@ -1,6 +1,6 @@
 //! `ask_manager`: how a sub-agent asks the agent that started it a question.
 //!
-//! The worker cannot be answered live: its manager is inside the `spawn_subagent`
+//! The worker cannot be answered live: its manager is inside the `subagent`
 //! call, waiting for the worker to finish. So asking *is* stopping. The tool
 //! tells the runtime to end the worker's run (`StopReason::NeedsInput`); the
 //! manager gets the question as the result of its call, answers it (or asks

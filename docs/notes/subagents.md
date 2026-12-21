@@ -1,6 +1,6 @@
 # Sub-agents: how three real harnesses do them, and what that means for forge
 
-Research for ARCHITECTURE checkpoint 5 (`spawn_subagent`). The question that started it: can a sub-agent use a
+Research for ARCHITECTURE checkpoint 5 (`subagent`). The question that started it: can a sub-agent use a
 different model, and a different provider, from the main agent? Nothing is built yet; this note is what to decide on.
 
 **What I read, and how well.** Docs pages only, fetched 2026-12-16 by fetch agents. I did not read any source code, so

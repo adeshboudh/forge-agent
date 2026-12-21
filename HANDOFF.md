@@ -155,7 +155,7 @@ records that a person typed (see the note for why).
 2. A chat pane in the TUI (the design artboard "Chat").
 3. A live-model smoke test, and fixing what it shows. This is the biggest unknown in the project.
 4. `/compact` as a command, and steering for a foreground run or chat (today only `--detach` workers have a socket).
-5. **Checkpoint 5** (`AGENTS.md` section 6): OS sandbox, a git worktree per session, `spawn_subagent`.
+5. **Checkpoint 5** (`AGENTS.md` section 6): OS sandbox, a git worktree per session, `subagent`.
 6. Backlog: native Windows support, a session index instead of re-reading every log each second, line-level scroll
    inside a very tall row, width-aware wrapping (`unicode-width`).
 

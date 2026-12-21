@@ -213,7 +213,7 @@ fn the_manager_tells_every_reviewer_to_load_review() {
 #[ignore = "needs the workflow plugin: FORGE_WORKFLOW_PLUGIN=<folder> cargo test --test workflow_plugin -- --ignored"]
 fn the_manager_puts_the_test_in_locked_and_the_listed_files_in_files_when_it_starts_a_writer() {
     let text = shipped("workflow:manager");
-    // The parameter names of spawn_subagent: forge enforces them, the prose does not.
+    // The parameter names of subagent: forge enforces them, the prose does not.
     assert!(
         text.contains("`files`") && text.contains("`locked`"),
         "{text}"

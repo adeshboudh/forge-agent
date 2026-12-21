@@ -1050,7 +1050,7 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     let profiles = forge::agents::profile::load(&forge::agents::profile::in_forge_dir(
         &home.join(".forge-agent"),
     ));
-    if let Some(spawn) = forge::tools::subagent::SpawnSubagent::new(
+    if let Some(spawn) = forge::tools::subagent::Subagent::new(
         board.clone(),
         sessions.clone(),
         id.clone(),
