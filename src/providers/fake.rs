@@ -63,7 +63,8 @@ pub struct FakeProvider {
     /// `generate` takes `&self`, so changing state needs a lock.
     state: Mutex<State>,
     capabilities: ProviderCapabilities,
-    failure: Option<ProviderError>,
+    /// The error, and how many more requests get it.
+    failure: Mutex<Option<(usize, ProviderError)>>,
 }
 
 impl FakeProvider {
@@ -79,12 +80,17 @@ impl FakeProvider {
                 max_context_tokens: Some(128_000),
                 ..Default::default()
             },
-            failure: None,
+            failure: Mutex::new(None),
         }
     }
 
-    pub fn failing_with(mut self, error: ProviderError) -> Self {
-        self.failure = Some(error);
+    pub fn failing_with(self, error: ProviderError) -> Self {
+        self.failing_times(usize::MAX, error)
+    }
+
+    /// Fail this many requests, then follow the script.
+    pub fn failing_times(mut self, times: usize, error: ProviderError) -> Self {
+        self.failure = Mutex::new(Some((times, error)));
         self
     }
 
@@ -114,7 +120,10 @@ impl FakeProvider {
         let mut state = self.lock();
         state.requests.push(request);
 
-        if let Some(error) = &self.failure {
+        if let Some((left, error)) = self.failure.lock().expect("lock").as_mut()
+            && *left > 0
+        {
+            *left -= 1;
             return Err(error.clone());
         }
         if cancel.is_cancelled() {
