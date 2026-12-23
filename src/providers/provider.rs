@@ -102,7 +102,7 @@ pub struct ProviderCapabilities {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderError {
     Auth(String),
-    /// Rate limits and 5xx. NAIVE: nothing retries yet.
+    /// Rate limits, 5xx and broken connections: the loop asks again.
     Transient(String),
     Cancelled,
     Other(String),

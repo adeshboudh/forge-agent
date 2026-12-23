@@ -468,7 +468,7 @@ mod tests {
     async fn a_failed_run_does_not_end_the_session() {
         // The fake runs out of replies, so the first run fails; the loop goes on.
         let provider = Arc::new(
-            FakeProvider::new(vec![]).failing_with(ProviderError::Transient("503".into())),
+            FakeProvider::new(vec![]).failing_with(ProviderError::Other("boom".into())),
         );
         let (log, _) = drive(provider, &mut Script::new(&["one", "two"]), &Notify::new()).await;
         assert_eq!(user_messages(&log), ["one", "two"]);

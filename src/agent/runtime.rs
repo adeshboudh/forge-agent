@@ -41,7 +41,7 @@ pub struct RunConfig {
     /// Where the model is made to stop working and report, counted in turns
     /// from the end: on that one turn no tools are offered, so the reply is a
     /// final answer, and the finish gate can still send it back to work with
-    /// turns to spare. 0 turns it off. 
+    /// turns to spare. 0 turns it off.
     pub wrap_up_turns: u32,
     /// Wall-clock budget for one run. When it is spent the run is cancelled
     /// from inside, the tool that was running included, and ends in
@@ -574,6 +574,8 @@ impl Runtime {
         out: &mut Emitter<'_, L>,
         cancel: &CancellationToken,
     ) -> Result<Result<ModelResponse, ProviderError>, SessionError> {
+        // Built once: a retry asks the same question again. The errors logged
+        // in between are not part of what the model sees.
         let request = ModelRequest {
             messages: build_messages(out.log.events()),
             tools: if offer_tools {
@@ -584,28 +586,63 @@ impl Runtime {
             model: self.model(),
             max_tokens: None,
         };
-        let (sender, mut deltas) = mpsc::channel(64);
-        let mut reply = self
-            .provider
-            .generate_streaming(request, sender, cancel.clone());
-        // Forward text while the reply is still arriving. Both must be polled
-        // together, or a full channel would stall the provider for ever.
-        let response = loop {
+        let mut retries = 0;
+        loop {
+            let (sender, mut deltas) = mpsc::channel(64);
+            let mut reply =
+                self.provider
+                    .generate_streaming(request.clone(), sender, cancel.clone());
+            let mut shown = false;
+            // Forward text while the reply is still arriving. Both must be
+            // polled together, or a full channel would stall the provider for
+            // ever.
+            let response = loop {
+                tokio::select! {
+                    biased;
+                    // Cancel even if an adapter ignores its token.
+                    () = cancel.cancelled() => break Err(ProviderError::Cancelled),
+                    Some(text) = deltas.recv() => {
+                        shown = true;
+                        out.emit(turn, EventPayload::AssistantDelta { text }).await?;
+                    }
+                    response = &mut reply => break response,
+                }
+            };
+            while let Ok(text) = deltas.try_recv() {
+                shown = true;
+                out.emit(turn, EventPayload::AssistantDelta { text })
+                    .await?;
+            }
+            let error = match response {
+                Err(error @ ProviderError::Transient(_)) if retries < MAX_RETRIES => error,
+                other => return Ok(other),
+            };
+            // NAIVE: fixed waits. The server's `Retry-After` is not read, and
+            // there is no jitter, so sub-agents hit by one rate limit would
+            // all come back together.
+            let wait = RETRY_DELAY * 2u32.pow(retries);
+            retries += 1;
+            // Text already on the screen cannot be taken back, only disowned.
+            let disowned = if shown {
+                "; the partial reply above is discarded"
+            } else {
+                ""
+            };
+            let event = EventPayload::Error {
+                message: format!(
+                    "{error}; retrying in {} s ({retries} of {MAX_RETRIES}){disowned}",
+                    wait.as_secs()
+                ),
+                category: error_category(&error),
+                recoverable: true,
+            };
+            out.emit(turn, event).await?;
             tokio::select! {
                 biased;
-                // Cancel even if an adapter ignores its token.
-                () = cancel.cancelled() => break Err(ProviderError::Cancelled),
-                Some(text) = deltas.recv() => {
-                    out.emit(turn, EventPayload::AssistantDelta { text }).await?;
-                }
-                response = &mut reply => break response,
+                () = cancel.cancelled() => return Ok(Err(ProviderError::Cancelled)),
+                () = tokio::time::sleep(wait) => {}
             }
-        };
-        while let Ok(text) = deltas.try_recv() {
-            out.emit(turn, EventPayload::AssistantDelta { text })
-                .await?;
         }
-        Ok(response)
     }
 
     /// Act on the permission decision for a checked call.
@@ -703,6 +740,11 @@ impl Runtime {
         Ok(execute(checked, ctx).await)
     }
 }
+
+/// How often one request is sent again after a passing failure, and the first
+/// wait, which doubles: 1, 2 and 4 seconds (Gemini CLI's mid-stream numbers).
+const MAX_RETRIES: u32 = 3;
+const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn error_category(error: &ProviderError) -> ErrorCategory {
     match error {

@@ -1,9 +1,11 @@
 //! Adapter for OpenAI-compatible Chat Completions, configured for Meta's Model
 //! API. Every wire-format detail stays in this file (ARCHITECTURE.md section 7).
 //!
-//! NAIVE: no retries, and one 600 s limit for a whole reply rather than a limit
-//! on silence. Chat Completions also drops the model's reasoning between
-//! turns; Meta's Responses API carries it and is the likely next adapter.
+//! A streamed reply may take any length of time but may not go silent (see
+//! `IDLE_TIMEOUT`); retrying is the loop's job, not this file's.
+//!
+//! NAIVE: Chat Completions drops the model's reasoning between turns; Meta's
+//! Responses API carries it and is the likely next adapter.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -22,6 +24,14 @@ use super::provider::{
 pub const META_BASE_URL: &str = "https://api.meta.ai/v1";
 pub const META_DEFAULT_MODEL: &str = "muse-spark-1.3-contributor";
 
+/// The longest a streamed reply may send nothing, before the first byte or
+/// between two. Codex's default too; shorter risks cutting off a model that is
+/// still thinking, which this protocol does not report.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// A reply that is not streamed sends nothing until it is finished, so silence
+/// means nothing there and only the whole request can be limited.
+const WHOLE_REPLY_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// Not `Debug`: it holds the API key.
 pub struct OpenAiCompatible {
     client: Client,
@@ -31,6 +41,7 @@ pub struct OpenAiCompatible {
     /// `None` for a server that wants no key (a local Ollama): no header is
     /// sent at all, rather than an empty one some servers reject.
     api_key: Option<String>,
+    idle_timeout: Duration,
 }
 
 impl OpenAiCompatible {
@@ -42,7 +53,7 @@ impl OpenAiCompatible {
     /// a caller takes the URL from the catalog, never from model output.
     pub fn new(id: &str, base_url: &str, api_key: Option<String>) -> Result<Self, ProviderError> {
         let client = Client::builder()
-            .timeout(Duration::from_secs(600))
+            .connect_timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| ProviderError::Other(format!("cannot build HTTP client: {e}")))?;
         Ok(Self {
@@ -50,7 +61,13 @@ impl OpenAiCompatible {
             id: id.into(),
             base_url: base_url.trim_end_matches('/').into(),
             api_key,
+            idle_timeout: IDLE_TIMEOUT,
         })
+    }
+
+    pub fn with_idle_timeout(mut self, limit: Duration) -> Self {
+        self.idle_timeout = limit;
+        self
     }
 
     fn authorized(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -110,15 +127,18 @@ impl OpenAiCompatible {
             // Without this a streamed reply reports no token counts.
             wire["stream_options"] = json!({"include_usage": true});
         }
-        let response = self
+        let mut post = self
             .authorized(
                 self.client
                     .post(format!("{}/chat/completions", self.base_url)),
             )
-            .json(&wire)
-            .send()
-            .await
-            .map_err(transport)?;
+            .json(&wire);
+        let response = if deltas.is_some() {
+            heard(self.idle_timeout, post.send()).await?
+        } else {
+            post = post.timeout(WHOLE_REPLY_TIMEOUT);
+            post.send().await.map_err(transport)?
+        };
 
         let status = response.status();
         // Some compatible servers ignore `stream` and answer with plain JSON.
@@ -130,9 +150,9 @@ impl OpenAiCompatible {
             && status.is_success()
             && streamed
         {
-            return read_stream(response, deltas).await;
+            return read_stream(response, self.idle_timeout, deltas).await;
         }
-        let body = response.bytes().await.map_err(transport)?;
+        let body = heard(self.idle_timeout, response.bytes()).await?;
         if !status.is_success() {
             return Err(failure(status, &body));
         }
@@ -440,11 +460,12 @@ impl Partial {
 /// whole again before it is decoded.
 async fn read_stream(
     mut response: Response,
+    idle_timeout: Duration,
     deltas: mpsc::Sender<String>,
 ) -> Result<ModelResponse, ProviderError> {
     let mut partial = Partial::default();
     let mut buffer: Vec<u8> = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(transport)? {
+    while let Some(chunk) = heard(idle_timeout, response.chunk()).await? {
         buffer.extend_from_slice(&chunk);
         while let Some(end) = buffer.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = buffer.drain(..=end).collect();
@@ -463,6 +484,19 @@ async fn read_stream(
         }
     }
     partial.finish()
+}
+
+/// Wait for the server's next sign of life, but not for ever.
+async fn heard<T>(
+    limit: Duration,
+    next: impl Future<Output = Result<T, reqwest::Error>>,
+) -> Result<T, ProviderError> {
+    // Like `asyncio.wait_for`: on expiry the inner future is dropped, which
+    // closes the connection.
+    tokio::time::timeout(limit, next)
+        .await
+        .map_err(|_| ProviderError::Transient(format!("no data from the server for {limit:?}")))?
+        .map_err(transport)
 }
 
 fn transport(error: reqwest::Error) -> ProviderError {
