@@ -41,20 +41,38 @@ pub struct CompactionConfig {
 impl CompactionConfig {
     /// NAIVE: the tail (pi's `keepRecentTokens`) and the minimum saving (the
     /// example in Anthropic's context-editing docs) are borrowed, not tuned.
+    ///
+    /// The tail is at most half the threshold. On a small window a fixed
+    /// 20k tail would be larger than the threshold itself, so the prompt would
+    /// still be full after a compaction and be summarized again and again.
     pub fn new(context_window: u64) -> Self {
+        let half = usize::try_from(threshold(context_window) / 2).unwrap_or(usize::MAX);
         Self {
             context_window,
             policy: PrunePolicy {
-                keep_recent_tokens: 20_000,
+                keep_recent_tokens: half.min(20_000),
                 clear_at_least: 5_000,
             },
         }
     }
 
-    /// 75% of the window (section 12.2).
     pub fn threshold(&self) -> u64 {
-        self.context_window / 4 * 3
+        threshold(self.context_window)
     }
+}
+
+/// Compaction starts here however large the window is: 40% of a 1M window.
+/// Answers get worse and requests dearer with the number of tokens in the
+/// prompt, not with the share of the window they fill.
+/// NAIVE: a judgment call, not measured.
+const MAX_THRESHOLD: u64 = 400_000;
+
+/// The prompt size at which compaction starts (section 12.2): 75% of the
+/// window, at most `MAX_THRESHOLD`. A short window runs out of room long
+/// before its prompt is that large, and compacting it earlier would only buy
+/// more summaries, each of which loses detail and breaks the provider's cache.
+pub fn threshold(context_window: u64) -> u64 {
+    (context_window / 4 * 3).min(MAX_THRESHOLD)
 }
 
 /// The size of the prompt the provider last reported, or `None` if there is no

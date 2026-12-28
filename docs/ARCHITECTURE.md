@@ -457,7 +457,7 @@ Built: one detached process per session (`--detach`), `forge ps` reading these f
 
 ### 12.2 Compaction (planned)
 
-Triggered when the context passes a threshold (default 75% of the model's window). The log is never rewritten: each step appends an event, and the context builder reads it as an instruction about what to send.
+Triggered when the context passes a threshold (75% of the model's window, at most 400k tokens, which is 40% of a 1M window). The log is never rewritten: each step appends an event, and the context builder reads it as an instruction about what to send.
 
 1. **Prune tool output, no model call.** Older bulky results become stubs naming the artifact. Call names, arguments and recent turns stay.
 2. **Summarize, only if still too large.** A checkpoint event records the goal, the TODO list, modified files, key decisions and unresolved errors.

@@ -159,7 +159,7 @@ Ctrl-C stops the current run; Ctrl-D leaves.
 | `sandbox` | Edit files and run commands without asking. Only for a disposable machine or container |
 
 Other flags: `--model` (or `FORGE_MODEL`), `--max-turns`, `--max-tool-calls`, `--context-window`
-(prunes old tool results at 75% of the window), `--detach`. `FORGE_BASE_URL` points forge at a
+(prunes old tool results at 75% of the window, at most 400k tokens), `--detach`. `FORGE_BASE_URL` points forge at a
 different server.
 
 ## What it can do

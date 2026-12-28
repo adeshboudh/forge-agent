@@ -72,7 +72,7 @@ The same events `forge attach` shows, in a pane, with the approval as a dialog. 
 - **One measurement, one definition.** The gauge shows the size of the last prompt the provider reported. Which
   `usage` still counts (not one older than a prune or checkpoint) is decided by `compaction::measured_tokens`, which
   `is_full` now uses too, so the gauge and the compactor cannot disagree. After a prune it shows `-`, not a stale figure.
-  The `|` is `CompactionConfig::threshold`, the runtime's own 75%.
+  The `|` is `CompactionConfig::threshold`, the runtime's own: 75% of the window, at most 400k tokens.
 - It lags the true size by about a turn, for the reason `is_full` documents: the figure does not include the newest
   tool results.
 - **Latest** is the last events as `forge attach` words them (`render::describe`), taken from `Summary::recent`, the

@@ -80,7 +80,7 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = Mode::Work)]
     mode: Mode,
     /// The model's context window in tokens. Turns on pruning of old tool
-    /// results once 75% of it is used. Without it, the window is taken from
+    /// results once 75% of it, or 400k tokens, is used. Without it, the window is taken from
     /// the cached model list (models.dev) when the model is in it; when it
     /// is not, nothing is ever pruned.
     #[arg(long)]

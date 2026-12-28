@@ -16,7 +16,7 @@ Runs the agent. With a prompt it does that task and prints the events. With no p
 |---|---|
 | `--model <MODEL>` | Model to use (env `FORGE_MODEL`). |
 | `--mode <plan\|work\|full\|sandbox>` | What forge may do without asking. `plan` read only; `work` (default) asks before changes; `full` edits files without asking; `sandbox` edits and runs commands without asking (disposable machine only; destructive actions still ask). |
-| `--context-window <N>` | The model's window in tokens. Turns on pruning of old tool results at 75%. Without it, the window comes from the cached models.dev list when the model is in it. |
+| `--context-window <N>` | The model's window in tokens. Turns on pruning of old tool results at 75%, or at 400k tokens if that is less. Without it, the window comes from the cached models.dev list when the model is in it. |
 | `--max-turns <N>` | Most model replies in one run (default 30). |
 | `--max-tool-calls <N>` | Most tool calls in one run (default 100). |
 | `--time-limit <SECONDS>` | Most seconds a run may take (default none). At the limit it stops and records what is open. |
