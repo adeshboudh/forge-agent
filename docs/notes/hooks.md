@@ -2,7 +2,8 @@
 
 A hook is a command the harness runs when a named event happens. The model does
 not run it and does not decide whether it runs. This note is about whether forge
-should have them, and under what rules. Nothing here is built.
+should have them, and under what rules. Step 1 of the order below (permission
+rules) is built, in `src/security/commands.rs`; no hook is.
 
 ## What was read
 
@@ -84,13 +85,13 @@ a hook may instead print JSON to allow, deny or ask. The events I know of are
 
 So the question is not "can forge refuse `git push --force`". It is whether
 users should be able to add their own rules without editing Rust. Until someone
-needs that, forge has no hooks, and the cheaper step is a permission rule list
-(deny patterns for `bash`), which vetoes without running a program.
+needs that, forge has no hooks. The cheaper step, a permission rule list (deny and
+ask patterns for `bash`), vetoes without running a program, and is built.
 
 ## Order if it is ever built
 
-1. Permission rules: deny and ask patterns for `bash` commands, in the user's
-   settings. Pure data, no program runs.
+1. Built: permission rules, deny and ask patterns for `bash` commands, in
+   `~/.forge-agent/permissions.json`. Pure data, no program runs.
 2. `Stop` and `PostToolUse` hooks from the user's settings only, with the rules
    above and the event recorded.
 3. `PreToolUse` vetoes last, since they sit in the permission path.

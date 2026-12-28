@@ -397,6 +397,8 @@ pub enum PermissionDecision {
 
 Permissions are enforced by the harness, never only described in the system prompt.
 
+The user's own `deny` and `ask` rules for `bash` commands (`~/.forge-agent/permissions.json`) are applied after the mode and can only make its answer stricter. They match command text, so they stop accidents and are not a boundary (§10).
+
 ### 11.1 Defence in depth
 
 - **Policy layer:** paths resolved and confined to the workspace or worktree, and a decision before execution.

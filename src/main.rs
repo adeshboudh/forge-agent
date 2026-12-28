@@ -938,6 +938,9 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
             );
         }
     }
+    let home = forge::platform::home_dir().ok_or(NO_HOME)?;
+    // Before anything starts: limits that cannot be applied stop the run.
+    let limits = forge::security::settings::load(&home)?;
     let mut registry = ToolRegistry::default();
     registry.register(Arc::new(ReadFile))?;
     registry.register(Arc::new(ListDirectory))?;
@@ -951,7 +954,6 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
         registry.register(Arc::new(forge::tools::ask_user::AskUser))?;
     }
 
-    let home = forge::platform::home_dir().ok_or(NO_HOME)?;
     // The command that detached us chose the id, so it can print it.
     let id = cli.worker.clone().unwrap_or_else(new_session_id);
     let worker = cli.worker.is_some();
@@ -1019,6 +1021,7 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     // Only a fallback: the board names the model once something is connected.
     let mut config = RunConfig::new(String::new(), workspace.clone());
     config.instructions = instructions;
+    config.command_rules = limits.commands;
     config.skill_manifest = skill_manifest;
     config.artifacts_dir = Some(sessions.join(&id).join("artifacts"));
     config.compaction = cli.context_window.map(CompactionConfig::new);

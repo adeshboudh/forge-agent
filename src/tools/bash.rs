@@ -83,6 +83,10 @@ impl TypedTool for Bash {
         }
     }
 
+    fn command(args: &BashArgs) -> Option<&str> {
+        Some(&args.command)
+    }
+
     async fn run(&self, args: BashArgs, ctx: ToolContext) -> ToolOutcome {
         run(args, ctx)
             .await

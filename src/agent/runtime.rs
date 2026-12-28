@@ -22,6 +22,7 @@ use crate::providers::pricing::PriceBook;
 use crate::providers::provider::{
     LlmProvider, ModelRequest, ModelResponse, ModelStopReason, ModelToolCall, ProviderError,
 };
+use crate::security::commands::CommandRules;
 use crate::security::permissions::{
     ApprovalRequest, Approver, DenyAll, LiveMode, PermissionDecision, PermissionMode,
 };
@@ -56,6 +57,8 @@ pub struct RunConfig {
     /// One line per skill, for the system prompt. Only the first is used.
     pub skill_manifest: Option<String>,
     pub mode: PermissionMode,
+    /// The person's own `bash` rules, on top of the mode. Only ever stricter.
+    pub command_rules: CommandRules,
     /// Where full command output is saved. Without it the cut part is lost.
     pub artifacts_dir: Option<PathBuf>,
     /// `None` sends the whole history however long it grows.
@@ -84,6 +87,7 @@ impl RunConfig {
             instructions: None,
             skill_manifest: None,
             mode: PermissionMode::default(),
+            command_rules: CommandRules::default(),
             artifacts_dir: None,
             compaction: None,
             auto_allow: false,
@@ -502,7 +506,12 @@ impl Runtime {
                     // A change asked for during the model's reply applies to
                     // this call, and the log says so before the decision.
                     self.note_mode(&mut out, turn, &mut logged_mode).await?;
-                    match check(&self.registry, self.mode(), &call) {
+                    match check(
+                        &self.registry,
+                        self.mode(),
+                        &self.config.command_rules,
+                        &call,
+                    ) {
                         Err(refused) => refused,
                         // Needs the log, which a tool cannot see.
                         Ok(_)

@@ -139,6 +139,12 @@ pub trait Invocation: Send {
     fn announce(&self, _call_id: &str) -> Option<EventPayload> {
         None
     }
+
+    /// The shell command this call would run, for the person's command rules
+    /// (`security::commands`). A tool that hands text to a shell must say so.
+    fn command(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// What a tool author writes. Every `TypedTool` is automatically a `Tool`.
@@ -157,6 +163,11 @@ pub trait TypedTool: Send + Sync + 'static {
         Ok(())
     }
 
+    /// See `Invocation::command`.
+    fn command(_args: &Self::Args) -> Option<&str> {
+        None
+    }
+
     fn run(&self, args: Self::Args, ctx: ToolContext) -> impl Future<Output = ToolOutcome> + Send;
 }
 
@@ -168,6 +179,10 @@ struct Prepared<T: TypedTool> {
 impl<T: TypedTool> Invocation for Prepared<T> {
     fn execute(self: Box<Self>, ctx: ToolContext) -> BoxFuture<ToolOutcome> {
         Box::pin(async move { self.tool.run(self.args, ctx).await })
+    }
+
+    fn command(&self) -> Option<&str> {
+        T::command(&self.args)
     }
 }
 

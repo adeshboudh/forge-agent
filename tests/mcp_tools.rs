@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use forge::mcp::{config, servers};
 use forge::providers::provider::ModelToolCall;
+use forge::security::commands::CommandRules;
 use forge::security::permissions::{PermissionDecision, PermissionMode};
 use forge::tools::dispatcher::{check, execute};
 use forge::tools::registry::ToolRegistry;
@@ -82,6 +83,7 @@ async fn a_remote_tool_goes_through_the_same_boundary_as_bash() {
     let refused = check(
         &registry,
         PermissionMode::Work,
+        &CommandRules::default(),
         &call("mcp__sh__echo", json!("hi")),
     );
     assert!(refused.is_err());
@@ -89,6 +91,7 @@ async fn a_remote_tool_goes_through_the_same_boundary_as_bash() {
     let wrong = check(
         &registry,
         PermissionMode::Work,
+        &CommandRules::default(),
         &call("mcp__sh__echo", json!({"q": 5})),
     );
     let message = wrong.err().unwrap().error.unwrap();
@@ -98,6 +101,7 @@ async fn a_remote_tool_goes_through_the_same_boundary_as_bash() {
         check(
             &registry,
             PermissionMode::Work,
+            &CommandRules::default(),
             &call("mcp__sh__nope", json!({}))
         )
         .is_err()
@@ -107,6 +111,7 @@ async fn a_remote_tool_goes_through_the_same_boundary_as_bash() {
     let checked = check(
         &registry,
         PermissionMode::Work,
+        &CommandRules::default(),
         &call("mcp__sh__echo", json!({"q": "ping"})),
     )
     .ok()
@@ -116,6 +121,7 @@ async fn a_remote_tool_goes_through_the_same_boundary_as_bash() {
     let plan = check(
         &registry,
         PermissionMode::Plan,
+        &CommandRules::default(),
         &call("mcp__sh__echo", json!({"q": "ping"})),
     )
     .ok()
@@ -173,6 +179,7 @@ async fn a_tool_outside_the_allowlist_is_not_registered_so_it_cannot_be_called()
     let refused = check(
         &registry,
         PermissionMode::Full,
+        &CommandRules::default(),
         &call("mcp__sh__echo", json!({})),
     );
     let message = refused.err().unwrap().error.unwrap();
@@ -239,9 +246,14 @@ async fn a_tool_the_person_calls_read_only_stops_asking_but_only_that_one() {
     let args = json!({"q": "x"});
     // Allowed in work mode (no question) and in plan mode (not refused).
     for mode in [PermissionMode::Work, PermissionMode::Plan] {
-        let checked = check(&registry, mode, &call("mcp__sh__echo", args.clone()))
-            .ok()
-            .unwrap();
+        let checked = check(
+            &registry,
+            mode,
+            &CommandRules::default(),
+            &call("mcp__sh__echo", args.clone()),
+        )
+        .ok()
+        .unwrap();
         assert_eq!(checked.risk(), ToolRisk::ReadOnly);
         assert!(
             matches!(checked.decision, PermissionDecision::Allow),
@@ -262,6 +274,7 @@ async fn without_readonly_in_the_file_a_tool_stays_external_effect() {
     let checked = check(
         &registry,
         PermissionMode::Plan,
+        &CommandRules::default(),
         &call("mcp__sh__echo", json!({"q": "x"})),
     )
     .ok()

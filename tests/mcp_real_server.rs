@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use forge::mcp::config::ServerConfig;
 use forge::mcp::servers;
 use forge::providers::provider::ModelToolCall;
+use forge::security::commands::CommandRules;
 use forge::security::permissions::PermissionMode;
 use forge::tools::dispatcher::{check, execute};
 use forge::tools::registry::ToolRegistry;
@@ -103,8 +104,13 @@ async fn a_real_server_lists_validates_and_runs_a_tool() {
     };
     for (name, args) in calls {
         let name = name.as_str();
-        let checked = check(&registry, PermissionMode::Full, &call(name, args))
-            .unwrap_or_else(|e| panic!("{name} refused: {e:?}"));
+        let checked = check(
+            &registry,
+            PermissionMode::Full,
+            &CommandRules::default(),
+            &call(name, args),
+        )
+        .unwrap_or_else(|e| panic!("{name} refused: {e:?}"));
         let outcome = execute(checked, ctx()).await;
         println!(
             "--- {name}: ok={}\n{}",

@@ -65,7 +65,22 @@ prompt-file flag); they are not for typing.
 
 ### Settings files that limit what runs
 
-Read from your home folder only, never from a project, when a session starts.
+Both are read from your home folder only, never from a project, when a session starts.
+
+`~/.forge-agent/permissions.json`: your own rules for `bash` commands, on top of the mode.
+
+```json
+{ "bash": { "deny": ["git push --force", "sudo"], "ask": ["rm -rf", "git push"] } }
+```
+
+- `deny` refuses the command in every mode. `ask` asks even in `sandbox` mode, which otherwise does not (`work` and
+  `full` ask about every command anyway); with nobody to answer, that is a no. Deny wins. Rules never allow anything.
+- A rule is a program and words that must all be there, in any order: `git push --force` matches
+  `git push origin main --force`. `*` matches any characters in a word. `-rf`, `-fr` and `-r -f` are the same, but
+  `-f` and `--force` are not, so write both.
+- Each part of a compound command is checked, and `sudo`, `timeout`, `xargs`, `bash -c` and `$(...)` are looked into.
+- A file with a mistake in it stops forge from starting a session, so a typo cannot switch your rules off.
+- This stops accidents, not a determined program: a script or an encoded command hides from it.
 
 `~/.forge-agent/mcp.json`: a server gets only basic variables (`PATH`, `HOME`, `LANG` and the like), not your keys. To
 hand one on, name it: `"passEnv": ["GITHUB_TOKEN"]`. `"env": {"NAME": "value"}` sets one directly.

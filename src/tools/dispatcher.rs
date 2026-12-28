@@ -10,6 +10,7 @@
 use super::registry::ToolRegistry;
 use super::tool::{Invocation, ToolContext, ToolOutcome, ToolRisk, truncate};
 use crate::providers::provider::ModelToolCall;
+use crate::security::commands::CommandRules;
 use crate::security::permissions::{PermissionDecision, PermissionMode, decide};
 
 /// Room above the limit for a tool's own notice and continuation hint.
@@ -25,6 +26,7 @@ pub struct Checked {
 pub fn check(
     registry: &ToolRegistry,
     mode: PermissionMode,
+    rules: &CommandRules,
     call: &ModelToolCall,
 ) -> Result<Checked, ToolOutcome> {
     let Some(tool) = registry.get(&call.name) else {
@@ -36,10 +38,14 @@ pub fn check(
     };
     let risk = tool.risk();
     let invocation = tool.prepare(call.args.clone()).map_err(ToolOutcome::fail)?;
+    let mut decision = decide(mode, risk);
+    if let Some(command) = invocation.command() {
+        decision = rules.tighten(decision, command);
+    }
     Ok(Checked {
         invocation,
         risk,
-        decision: decide(mode, risk),
+        decision,
     })
 }
 
