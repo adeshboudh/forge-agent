@@ -60,6 +60,7 @@ const READ_ONLY: [&str; 4] = ["find_files", "grep", "list_directory", "read_file
 /// in the profile file, not something a model can ask for. `bash` is not here:
 /// a worker's questions are answered for it, and a command can do what the
 /// destructive refusal is meant to stop, which nothing yet tells from a safe one.
+/// The day it is, the person's `command_rules` and `confine` must be handed to the worker too.
 const EDITING: [&str; 2] = ["write_file", "edit_file"];
 
 pub struct Subagent {
@@ -448,6 +449,10 @@ impl Prepared {
         // says so; nobody can be asked in the middle of a call.
         config.mode = ctx.mode;
         config.auto_allow = true;
+        // `config.snapshots` stays empty: the agent that started this one has
+        // stored the workspace already, and its undo covers both.
+        // `config.hooks` stays empty: the person's checks run for the agent they
+        // talk to, once, not again for each worker's part of the job.
         config.max_turns = CHILD_TURNS;
         config.max_tool_calls = CHILD_CALLS;
         config.max_output_bytes = ctx.max_output_bytes;

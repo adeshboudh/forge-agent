@@ -28,6 +28,12 @@
 //! untrusted). Vouching is a claim about *effects*, not about *inputs*: a tool
 //! that fetches a URL the model chose can still carry data out in that URL.
 //!
+//! `passEnv` is an optional list of variable *names* to hand on from forge's own
+//! environment, such as `["GITHUB_TOKEN"]`. A server otherwise gets only basics
+//! like `PATH` and `HOME` (`client::INHERITED`), so your provider keys are not
+//! given to every program listed here. `env` sets a value; `passEnv` keeps a
+//! secret out of this file.
+//!
 //! One bad entry is reported and skipped; it does not stop the others.
 
 use std::collections::BTreeMap;
@@ -52,6 +58,8 @@ pub struct ServerConfig {
     pub command: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// Names of our own variables the server may have besides the basics.
+    pub pass_env: Vec<String>,
     /// `None` is "all of them". Names are the server's, before our `mcp__` prefix.
     pub tools: Option<Vec<String>>,
     /// Tools the person says only read. Names are the server's own.
@@ -63,6 +71,8 @@ struct Entry {
     tools: Option<Vec<String>>,
     #[serde(default, rename = "readOnly")]
     read_only: Vec<String>,
+    #[serde(default, rename = "passEnv")]
+    pass_env: Vec<String>,
     command: String,
     #[serde(default)]
     args: Vec<String>,
@@ -139,6 +149,7 @@ pub fn load(home: &Path) -> Loaded {
                     env: entry.env.into_iter().collect(),
                     tools: entry.tools,
                     read_only: entry.read_only,
+                    pass_env: entry.pass_env,
                 });
             }
             Ok(_) => out
@@ -185,8 +196,17 @@ mod tests {
                 env: vec![("K".into(), "v".into())],
                 tools: None,
                 read_only: vec![],
+                pass_env: vec![],
             }]
         );
+    }
+
+    #[test]
+    fn pass_env_names_load() {
+        let home = home_with(r#"{"mcpServers":{"gh":{"command":"x","passEnv":["GITHUB_TOKEN"]}}}"#);
+        let loaded = load(home.path());
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert_eq!(loaded.servers[0].pass_env, ["GITHUB_TOKEN"]);
     }
 
     #[test]

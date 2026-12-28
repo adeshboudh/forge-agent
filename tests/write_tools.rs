@@ -33,6 +33,7 @@ async fn call(tool: Arc<dyn Tool>, dir: &TempDir, args: Value, cancel: bool) -> 
         artifacts_dir: None,
         mode: forge::security::permissions::PermissionMode::Work,
         write_lock: None,
+        confine: None,
     };
     match tool.prepare(args) {
         Ok(invocation) => invocation.execute(ctx).await,

@@ -203,16 +203,61 @@ pub struct McpClient<R, W> {
     stderr: Option<StderrTail>,
 }
 
+/// The variables every server gets: what a program needs to start, none of them
+/// a secret. The Unix list is Codex's (`rmcp-client/src/utils.rs`), the Windows
+/// one the MCP Python SDK's (`client/stdio.py`), both without entries that do
+/// not concern us.
+///
+/// An allowlist, where `bash` removes names that look like credentials. A name
+/// filter lets `DATABASE_URL` through. `bash` runs commands a person approves
+/// and that need the developer's environment; a server is someone else's
+/// program, running all session.
+#[cfg(not(windows))]
+const INHERITED: &[&str] = &[
+    "HOME", "LANG", "LC_ALL", "LOGNAME", "PATH", "SHELL", "TERM", "TMPDIR", "TZ", "USER",
+];
+#[cfg(windows)]
+const INHERITED: &[&str] = &[
+    "APPDATA",
+    "COMSPEC",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "PATH",
+    "PATHEXT",
+    "PROCESSOR_ARCHITECTURE",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "USERNAME",
+    "USERPROFILE",
+    "WINDIR",
+];
+
 impl McpClient<ChildStdout, ChildStdin> {
-    /// Starts `program` and talks to it over its stdin and stdout.
+    /// Starts `program` and talks to it over its stdin and stdout. It gets the
+    /// `INHERITED` variables, those named in `pass_env`, and `env` on top.
     pub fn spawn(
         program: &str,
         args: &[String],
         env: &[(String, String)],
+        pass_env: &[String],
     ) -> Result<Self, McpError> {
+        let inherited = INHERITED
+            .iter()
+            .copied()
+            .chain(pass_env.iter().map(String::as_str))
+            .filter_map(|name| Some((name, std::env::var_os(name)?)));
         let mut command = Command::new(program);
         command
             .args(args)
+            .env_clear()
+            .envs(inherited)
             .envs(env.iter().map(|(k, v)| (k, v)))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -774,10 +819,44 @@ mod tests {
             printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo"}]}}'
         "#;
         let mut client =
-            McpClient::spawn("sh", &["-c".to_owned(), script.to_owned()], &[]).unwrap();
+            McpClient::spawn("sh", &["-c".to_owned(), script.to_owned()], &[], &[]).unwrap();
         client.initialize().await.unwrap();
         let tools = client.list_tools().await.unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "echo");
+    }
+
+    /// Cargo sets `CARGO_PKG_NAME` and `CARGO_PKG_VERSION` for a test, so they
+    /// stand in for a provider key: in our environment, on nobody's list.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_sees_only_the_basics_what_is_passed_and_what_is_set() {
+        assert!(std::env::var_os("CARGO_PKG_VERSION").is_some());
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("env");
+        let client = McpClient::spawn(
+            "sh",
+            &[
+                "-c".to_owned(),
+                format!("env > '{0}.tmp'; mv '{0}.tmp' '{0}'", out.display()),
+            ],
+            &[("SET_BY_USER".to_owned(), "yes".to_owned())],
+            &["CARGO_PKG_NAME".to_owned()],
+        )
+        .unwrap();
+        for _ in 0..200 {
+            if out.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        drop(client);
+        let seen = std::fs::read_to_string(&out).unwrap();
+        let has = |name: &str| seen.lines().any(|l| l.starts_with(&format!("{name}=")));
+        assert!(
+            has("PATH") && has("SET_BY_USER") && has("CARGO_PKG_NAME"),
+            "{seen}"
+        );
+        assert!(!has("CARGO_PKG_VERSION"), "an unlisted variable leaked");
     }
 }

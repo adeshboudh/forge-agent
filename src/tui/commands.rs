@@ -28,6 +28,7 @@ pub enum Cmd {
     Skill,
     Skills,
     Subagents,
+    Undo,
     Diff,
     Cancel,
     Exit,
@@ -154,6 +155,13 @@ pub const ALL: &[Command] = &[
         aliases: &["agents", "workers"],
         help: "the sub-agents this session started",
         cmd: Cmd::Subagents,
+        in_session: true,
+    },
+    Command {
+        name: "undo",
+        aliases: &["rewind"],
+        help: "take back what the last run did to the files; asks first",
+        cmd: Cmd::Undo,
         in_session: true,
     },
 ];
@@ -299,7 +307,8 @@ mod tests {
                 "sessions",
                 "skill",
                 "skills",
-                "subagents"
+                "subagents",
+                "undo"
             ]
         );
     }
@@ -311,8 +320,8 @@ mod tests {
         let found = names("ses", true);
         assert_eq!(found[0], "sessions", "the name match leads: {found:?}");
         assert!(found.len() > 1, "descriptions follow: {found:?}");
-        // "run" is in no name, but is in cancel's description.
-        assert_eq!(names("run", true), ["cancel", "exit", "new"]);
+        // "run" is in no name, only in descriptions.
+        assert_eq!(names("run", true), ["cancel", "exit", "new", "undo"]);
     }
 
     #[test]

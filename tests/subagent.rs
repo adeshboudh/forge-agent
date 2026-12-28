@@ -623,3 +623,47 @@ async fn the_model_is_told_to_delegate_only_when_asked() {
         "the old invitation to delegate on its own is still there"
     );
 }
+
+/// The tool is read-only by its own account, but its worker may edit. Undo has
+/// to know the workspace from before the worker started.
+#[tokio::test]
+async fn the_workspace_is_stored_before_a_worker_starts() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().canonicalize().unwrap();
+    let provider = Arc::new(FakeProvider::new(vec![
+        spawn("explorer"),
+        says("found"),
+        says("done"),
+    ]));
+    let tool = Subagent::new(
+        provider.clone(),
+        home.path().join("sessions"),
+        "p1".into(),
+        profiles(home.path(), &[("explorer", EXPLORER)]),
+        work.clone(),
+    )
+    .unwrap();
+    let mut registry = ToolRegistry::default();
+    registry.register(Arc::new(tool)).unwrap();
+    let mut config = RunConfig::new("fake-1", work.clone());
+    let snapshots = forge::undo::Snapshots::new(home.path(), &work, "p1").unwrap();
+    config.snapshots = Some(Arc::new(snapshots));
+    let mut log = MemoryLog::default();
+    let (sender, _) = tokio::sync::mpsc::channel(1);
+    Runtime::new(provider, Arc::new(registry), config)
+        .run("find it", &mut log, sender, CancellationToken::new())
+        .await
+        .unwrap();
+    let order: Vec<&str> = log
+        .events()
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::WorkspaceSnapshot { end: false, .. } => Some("stored"),
+            EventPayload::SubagentStart { .. } => Some("worker"),
+            EventPayload::WorkspaceSnapshot { end: true, .. } => Some("stored again"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, ["stored", "worker", "stored again"]);
+}

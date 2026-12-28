@@ -1,11 +1,12 @@
 //! `bash`: run a command (ARCHITECTURE.md sections 8.4 and 10).
 //!
-//! What protects you here is the approval question, and nothing else yet. There
-//! is no sandbox: an approved command can read any file you can, including
-//! `.env`, and use the network. Removing credential variables from its
-//! environment only stops accidents such as a stray `env` in a build script.
+//! What protects you here is the approval question and your own rules
+//! (`security::commands`). Unless you turn on `security::confine`, an approved
+//! command can read any file you can, including `.env`, and use the network.
+//! Removing credential variables from its environment only stops accidents such
+//! as a stray `env` in a build script.
 //!
-//! NAIVE: no sandbox (checkpoint 5), output is not streamed while the command
+//! NAIVE: confinement is off by default, output is not streamed while the command
 //! runs, and if forge itself is killed the command is left running.
 
 use std::collections::VecDeque;
@@ -13,16 +14,18 @@ use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use crate::platform::{self, ProcessTree, create_private_dir, private_file};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
+use tokio_util::sync::CancellationToken;
 
 use super::tool::{ToolContext, ToolOutcome, ToolRisk, TypedTool};
 
@@ -42,6 +45,10 @@ pub struct BashArgs {
     /// Seconds before the command is killed. Defaults to 120, at most 600.
     #[schemars(range(min = 1, max = 600))]
     timeout_seconds: Option<u64>,
+    /// Leave this out, unless a result said the command was confined and the
+    /// task cannot be done inside those limits. Then: one sentence for the
+    /// user on why this command needs to run outside them. They are asked.
+    unconfined_because: Option<String>,
 }
 
 pub struct Bash;
@@ -74,6 +81,13 @@ impl TypedTool for Bash {
         if args.command.trim().is_empty() {
             return Err("command: must not be empty".into());
         }
+        if args
+            .unconfined_because
+            .as_deref()
+            .is_some_and(|why| why.trim().is_empty())
+        {
+            return Err("unconfined_because: say why, or leave it out".into());
+        }
         match args.timeout_seconds {
             Some(0) => Err("timeout_seconds: must be at least 1".into()),
             Some(t) if t > MAX_TIMEOUT => {
@@ -81,6 +95,14 @@ impl TypedTool for Bash {
             }
             _ => Ok(()),
         }
+    }
+
+    fn command(args: &BashArgs) -> Option<&str> {
+        Some(&args.command)
+    }
+
+    fn unconfined(args: &BashArgs) -> Option<&str> {
+        args.unconfined_because.as_deref()
     }
 
     async fn run(&self, args: BashArgs, ctx: ToolContext) -> ToolOutcome {
@@ -116,7 +138,7 @@ impl Drop for Group {
 
 /// The first and last bytes in memory, and the whole output on disk once it no
 /// longer fits.
-struct Capture {
+pub(crate) struct Capture {
     head: Vec<u8>,
     tail: VecDeque<u8>,
     total: usize,
@@ -126,16 +148,14 @@ struct Capture {
 }
 
 impl Capture {
-    fn new(ctx: &ToolContext) -> Self {
+    /// `target`: the folder and name to save long output under, if it is kept.
+    pub(crate) fn new(target: Option<(PathBuf, String)>) -> Self {
         Self {
             head: Vec::new(),
             tail: VecDeque::new(),
             total: 0,
             newlines: 0,
-            target: ctx
-                .artifacts_dir
-                .clone()
-                .map(|dir| (dir, ctx.call_id.clone())),
+            target,
             file: None,
         }
     }
@@ -171,7 +191,7 @@ impl Capture {
         self.tail.drain(..excess);
     }
 
-    fn render(mut self) -> String {
+    pub(crate) fn render(mut self) -> String {
         let omitted = self.total - self.head.len() - self.tail.len();
         let tail = self.tail.make_contiguous();
         if omitted == 0 {
@@ -226,22 +246,111 @@ fn create_artifact(dir: &Path, call_id: &str) -> std::io::Result<(File, PathBuf)
     Err(ErrorKind::AlreadyExists.into())
 }
 
-enum Stopped {
+pub(crate) enum Stopped {
     TimedOut,
     Cancelled,
 }
 
+pub(crate) struct Finished {
+    pub(crate) status: ExitStatus,
+    pub(crate) stopped: Option<Stopped>,
+    pub(crate) capture: Capture,
+}
+
+/// Forge's own environment, without what looks like a credential.
+pub(crate) fn clean_env(command: &mut Command) {
+    command
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(name, _)| !is_credential(name)));
+}
+
 async fn run(args: BashArgs, ctx: ToolContext) -> std::io::Result<ToolOutcome> {
-    // One pipe for both streams keeps errors next to the output around them.
-    let (mut reader, writer) = std::io::pipe()?;
     let shell = platform::shell();
-    let mut command = Command::new(shell.program());
+    // Leaving is safe to honour here: this runs only after the dispatcher has
+    // turned the request into a question and a person has said yes.
+    let confine = ctx
+        .confine
+        .as_ref()
+        .filter(|_| args.unconfined_because.is_none());
+    let mut command = match confine {
+        Some(confine) => {
+            let mut command = Command::new(confine.program());
+            command
+                .args(confine.args(&ctx.workspace_root))
+                .arg(shell.program());
+            command
+        }
+        None => Command::new(shell.program()),
+    };
     command
         .args(shell.args(&args.command))
-        .current_dir(&ctx.workspace_root)
-        .env_clear()
-        .envs(std::env::vars_os().filter(|(name, _)| !is_credential(name)))
-        .stdin(Stdio::null())
+        .current_dir(&ctx.workspace_root);
+    clean_env(&mut command);
+    let seconds = args.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT);
+    let target = ctx
+        .artifacts_dir
+        .clone()
+        .map(|dir| (dir, ctx.call_id.clone()));
+    let Finished {
+        status,
+        stopped,
+        capture,
+    } = supervise(
+        command,
+        None,
+        Duration::from_secs(seconds),
+        Capture::new(target),
+        &ctx.cancel,
+    )
+    .await?;
+
+    let ending = match (&stopped, status.code()) {
+        (Some(Stopped::TimedOut), _) => format!("timed out after {seconds}s and was killed"),
+        (Some(Stopped::Cancelled), _) => "cancelled and killed".into(),
+        (None, Some(code)) => format!("exit code {code}"),
+        (None, None) => "killed by a signal".into(),
+    };
+    let ok = stopped.is_none() && status.success();
+    let path = capture.file.as_ref().map(|(_, p)| p.clone());
+    let total = capture.total;
+    let mut text = format!("{ending}\n{}", capture.render());
+    if let Some(confine) = confine
+        && !ok
+    {
+        text = format!("{text}\n\n{}", confine.note());
+    }
+    let outcome = if ok {
+        ToolOutcome::success(text)
+    } else {
+        ToolOutcome::fail(text)
+    };
+    Ok(ToolOutcome {
+        metadata: Some(json!({
+            "exitCode": status.code(),
+            "totalBytes": total,
+            "artifact": path,
+        })),
+        ..outcome
+    })
+}
+
+/// Run `command` to its end, its timeout or a cancellation, and leave nothing
+/// of it behind. Shared by the tool and by hooks, so both die the same way.
+pub(crate) async fn supervise(
+    mut command: Command,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+    mut capture: Capture,
+    cancel: &CancellationToken,
+) -> std::io::Result<Finished> {
+    // One pipe for both streams keeps errors next to the output around them.
+    let (mut reader, writer) = std::io::pipe()?;
+    command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(writer.try_clone()?)
         .stderr(writer);
     platform::lead_group(&mut command);
@@ -249,6 +358,13 @@ async fn run(args: BashArgs, ctx: ToolContext) -> std::io::Result<ToolOutcome> {
     // The command object still holds the write end; the read would never end.
     drop(command);
     let group = Group(ProcessTree::of(child.id()));
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        // Its own task: a program that never reads would block us here. A
+        // failed write means it did not want the input, which is its business.
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&input).await;
+        });
+    }
 
     let (sender, mut chunks) = mpsc::channel::<Vec<u8>>(16);
     // A plain thread: a process that escaped the group can hold the pipe open
@@ -262,10 +378,8 @@ async fn run(args: BashArgs, ctx: ToolContext) -> std::io::Result<ToolOutcome> {
         }
     });
 
-    let seconds = args.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT);
-    let deadline = sleep_until(Instant::now() + Duration::from_secs(seconds));
+    let deadline = sleep_until(Instant::now() + timeout);
     tokio::pin!(deadline);
-    let mut capture = Capture::new(&ctx);
     let mut status = None;
     let mut stopped = None;
     loop {
@@ -287,7 +401,7 @@ async fn run(args: BashArgs, ctx: ToolContext) -> std::io::Result<ToolOutcome> {
                 group.kill();
                 deadline.as_mut().reset(Instant::now() + DRAIN);
             }
-            () = ctx.cancel.cancelled(), if stopped.is_none() && status.is_none() => {
+            () = cancel.cancelled(), if stopped.is_none() && status.is_none() => {
                 stopped = Some(Stopped::Cancelled);
                 group.kill();
                 deadline.as_mut().reset(Instant::now() + DRAIN);
@@ -299,28 +413,10 @@ async fn run(args: BashArgs, ctx: ToolContext) -> std::io::Result<ToolOutcome> {
         None => child.wait().await?,
     };
 
-    let ending = match (&stopped, status.code()) {
-        (Some(Stopped::TimedOut), _) => format!("timed out after {seconds}s and was killed"),
-        (Some(Stopped::Cancelled), _) => "cancelled and killed".into(),
-        (None, Some(code)) => format!("exit code {code}"),
-        (None, None) => "killed by a signal".into(),
-    };
-    let ok = stopped.is_none() && status.success();
-    let path = capture.file.as_ref().map(|(_, p)| p.clone());
-    let total = capture.total;
-    let text = format!("{ending}\n{}", capture.render());
-    let outcome = if ok {
-        ToolOutcome::success(text)
-    } else {
-        ToolOutcome::fail(text)
-    };
-    Ok(ToolOutcome {
-        metadata: Some(json!({
-            "exitCode": status.code(),
-            "totalBytes": total,
-            "artifact": path,
-        })),
-        ..outcome
+    Ok(Finished {
+        status,
+        stopped,
+        capture,
     })
 }
 

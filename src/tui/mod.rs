@@ -231,6 +231,12 @@ enum Overlay {
     Plugins(Box<plugins::Plugins>),
     /// `/skills`.
     Skills(Box<skills::Skills>),
+    /// `/undo`: what it would do, until the person says yes. `top` is the first
+    /// row shown, for a list longer than the screen.
+    Undo {
+        pending: Box<forge::undo::Pending>,
+        top: usize,
+    },
     /// The questions the agent stopped on (`ask_user`).
     Ask(Box<ask::Form>),
 }
@@ -1002,6 +1008,60 @@ impl App {
         Flow::Continue
     }
 
+    /// `/undo`: work out what it would do and ask. NAIVE: the screen waits while
+    /// git compares the workspace, a few milliseconds here and longer in a very
+    /// large one.
+    fn ask_undo(&mut self) {
+        let Screen::Watch(watch) = &self.screen else {
+            return;
+        };
+        // `sessions` is `<home>/.forge-agent/sessions`.
+        let Some(home) = self.sessions.ancestors().nth(2) else {
+            return self.notify("no home folder, so there are no snapshots".into());
+        };
+        let opening = forge::undo::Pending::open(home, &self.sessions, &watch.id);
+        match self.runtime.block_on(opening) {
+            Ok(pending) => {
+                self.overlay = Some(Overlay::Undo {
+                    pending: Box::new(pending),
+                    top: 0,
+                });
+            }
+            Err(why) => self.notify(why),
+        }
+    }
+
+    /// Only `y` undoes. Not Enter: the one that ran `/undo`, pressed twice,
+    /// would delete files nobody had read the names of.
+    fn on_undo_key(&mut self, key: KeyEvent) {
+        let Some(Overlay::Undo { pending, top }) = &mut self.overlay else {
+            return;
+        };
+        match key.code {
+            KeyCode::Up => *top = top.saturating_sub(1),
+            KeyCode::Down => *top = (*top + 1).min(undo_rows(&pending.plan).len() - 1),
+            KeyCode::Esc | KeyCode::Char('n') => self.overlay = None,
+            KeyCode::Char('y') => {
+                let Some(Overlay::Undo { pending, .. }) = self.overlay.take() else {
+                    return;
+                };
+                match self.runtime.block_on(pending.confirm()) {
+                    Ok(done) => self.notify_with(
+                        format!(
+                            "undone: {} put back, {} deleted, {} left",
+                            done.restore.len(),
+                            done.remove.len(),
+                            done.skipped.len()
+                        ),
+                        Level::Info,
+                    ),
+                    Err(why) => self.notify(why),
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Put the agent's questions on the screen when it has stopped on some.
     /// Not over another overlay, and not again after the person closed them
     /// (unless `again`, which is `/questions`).
@@ -1349,6 +1409,7 @@ impl App {
                     self.subs = Some(subagents::Subs::open(&self.sessions, watch));
                 }
             }
+            Cmd::Undo => self.ask_undo(),
             Cmd::Cancel => {
                 let result = self.send(Request::Cancel);
                 self.note(result.map(|()| "cancel sent".to_owned()));
@@ -1446,6 +1507,10 @@ impl App {
             if screen.on_key(key) == skills::Next::Close {
                 self.overlay = None;
             }
+            return Flow::Continue;
+        }
+        if let Some(Overlay::Undo { .. }) = &self.overlay {
+            self.on_undo_key(key);
             return Flow::Continue;
         }
         let Some(Overlay::Sessions { items, sel }) = &mut self.overlay else {
@@ -1618,6 +1683,29 @@ fn draw_overlay(frame: &mut Frame, area: Rect, overlay: &Overlay, accounts: &acc
         Overlay::Skills(screen) => screen.view(),
         // Drawn by the watch screen, not as a box over it.
         Overlay::Ask(_) => return,
+        Overlay::Undo { pending, top } => {
+            let plan = &pending.plan;
+            let lines = undo_rows(plan)
+                .into_iter()
+                .skip(*top)
+                .map(|(what, name)| {
+                    Line::from(vec![
+                        Span::styled(format!(" {what:<9}"), Style::new().fg(amber)),
+                        Span::raw(name),
+                    ])
+                })
+                .collect();
+            // The counts are up here, where a long list cannot push them away.
+            (
+                format!(
+                    " undo: put back {}, delete {} · y do it · Esc close · ↑↓ scroll ",
+                    plan.restore.len(),
+                    plan.remove.len()
+                ),
+                lines,
+                None,
+            )
+        }
         Overlay::Help => {
             let lines: Vec<Line> = commands::ALL
                 .iter()
@@ -1704,6 +1792,22 @@ fn draw_overlay(frame: &mut Frame, area: Rect, overlay: &Overlay, accounts: &acc
         ),
         rect,
     );
+}
+
+/// What `/undo` lists, never empty. Deletions first: they matter most.
+fn undo_rows(plan: &forge::undo::Plan) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    rows.extend(plan.remove.iter().map(|n| ("delete", watch_clean(n))));
+    rows.extend(plan.restore.iter().map(|n| ("put back", watch_clean(n))));
+    rows.extend(
+        plan.skipped
+            .iter()
+            .map(|(n, why)| ("leave", format!("{} ({why})", watch_clean(n)))),
+    );
+    if rows.is_empty() {
+        rows.push(("", "The last run left no change to a file.".to_owned()));
+    }
+    rows
 }
 
 /// Text that came from a person or a worker, made safe for the screen.
@@ -3107,6 +3211,100 @@ mod tests {
         assert!(text.contains("session.rename") && text.contains("Version flag, take two"), "{text}");
         // The line was never sent to the model as a message.
         assert_eq!(text.matches("user.message").count(), 1, "{text}");
+    }
+
+    /// A home with a finished session `s1` whose run changed `keep`, made `new`,
+    /// and was stored before and after, as the runtime does it.
+    fn changed_by_a_run(rt: &tokio::runtime::Runtime) -> (tempfile::TempDir, App) {
+        use forge::agent::events::StopReason;
+        use forge::session::EventLog;
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap().join("home");
+        let repo = root.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("keep"), "mine").unwrap();
+        let sessions = home.join(".forge-agent/sessions");
+        let snapshots = forge::undo::Snapshots::new(&home, &repo, "s1").unwrap();
+        let mut log = forge::session::store::JsonlSession::create(&sessions, "s1").unwrap();
+        let start = EventPayload::RunStart {
+            input: "break it".into(),
+            cwd: repo.display().to_string(),
+            provider: "meta".into(),
+            model: "glm-5".into(),
+            context_window: None,
+            mode: None,
+        };
+        log.append(1, start).unwrap();
+        for end in [false, true] {
+            let tree = rt.block_on(snapshots.take()).unwrap();
+            log.append(1, EventPayload::WorkspaceSnapshot { tree, end }).unwrap();
+            std::fs::write(repo.join("keep"), "broken").unwrap();
+            std::fs::write(repo.join("new"), "junk").unwrap();
+        }
+        log.append(1, EventPayload::RunEnd { reason: StopReason::FinalResponse }).unwrap();
+        drop(log);
+        let mut app = App::new(&sessions, rt.handle().clone(), Vec::new());
+        app.open("s1").unwrap();
+        app.tick();
+        (root, app)
+    }
+
+    #[test]
+    fn undo_shows_the_list_and_only_y_does_it() {
+        let rt = runtime();
+        let (root, mut app) = changed_by_a_run(&rt);
+        let read = |name: &str| std::fs::read_to_string(root.path().join("repo").join(name)).ok();
+        type_str(&mut app, "/undo");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        let shown = render(&app);
+        assert!(shown.contains("put back 1, delete 1"), "{shown}");
+        assert!(shown.contains("put back keep") && shown.contains("delete   new"), "{shown}");
+        // The same Enter again, and a stray letter, change nothing.
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        app.on_key(press(KeyCode::Char('x')), SCREEN);
+        assert_eq!(read("keep").as_deref(), Some("broken"));
+        app.on_key(press(KeyCode::Esc), SCREEN);
+        assert!(app.overlay.is_none() && read("new").is_some());
+
+        type_str(&mut app, "/undo");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        app.on_key(press(KeyCode::Char('y')), SCREEN);
+        assert_eq!(read("keep").as_deref(), Some("mine"));
+        assert!(read("new").is_none());
+        app.tick();
+        assert!(render(&app).contains("undone: 1 put back, 1 deleted"), "{}", render(&app));
+
+        // Closing it gave the session's lock back, and there is no more to undo.
+        type_str(&mut app, "/undo");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        assert!(app.overlay.is_none());
+        assert!(render(&app).contains("nothing to undo"), "{}", render(&app));
+    }
+
+    #[test]
+    fn undo_is_refused_when_a_file_changes_under_the_question() {
+        let rt = runtime();
+        let (root, mut app) = changed_by_a_run(&rt);
+        let keep = root.path().join("repo/keep");
+        type_str(&mut app, "/undo");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        std::fs::write(&keep, "written meanwhile").unwrap();
+        app.on_key(press(KeyCode::Char('y')), SCREEN);
+        assert_eq!(std::fs::read_to_string(&keep).unwrap(), "written meanwhile");
+        assert!(root.path().join("repo/new").exists(), "all or nothing");
+    }
+
+    #[test]
+    fn undo_on_a_running_session_says_so() {
+        let rt = runtime();
+        let (root, mut app) = changed_by_a_run(&rt);
+        let sessions = root.path().join("home/.forge-agent/sessions");
+        let _worker = forge::session::store::JsonlSession::open(&sessions, "s1").unwrap();
+        type_str(&mut app, "/undo");
+        app.on_key(press(KeyCode::Enter), SCREEN);
+        assert!(app.overlay.is_none());
+        assert!(render(&app).contains("is running"), "{}", render(&app));
     }
 
     #[test]

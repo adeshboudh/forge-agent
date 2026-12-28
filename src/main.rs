@@ -80,7 +80,7 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = Mode::Work)]
     mode: Mode,
     /// The model's context window in tokens. Turns on pruning of old tool
-    /// results once 75% of it is used. Without it, the window is taken from
+    /// results once 75% of it, or 400k tokens, is used. Without it, the window is taken from
     /// the cached model list (models.dev) when the model is in it; when it
     /// is not, nothing is ever pruned.
     #[arg(long)]
@@ -162,6 +162,16 @@ enum Command {
         /// The new name (several words are fine).
         #[arg(required = true)]
         name: Vec<String>,
+    },
+    /// Take back what the last run did to the files, commands included. Shows
+    /// the list and asks first. Files changed since the run are left alone.
+    Undo {
+        /// The id `forge ps` shows. Default: the newest session of this folder
+        /// that has something to undo.
+        id: Option<String>,
+        /// Do not ask.
+        #[arg(short, long)]
+        yes: bool,
     },
     /// Add single skills from a git repository or a folder.
     Skill {
@@ -321,6 +331,7 @@ async fn main() -> ExitCode {
         Some(Command::Plugin { action }) => return plugin(action).await,
         Some(Command::Skill { action }) => return skill(action).await,
         Some(Command::Rename { id, name }) => return rename(id, &name.join(" ")),
+        Some(Command::Undo { id, yes }) => return undo(id.as_deref(), *yes).await,
         None => {}
     }
 
@@ -882,6 +893,70 @@ fn rename(id: &str, name: &str) -> ExitCode {
     }
 }
 
+async fn undo(id: Option<&str>, yes: bool) -> ExitCode {
+    match try_undo(id, yes).await {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(error) => {
+            eprintln!("forge undo: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn try_undo(id: Option<&str>, yes: bool) -> Result<bool, Box<dyn std::error::Error>> {
+    use forge::session::store::{log_path, read_events};
+    let home = forge::platform::home_dir().ok_or(NO_HOME)?;
+    let sessions = sessions_dir(&home);
+    let here = std::env::current_dir()?.canonicalize()?;
+    let id = match id {
+        Some(id) => id.to_owned(),
+        None => forge::session::list::list(&sessions)?
+            .into_iter()
+            .filter(|s| {
+                s.summary
+                    .as_ref()
+                    .is_ok_and(|s| s.cwd.as_deref() == Some(here.to_string_lossy().as_ref()))
+            })
+            .map(|s| s.id)
+            .find(|id| {
+                read_events(&log_path(&sessions, id)).is_ok_and(|e| forge::undo::can_undo(&e))
+            })
+            .ok_or("no session of this folder has anything to undo")?,
+    };
+    let pending = forge::undo::Pending::open(&home, &sessions, &id).await?;
+    let skipped = |list: &[(String, &str)]| {
+        for (name, why) in list {
+            println!("  leave    {} ({why})", render::clean(name));
+        }
+    };
+    println!("{} in {}:", id, pending.workspace.display());
+    for name in &pending.plan.restore {
+        println!("  put back {}", render::clean(name));
+    }
+    for name in &pending.plan.remove {
+        println!("  delete   {}", render::clean(name));
+    }
+    skipped(&pending.plan.skipped);
+    if !pending.plan.is_empty() && !yes {
+        if !std::io::stdin().is_terminal() {
+            return Err("there is no terminal to ask on; add --yes to undo without asking".into());
+        }
+        eprint!("Undo this? [y/N] ");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        if !matches!(line.trim().to_lowercase().as_str(), "y" | "yes") {
+            println!("Nothing was changed.");
+            return Ok(false);
+        }
+    }
+    let known = pending.plan.skipped.len();
+    let done = pending.confirm().await?;
+    skipped(&done.skipped[known..]);
+    println!("{} put back, {} deleted.", done.restore.len(), done.remove.len());
+    Ok(true)
+}
+
 fn agents() -> ExitCode {
     let dirs = forge::agents::search_path(
         std::env::var_os("PATH"),
@@ -938,6 +1013,14 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
             );
         }
     }
+    let home = forge::platform::home_dir().ok_or(NO_HOME)?;
+    // Before anything starts: limits that cannot be applied stop the run.
+    let limits = forge::security::settings::load(&home)?;
+    let hooks = forge::agent::hooks::load(&home, &workspace)?;
+    let confine = limits
+        .confine
+        .map(|c| forge::security::confine::Confine::new(&c, &home, &workspace))
+        .transpose()?;
     let mut registry = ToolRegistry::default();
     registry.register(Arc::new(ReadFile))?;
     registry.register(Arc::new(ListDirectory))?;
@@ -951,7 +1034,6 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
         registry.register(Arc::new(forge::tools::ask_user::AskUser))?;
     }
 
-    let home = forge::platform::home_dir().ok_or(NO_HOME)?;
     // The command that detached us chose the id, so it can print it.
     let id = cli.worker.clone().unwrap_or_else(new_session_id);
     let worker = cli.worker.is_some();
@@ -991,6 +1073,10 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
         for note in &mcp_notes {
             eprintln!("forge: {note}");
         }
+        // A notice, not an error: the tool may belong to a server that is down.
+        for name in hooks.unknown_tools(&registry.names()) {
+            eprintln!("forge: a hook waits for the tool \"{name}\", which does not exist");
+        }
     }
 
     let sessions = sessions_dir(&home);
@@ -1019,6 +1105,14 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     // Only a fallback: the board names the model once something is connected.
     let mut config = RunConfig::new(String::new(), workspace.clone());
     config.instructions = instructions;
+    config.command_rules = limits.commands;
+    config.confine = confine.map(Arc::new);
+    config.hooks = hooks;
+    match forge::undo::Snapshots::new(&home, &workspace, &id) {
+        Ok(snapshots) => config.snapshots = Some(Arc::new(snapshots)),
+        Err(why) if !worker => eprintln!("forge: `forge undo` will not work here: {why}"),
+        Err(_) => {}
+    }
     config.skill_manifest = skill_manifest;
     config.artifacts_dir = Some(sessions.join(&id).join("artifacts"));
     config.compaction = cli.context_window.map(CompactionConfig::new);

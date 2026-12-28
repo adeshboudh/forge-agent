@@ -17,10 +17,11 @@ use crate::tools::tool::ToolRisk;
 pub enum PermissionMode {
     /// Look, do not touch.
     Plan,
-    /// Ask before anything that changes something.
+    /// Ask before anything that changes something. Confined commands can be an
+    /// exception, if the person's settings say so (`security::confine`).
     #[default]
     Work,
-    /// Edit the workspace freely. Commands still ask until there is a sandbox.
+    /// Edit the workspace freely. Commands ask, with the same exception.
     Full,
     /// The sandbox: edit and run commands without asking. For a machine or
     /// container that is thrown away (a benchmark run, CI), where there is

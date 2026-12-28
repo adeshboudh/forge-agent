@@ -16,7 +16,7 @@ Runs the agent. With a prompt it does that task and prints the events. With no p
 |---|---|
 | `--model <MODEL>` | Model to use (env `FORGE_MODEL`). |
 | `--mode <plan\|work\|full\|sandbox>` | What forge may do without asking. `plan` read only; `work` (default) asks before changes; `full` edits files without asking; `sandbox` edits and runs commands without asking (disposable machine only; destructive actions still ask). |
-| `--context-window <N>` | The model's window in tokens. Turns on pruning of old tool results at 75%. Without it, the window comes from the cached models.dev list when the model is in it. |
+| `--context-window <N>` | The model's window in tokens. Turns on pruning of old tool results at 75%, or at 400k tokens if that is less. Without it, the window comes from the cached models.dev list when the model is in it. |
 | `--max-turns <N>` | Most model replies in one run (default 30). |
 | `--max-tool-calls <N>` | Most tool calls in one run (default 100). |
 | `--time-limit <SECONDS>` | Most seconds a run may take (default none). At the limit it stops and records what is open. |
@@ -37,6 +37,7 @@ prompt-file flag); they are not for typing.
 | `forge attach <ID>` | Watch a session and answer its approvals. Closing it never stops the session. |
 | `forge cancel <ID>` | Stop a running session. |
 | `forge rename <ID> <NAME>...` | Name a finished session. Several words are fine. Refused while a worker holds the log; an empty or control-character name is refused. |
+| `forge undo [ID]` | Take back what the last run did to the files, commands included. Shows the list and asks first; `-y/--yes` does not ask. Without an id: the newest session of this folder. Again: the run before. Files you changed since stay as they are, and so does everything `.gitignore` names. |
 
 ### Other agents and updates
 
@@ -63,6 +64,69 @@ prompt-file flag); they are not for typing.
 
 `forge help [COMMAND]` prints help for any of the above.
 
+### Settings files that limit what runs
+
+Both are read from your home folder only, never from a project, when a session starts.
+
+`~/.forge-agent/permissions.json`: your own rules for `bash` commands, on top of the mode.
+
+```json
+{ "bash": { "deny": ["git push --force", "sudo"], "ask": ["rm -rf", "git push"] } }
+```
+
+- `deny` refuses the command in every mode. `ask` asks even in `sandbox` mode, which otherwise does not (`work` and
+  `full` ask about commands anyway, unless `unasked` is on); with nobody to answer, that is a no. Deny wins. Rules never allow anything.
+- A rule is a program and words that must all be there, in any order: `git push --force` matches
+  `git push origin main --force`. `*` matches any characters in a word. `-rf`, `-fr` and `-r -f` are the same, but
+  `-f` and `--force` are not, so write both.
+- Each part of a compound command is checked, and `sudo`, `timeout`, `xargs`, `bash -c` and `$(...)` are looked into.
+- A file with a mistake in it stops forge from starting a session, so a typo cannot switch your rules off.
+- This stops accidents, not a determined program: a script or an encoded command hides from it. For that, add `confine`.
+
+`"confine"` in the same file makes the system limit every `bash` command (Linux, needs `bubblewrap`):
+
+```json
+{ "bash": { "confine": { "network": false, "write": ["~/.cargo"] } } }
+```
+
+- A command can change only the workspace, its own empty `/tmp`, and the folders in `write`. `.git`, `.forge-agent` and
+  `.agents/skills` stay read-only, so `git commit` has to run outside (next point).
+- `network` is off unless `true`. Credential folders in your home (`~/.ssh`, `~/.aws` and others) look empty.
+- `{}` turns it on with these defaults; leaving `confine` out turns it off. If it cannot work here, forge does not start.
+- When a command cannot work inside, the model can ask to run that one outside. The question then starts with
+  `OUTSIDE CONFINEMENT` and shows the model's reason. It is asked every time, in every mode, `sandbox` included, and
+  with nobody there to answer it is refused. Your `deny` rules still apply. Look at what a script contains before you say
+  yes to it: a confined command may have written it.
+- Commands still ask, unless you add `"unasked": true`: then confined commands run without a question in `work` and
+  `full` mode. This includes commands that change or delete workspace files, which `edit_file` would ask about, so commit
+  first, or use `forge undo`. Your `ask` rules, `rm -r`, `git clean` and `find -delete` still ask. It cannot be combined with `network`, and has
+  no effect when forge is started in your home folder. MCP servers are not confined. This is not the `sandbox` mode, which confines nothing.
+
+`~/.forge-agent/mcp.json`: a server gets only basic variables (`PATH`, `HOME`, `LANG` and the like), not your keys. To
+hand one on, name it: `"passEnv": ["GITHUB_TOKEN"]`. `"env": {"NAME": "value"}` sets one directly.
+
+`~/.forge-agent/hooks.json`: programs of yours that forge runs at a fixed moment, whatever the model does.
+
+```json
+{
+  "PostToolUse": [{ "tools": ["edit_file", "write_file"], "run": ["cargo", "clippy", "-q"] }],
+  "Stop": [{ "run": ["cargo", "test", "-q"], "timeout_seconds": 300 }]
+}
+```
+
+- `PostToolUse` runs after a tool call that worked; without `tools`, after each one. `Stop` runs when the model gives its
+  final answer.
+- Exit code 0 is silent. Any other code sends the output to the model: with the call's result, or, for `Stop`, back to
+  work, at most three times. If a check still fails then, forge says so at the end.
+- `run` is a program and its arguments, not a shell line. Use a name on `PATH`, or a path starting with `/` or `~/`;
+  never a file in the workspace. The event arrives as JSON on stdin.
+- A hook has 60 seconds unless `timeout_seconds` (up to 600) says otherwise. One that is too slow or cannot run is shown
+  to you, not to the model.
+- **A hook such as `cargo test` runs code the model wrote, without asking.** With `confine` on it is confined like a
+  command; `"unconfined": true` lifts that for one hook, such as a desktop notification. Without `confine` it has all your
+  access.
+- Hooks do not run in `plan` mode or for sub-agents. A broken file stops forge from starting.
+
 ## 2. Slash commands (in `forge tui`)
 
 Type `/` for the list; keep typing to filter; Enter runs it. "In session" means it is only offered while watching a
@@ -86,6 +150,7 @@ session. Aliases work the same as the name.
 | `/skill <name>` | | no | Start a skill yourself. |
 | `/skills` | | no | See installed skills; install more; remove. |
 | `/subagents` | `/agents`, `/workers` | yes | The sub-agents this session started. |
+| `/undo` | `/rewind` | yes | Take back what the last run did to the files. Shows the list; `y` does it, Esc closes. Refused while the run is going. |
 
 `//` at the start of a message sends a literal leading slash to the model.
 

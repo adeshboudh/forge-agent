@@ -28,6 +28,7 @@ async fn call(args: Value) -> ToolOutcome {
                 artifacts_dir: None,
                 mode: forge::security::permissions::PermissionMode::Work,
                 write_lock: None,
+                confine: None,
             };
             invocation.execute(ctx).await
         }

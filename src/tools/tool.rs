@@ -80,6 +80,9 @@ pub struct ToolContext {
     /// worker). `None` for the agent a person is talking to. Checked by the
     /// tools that write, after the protected-folder rule.
     pub write_lock: Option<std::sync::Arc<crate::security::lock::WriteLock>>,
+    /// Limits on any command this call starts. A tool that starts one must
+    /// apply them (see `security::confine`).
+    pub confine: Option<Arc<crate::security::confine::Confine>>,
 }
 
 impl ToolContext {
@@ -139,6 +142,19 @@ pub trait Invocation: Send {
     fn announce(&self, _call_id: &str) -> Option<EventPayload> {
         None
     }
+
+    /// The shell command this call would run, for the person's command rules
+    /// (`security::commands`). A tool that hands text to a shell must say so.
+    fn command(&self) -> Option<&str> {
+        None
+    }
+
+    /// Why the model wants this command to run outside the person's
+    /// confinement (`security::confine`), if it does. It is only a request:
+    /// the dispatcher turns it into a question.
+    fn unconfined(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// What a tool author writes. Every `TypedTool` is automatically a `Tool`.
@@ -157,6 +173,16 @@ pub trait TypedTool: Send + Sync + 'static {
         Ok(())
     }
 
+    /// See `Invocation::command`.
+    fn command(_args: &Self::Args) -> Option<&str> {
+        None
+    }
+
+    /// See `Invocation::unconfined`.
+    fn unconfined(_args: &Self::Args) -> Option<&str> {
+        None
+    }
+
     fn run(&self, args: Self::Args, ctx: ToolContext) -> impl Future<Output = ToolOutcome> + Send;
 }
 
@@ -168,6 +194,14 @@ struct Prepared<T: TypedTool> {
 impl<T: TypedTool> Invocation for Prepared<T> {
     fn execute(self: Box<Self>, ctx: ToolContext) -> BoxFuture<ToolOutcome> {
         Box::pin(async move { self.tool.run(self.args, ctx).await })
+    }
+
+    fn command(&self) -> Option<&str> {
+        T::command(&self.args)
+    }
+
+    fn unconfined(&self) -> Option<&str> {
+        T::unconfined(&self.args)
     }
 }
 

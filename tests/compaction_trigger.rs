@@ -78,12 +78,12 @@ fn prunes(log: &MemoryLog) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Window use climbs past 75% on the third reply.
+/// Window use reaches exactly 75% on the third reply.
 fn filling_up() -> Vec<FakeTurn> {
     vec![
         read("a.txt", 1_000),
         read("b.txt", 2_000),
-        read("c.txt", 8_000),
+        read("c.txt", 7_500),
         says("done"),
     ]
 }
@@ -133,11 +133,38 @@ async fn below_the_threshold_nothing_is_pruned() {
     let script = vec![
         read("a.txt", 1_000),
         read("b.txt", 2_000),
-        read("c.txt", 7_000),
+        read("c.txt", 7_499),
         says("done"),
     ];
     run(Some(config()), script, &mut log).await;
     assert!(prunes(&log).is_empty());
+}
+
+#[test]
+fn compaction_starts_at_75_percent_of_a_short_window_and_40_percent_of_1m() {
+    for (window, expected) in [
+        (32_000, 24_000),
+        (128_000, 96_000),
+        (200_000, 150_000),
+        (400_000, 300_000),
+        (1_000_000, 400_000),
+        (2_000_000, 400_000),
+    ] {
+        assert_eq!(CompactionConfig::new(window).threshold(), expected);
+    }
+}
+
+/// A tail as large as the threshold would leave the prompt full right after a
+/// compaction, so every few turns would pay for another summary.
+#[test]
+fn the_kept_tail_never_takes_more_than_half_the_threshold() {
+    for window in [8_000, 32_000, 64_000, 128_000, 1_000_000] {
+        let config = CompactionConfig::new(window);
+        let tail = config.policy.keep_recent_tokens as u64;
+        assert!(tail <= config.threshold() / 2, "{window}: tail {tail}");
+    }
+    let large = CompactionConfig::new(128_000);
+    assert_eq!(large.policy.keep_recent_tokens, 20_000);
 }
 
 #[test]

@@ -369,9 +369,9 @@ The policy engine should evaluate the parsed command, working directory, environ
 
 The first version does not need a perfect command parser, but permission logic must be centralized so it can improve independently.
 
-### Until there is a sandbox
+### Without the OS sandbox
 
-Every `bash` command asks, in every mode that permits it. A "safe" build or test command runs arbitrary code from the repository, and that code can reach the network without any command that looks like an upload. Classification by command text is not a boundary on its own.
+Every `bash` command asks, in `WORK` and `FULL`. A "safe" build or test command runs arbitrary code from the repository, and that code can reach the network without any command that looks like an upload. Classification by command text is not a boundary on its own.
 
 ---
 
@@ -385,7 +385,7 @@ Three modes:
 | `WORK` | Workspace reads and edits, and safe local build and test commands. Asks before external effects (`git push`, uploads, deploys). |
 | `FULL` | Broad autonomy inside the workspace. Hard-deny rules still apply. |
 
-The `WORK` allowance for build and test commands takes effect only once the OS sandbox exists (§10).
+The `WORK` allowance for commands takes effect only when they are confined by the OS sandbox and the user has set `unasked` (§10, `notes/confinement.md`). As built, `WORK` also asks before each edit.
 
 ```rust
 pub enum PermissionDecision {
@@ -397,10 +397,16 @@ pub enum PermissionDecision {
 
 Permissions are enforced by the harness, never only described in the system prompt.
 
+The user's own `deny` and `ask` rules for `bash` commands (`~/.forge-agent/permissions.json`) are applied after the mode and can only make its answer stricter. They match command text, so they stop accidents and are not a boundary (§10).
+
+The user's hooks (`~/.forge-agent/hooks.json`) run programs after a tool call and at the final answer. The runtime runs them, records each as `hook.run`, and confines them when commands are confined. See `notes/hooks.md`.
+
+Before the first change of a run, and at its end, the workspace is stored as a git tree in a repository of forge's own (`workspace.snapshot`). `forge undo` restores from it and records `workspace.undo`, which the model is told. See `notes/undo.md`.
+
 ### 11.1 Defence in depth
 
 - **Policy layer:** paths resolved and confined to the workspace or worktree, and a decision before execution.
-- **OS sandbox (checkpoint 5):** `bash` children get a sanitized environment, a restricted working directory, network restriction, and OS confinement (Landlock or Bubblewrap on Linux, Seatbelt on macOS). The sanitized environment keeps provider keys away from commands.
+- **OS sandbox (checkpoint 5):** `bash` children get a sanitized environment, a restricted working directory, network restriction, and OS confinement (Landlock or Bubblewrap on Linux, Seatbelt on macOS). The sanitized environment keeps provider keys away from commands. Built for Linux with Bubblewrap, opt-in, see `notes/confinement.md`.
 
 ---
 
@@ -457,7 +463,7 @@ Built: one detached process per session (`--detach`), `forge ps` reading these f
 
 ### 12.2 Compaction (planned)
 
-Triggered when the context passes a threshold (default 75% of the model's window). The log is never rewritten: each step appends an event, and the context builder reads it as an instruction about what to send.
+Triggered when the context passes a threshold (75% of the model's window, at most 400k tokens, which is 40% of a 1M window). The log is never rewritten: each step appends an event, and the context builder reads it as an instruction about what to send.
 
 1. **Prune tool output, no model call.** Older bulky results become stubs naming the artifact. Call names, arguments and recent turns stay.
 2. **Summarize, only if still too large.** A checkpoint event records the goal, the TODO list, modified files, key decisions and unresolved errors.

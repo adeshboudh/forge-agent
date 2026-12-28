@@ -42,6 +42,7 @@ impl Fixture {
             artifacts_dir: Some(self.artifacts()),
             mode: forge::security::permissions::PermissionMode::Work,
             write_lock: None,
+            confine: None,
         }
     }
 

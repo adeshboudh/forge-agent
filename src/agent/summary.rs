@@ -57,6 +57,23 @@ fn transcript(events: &[Event]) -> String {
     for event in events {
         match &event.payload {
             EventPayload::UserMessage { text } => out.push_str(&format!("[User]: {text}\n")),
+            EventPayload::WorkspaceUndo {
+                restored, removed, ..
+            } => out.push_str(&format!(
+                "[User undid the last run's file changes]: put back {}; deleted {}\n",
+                cut(&restored.join(", ")),
+                cut(&removed.join(", "))
+            )),
+            EventPayload::HookRun {
+                call_id: None,
+                told: true,
+                hook,
+                output,
+                ..
+            } => out.push_str(&format!(
+                "[The user's check `{hook}` failed]: {}\n",
+                cut(output)
+            )),
             EventPayload::AssistantMessage { text, .. } if !text.is_empty() => {
                 out.push_str(&format!("[Assistant]: {text}\n"));
             }
@@ -184,4 +201,33 @@ pub async fn write_checkpoint(
         return Err(ProviderError::Other("the summary was empty".into()));
     }
     Ok(format!("{text}{}", files_touched(&history[..end])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_check_survives_into_the_summary() {
+        let event = Event {
+            seq: 1,
+            ts: String::new(),
+            turn: 1,
+            payload: EventPayload::HookRun {
+                on: "Stop".into(),
+                hook: "cargo test".into(),
+                call_id: None,
+                exit_code: Some(101),
+                error: None,
+                output: "2 failed".into(),
+                duration_ms: 1,
+                told: true,
+            },
+        };
+        let text = transcript(&[event]);
+        assert!(
+            text.contains("cargo test") && text.contains("2 failed"),
+            "{text}"
+        );
+    }
 }

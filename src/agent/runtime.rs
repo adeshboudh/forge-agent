@@ -4,9 +4,10 @@
 //! The loop knows no vendor and prints nothing. It writes each event to the
 //! log first and only then offers it to whoever is rendering.
 
+use super::hooks::{Hook, HookOutcome, Hooks, after_call};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_util::sync::CancellationToken;
@@ -22,14 +23,28 @@ use crate::providers::pricing::PriceBook;
 use crate::providers::provider::{
     LlmProvider, ModelRequest, ModelResponse, ModelStopReason, ModelToolCall, ProviderError,
 };
+use crate::security::commands::CommandRules;
+use crate::security::confine::Confine;
 use crate::security::permissions::{
     ApprovalRequest, Approver, DenyAll, LiveMode, PermissionDecision, PermissionMode,
 };
 use crate::session::repair::answer_dangling_calls;
 use crate::session::{EventLog, SessionError};
+use crate::undo::Snapshots;
 use crate::tools::dispatcher::{Checked, check, execute};
 use crate::tools::registry::ToolRegistry;
 use crate::tools::tool::{ToolContext, ToolOutcome, ToolRisk};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stored {
+    NotYet,
+    Yes,
+    No,
+}
+
+/// A check the model cannot satisfy must not keep it working for ever. Claude
+/// Code stops after eight in a row; each round here can cost many turns.
+const MAX_SENT_BACK: u32 = 3;
 
 #[derive(Debug, Clone)]
 pub struct RunConfig {
@@ -56,6 +71,14 @@ pub struct RunConfig {
     /// One line per skill, for the system prompt. Only the first is used.
     pub skill_manifest: Option<String>,
     pub mode: PermissionMode,
+    /// The person's own `bash` rules, on top of the mode. Only ever stricter.
+    pub command_rules: CommandRules,
+    /// Limits the system puts on every command (see `security::confine`).
+    pub confine: Option<Arc<Confine>>,
+    /// Stores the workspace before a run changes it. `None`: no undo.
+    pub snapshots: Option<Arc<Snapshots>>,
+    /// The person's own programs, run at fixed moments.
+    pub hooks: Hooks,
     /// Where full command output is saved. Without it the cut part is lost.
     pub artifacts_dir: Option<PathBuf>,
     /// `None` sends the whole history however long it grows.
@@ -84,6 +107,10 @@ impl RunConfig {
             instructions: None,
             skill_manifest: None,
             mode: PermissionMode::default(),
+            command_rules: CommandRules::default(),
+            confine: None,
+            snapshots: None,
+            hooks: Hooks::default(),
             artifacts_dir: None,
             compaction: None,
             auto_allow: false,
@@ -312,6 +339,11 @@ impl Runtime {
         // a model that cannot satisfy it.
         let mut gated = false;
         let mut gate_note: Option<String> = None;
+        // What the snapshot before this run's first change came to.
+        let mut stored = Stored::NotYet;
+        // How often `Stop` hooks sent the model back, and which still fail.
+        let mut sent_back = 0;
+        let mut failing: Vec<String> = Vec::new();
         let reason = loop {
             if cancel.is_cancelled() {
                 break StopReason::Cancelled;
@@ -459,6 +491,20 @@ impl Runtime {
                     && turn < self.config.max_turns
                     && !facts.is_empty();
                 if !may_ask {
+                    let may_send =
+                        sent_back < MAX_SENT_BACK && turn < self.config.max_turns;
+                    failing = self.run_stop_hooks(turn, may_send, &mut out, &cancel).await?;
+                    if cancel.is_cancelled() {
+                        break StopReason::Cancelled;
+                    }
+                    if may_send && !failing.is_empty() {
+                        sent_back += 1;
+                        continue;
+                    }
+                    // Someone may have written while the hooks ran.
+                    if !self.inbox.is_empty() && turn < self.config.max_turns {
+                        continue;
+                    }
                     break StopReason::FinalResponse;
                 }
                 gated = true;
@@ -492,7 +538,7 @@ impl Runtime {
 
                 // Refused calls still get a result, so none is left unanswered.
                 let started = Instant::now();
-                let outcome = if cut_off {
+                let mut outcome = if cut_off {
                     ToolOutcome::fail("not run: the reply was cut off, so send the call again")
                 } else if calls_made >= self.config.max_tool_calls {
                     over_limit = true;
@@ -502,7 +548,13 @@ impl Runtime {
                     // A change asked for during the model's reply applies to
                     // this call, and the log says so before the decision.
                     self.note_mode(&mut out, turn, &mut logged_mode).await?;
-                    match check(&self.registry, self.mode(), &call) {
+                    match check(
+                        &self.registry,
+                        self.mode(),
+                        &self.config.command_rules,
+                        self.config.confine.as_deref(),
+                        &call,
+                    ) {
                         Err(refused) => refused,
                         // Needs the log, which a tool cannot see.
                         Ok(_)
@@ -517,14 +569,18 @@ impl Runtime {
                         {
                             ToolOutcome::fail(why)
                         }
-                        Ok(checked) => self.permit(checked, &call, turn, &mut out, &cancel).await?,
+                        Ok(checked) => self.permit(checked, &call, turn, &mut stored, &mut out, &cancel).await?,
                     }
                 };
                 paused |= outcome
                     .metadata
                     .as_ref()
                     .is_some_and(|m| m.get(crate::tools::ask_manager::PAUSE).is_some());
-                out.emit(turn, result(call.id, outcome, started)).await?;
+                // The tool's own time, without the hooks'.
+                let took = started.elapsed();
+                self.run_tool_hooks(&call, &mut outcome, turn, &mut out, &cancel)
+                    .await?;
+                out.emit(turn, result(call.id, outcome, took)).await?;
             }
             if cancel.is_cancelled() {
                 break StopReason::Cancelled;
@@ -557,13 +613,145 @@ impl Runtime {
                 | StopReason::TimeLimit
         ) && self.mode() != PermissionMode::Plan
         {
-            let facts = unfinished(out.log.events());
+            let mut facts = unfinished(out.log.events());
+            facts.extend(
+                failing
+                    .iter()
+                    .map(|hook| format!("Your check `{hook}` failed when it last ran.")),
+            );
             if !facts.is_empty() {
                 out.emit(turn, EventPayload::RunOpen { facts }).await?;
             }
         }
+        // Also after a cancellation: that is when undo is wanted most.
+        if stored == Stored::Yes {
+            self.snapshot(turn, true, &mut out).await?;
+        }
         out.emit(turn, EventPayload::RunEnd { reason }).await?;
         Ok(reason)
+    }
+
+    /// Without a snapshot the run goes on, and the person hears that there is
+    /// no undo. Stopping would make a convenience into a way to fail.
+    async fn snapshot<L: EventLog>(
+        &self,
+        turn: u32,
+        end: bool,
+        out: &mut Emitter<'_, L>,
+    ) -> Result<Stored, SessionError> {
+        let Some(snapshots) = &self.config.snapshots else {
+            return Ok(Stored::No);
+        };
+        match snapshots.take().await {
+            Ok(tree) => {
+                out.emit(turn, EventPayload::WorkspaceSnapshot { tree, end })
+                    .await?;
+                Ok(Stored::Yes)
+            }
+            Err(why) => {
+                let what = if end { "the end of" } else { "" };
+                let event = EventPayload::Error {
+                    message: format!("no undo for {what} this run: {why}").replace("  ", " "),
+                    category: ErrorCategory::Filesystem,
+                    recoverable: true,
+                };
+                out.emit(turn, event).await?;
+                Ok(Stored::No)
+            }
+        }
+    }
+
+    /// After a call that worked: what a failing hook says joins the result.
+    /// Before `tool.result` is written, so that event is what the model saw,
+    /// and nothing comes between the calls of a batch and their results.
+    async fn run_tool_hooks<L: EventLog>(
+        &self,
+        call: &ModelToolCall,
+        outcome: &mut ToolOutcome,
+        turn: u32,
+        out: &mut Emitter<'_, L>,
+        cancel: &CancellationToken,
+    ) -> Result<(), SessionError> {
+        // Plan mode changes nothing, and a hook is free to change something.
+        if !outcome.ok || self.mode() == PermissionMode::Plan {
+            return Ok(());
+        }
+        let result = outcome.output.clone().unwrap_or_default();
+        for hook in &self.config.hooks.post_tool_use {
+            if !hook.wants(&call.name) || cancel.is_cancelled() {
+                continue;
+            }
+            let event = serde_json::json!({
+                "event": "PostToolUse",
+                "cwd": self.config.workspace_root,
+                "tool": call.name,
+                "args": call.args,
+                "output": result,
+            });
+            let started = Instant::now();
+            let ran = self.run_hook(hook, &event, cancel).await;
+            let told = ran.complains();
+            if told {
+                outcome
+                    .output
+                    .get_or_insert_default()
+                    .push_str(&after_call(&hook.label, ran.exit_code, &ran.output));
+            }
+            let call_id = Some(call.id.clone());
+            out.emit(turn, hook_run("PostToolUse", hook, call_id, ran, started, told))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// When the model has given its answer. Returns the hooks that complained;
+    /// with `may_send` their output goes to the model.
+    async fn run_stop_hooks<L: EventLog>(
+        &self,
+        turn: u32,
+        may_send: bool,
+        out: &mut Emitter<'_, L>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<String>, SessionError> {
+        let mut failing = Vec::new();
+        if self.mode() == PermissionMode::Plan {
+            return Ok(failing);
+        }
+        let answer = out.log.events().iter().rev().find_map(|e| match &e.payload {
+            EventPayload::AssistantMessage { text, .. } => Some(text.clone()),
+            _ => None,
+        });
+        let event = serde_json::json!({
+            "event": "Stop",
+            "cwd": self.config.workspace_root,
+            "answer": answer,
+        });
+        for hook in &self.config.hooks.stop {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let started = Instant::now();
+            let ran = self.run_hook(hook, &event, cancel).await;
+            let complains = ran.complains();
+            if complains {
+                failing.push(hook.label.clone());
+            }
+            let told = complains && may_send;
+            out.emit(turn, hook_run("Stop", hook, None, ran, started, told))
+                .await?;
+        }
+        Ok(failing)
+    }
+
+    async fn run_hook(
+        &self,
+        hook: &Hook,
+        event: &serde_json::Value,
+        cancel: &CancellationToken,
+    ) -> HookOutcome {
+        let confine = self.config.confine.as_deref();
+        hook.run(event, &self.config.workspace_root, confine, cancel)
+            .await
     }
 
     /// The outer `Result` is the log failing; the inner one is the provider.
@@ -651,6 +839,7 @@ impl Runtime {
         checked: Checked,
         call: &ModelToolCall,
         turn: u32,
+        stored: &mut Stored,
         out: &mut Emitter<'_, L>,
         cancel: &CancellationToken,
     ) -> Result<ToolOutcome, SessionError> {
@@ -659,12 +848,12 @@ impl Runtime {
             PermissionDecision::Deny { reason } => {
                 return Ok(ToolOutcome::fail(format!("Permission denied: {reason}")));
             }
-            // A worker has nobody to ask: what is not destructive is allowed,
-            // and what is, is refused. Both are in the log like any decision.
+            // A worker has nobody to ask: what does not need a person is
+            // allowed, and what does is refused. Both are in the log like any decision.
             PermissionDecision::Ask { reason } if self.config.auto_allow => {
                 let id = call.id.clone();
-                let destructive = checked.risk() == ToolRisk::Destructive;
-                let choice = if destructive {
+                let refused = checked.needs_a_person();
+                let choice = if refused {
                     ApprovalChoice::Deny
                 } else {
                     ApprovalChoice::Allow
@@ -682,9 +871,9 @@ impl Runtime {
                     remembered: false,
                 };
                 out.emit(turn, decided).await?;
-                if destructive {
+                if refused {
                     return Ok(ToolOutcome::fail(
-                        "Permission denied: a sub-agent does not do destructive actions",
+                        "Permission denied: a sub-agent does not do destructive actions or leave confinement",
                     ));
                 }
             }
@@ -724,7 +913,15 @@ impl Runtime {
         }
         // After permission, before it runs: a tool that wants something in the
         // log while it is still working says so here.
-        if let Some(event) = checked.announce(&call.id) {
+        let announced = checked.announce(&call.id);
+        // A sub-agent counts as read-only, since its own calls are judged one by
+        // one, but it edits this workspace. It is the tool that announces.
+        if *stored == Stored::NotYet
+            && (checked.risk() != ToolRisk::ReadOnly || announced.is_some())
+        {
+            *stored = self.snapshot(turn, false, out).await?;
+        }
+        if let Some(event) = announced {
             out.emit(turn, event).await?;
         }
         let ctx = ToolContext {
@@ -736,6 +933,7 @@ impl Runtime {
             artifacts_dir: self.config.artifacts_dir.clone(),
             mode: self.mode(),
             write_lock: self.config.write_lock.clone(),
+            confine: self.config.confine.clone(),
         };
         Ok(execute(checked, ctx).await)
     }
@@ -762,7 +960,31 @@ fn failure(message: String, category: ErrorCategory) -> EventPayload {
     }
 }
 
-fn result(id: String, outcome: ToolOutcome, started: Instant) -> EventPayload {
+fn millis(took: Duration) -> u64 {
+    u64::try_from(took.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn hook_run(
+    on: &str,
+    hook: &Hook,
+    call_id: Option<String>,
+    ran: HookOutcome,
+    started: Instant,
+    told: bool,
+) -> EventPayload {
+    EventPayload::HookRun {
+        on: on.into(),
+        hook: hook.label.clone(),
+        call_id,
+        exit_code: ran.exit_code,
+        error: ran.error,
+        output: ran.output,
+        duration_ms: millis(started.elapsed()),
+        told,
+    }
+}
+
+fn result(id: String, outcome: ToolOutcome, took: Duration) -> EventPayload {
     let truncated = outcome
         .metadata
         .as_ref()
@@ -772,7 +994,7 @@ fn result(id: String, outcome: ToolOutcome, started: Instant) -> EventPayload {
         ok: outcome.ok,
         output: outcome.output,
         error: outcome.error,
-        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        duration_ms: millis(took),
         truncated,
         site: outcome
             .metadata

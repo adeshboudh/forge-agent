@@ -12,7 +12,7 @@ use serde_json::Value;
 
 /// Model and file text can contain terminal escape sequences that rewrite the
 /// screen, so control characters are dropped before printing.
-fn clean(text: &str) -> String {
+pub fn clean(text: &str) -> String {
     text.chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
         .collect()
@@ -161,6 +161,34 @@ pub fn describe(payload: &EventPayload) -> Vec<String> {
         } => {
             vec![format!("sub-agent {}: {}", clean(profile), clean(session))]
         }
+        EventPayload::WorkspaceUndo {
+            restored, removed, ..
+        } => vec![format!(
+            "undone: {} put back, {} deleted",
+            restored.len(),
+            removed.len()
+        )],
+        // Silence is success. A complaint shows what the model was told.
+        EventPayload::HookRun {
+            hook,
+            exit_code,
+            error,
+            output,
+            told,
+            ..
+        } => match (error, exit_code) {
+            (Some(why), _) => vec![format!("hook {}: {}", clean(hook), clean(why))],
+            (None, Some(0)) => Vec::new(),
+            (None, code) => {
+                let sent = if *told { ", sent to the model" } else { "" };
+                let mut text = format!("hook {}: exit code {}{sent}", hook, code.unwrap_or(-1));
+                for line in output.lines().take(5) {
+                    text.push_str("\n  ");
+                    text.push_str(line);
+                }
+                vec![clean(&text)]
+            }
+        },
         EventPayload::ModeChange { from, to } => {
             vec![format!("mode: {} to {}", clean(from), clean(to))]
         }
@@ -176,6 +204,7 @@ pub fn describe(payload: &EventPayload) -> Vec<String> {
         EventPayload::RunEnd { .. }
         | EventPayload::ToolResult { .. }
         | EventPayload::RunStart { .. }
+        | EventPayload::WorkspaceSnapshot { .. }
         | EventPayload::SkillManifest { .. }
         | EventPayload::ContextReminder { .. }
         | EventPayload::UserMessage { .. }

@@ -41,6 +41,7 @@ async fn call(
         artifacts_dir: None,
         mode: PermissionMode::Work,
         write_lock: lock.map(Arc::new),
+        confine: None,
     };
     match tool.prepare(args) {
         Ok(invocation) => invocation.execute(ctx).await,

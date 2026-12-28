@@ -100,7 +100,7 @@ fn select_tools(
 
 async fn connect(server: &ServerConfig) -> Result<(Vec<Arc<dyn Tool>>, Vec<String>), String> {
     let mut client: McpClient<ChildStdout, ChildStdin> =
-        McpClient::spawn(&server.command, &server.args, &server.env)
+        McpClient::spawn(&server.command, &server.args, &server.env, &server.pass_env)
             .map_err(|e| format!("cannot start \"{}\": {e}", server.command))?;
     let listed = match async {
         client.initialize().await?;
@@ -115,6 +115,18 @@ async fn connect(server: &ServerConfig) -> Result<(Vec<Arc<dyn Tool>>, Vec<Strin
     };
 
     let mut notes = missing_names(&server.name, "readOnly", &listed, &server.read_only);
+    notes.extend(
+        server
+            .pass_env
+            .iter()
+            .filter(|name| std::env::var_os(name).is_none())
+            .map(|name| {
+                format!(
+                    "mcp server \"{}\": passEnv names \"{name}\", which is not set",
+                    server.name
+                )
+            }),
+    );
     let (listed, more) = select_tools(&server.name, listed, server.tools.as_deref());
     notes.extend(more);
     if listed.len() > MAX_TOOLS_PER_SERVER {

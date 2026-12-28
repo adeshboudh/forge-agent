@@ -23,6 +23,7 @@ use forge::tools::todo_write::{TodoItem, TodoStatus};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use forge::agent::compaction::threshold;
 use forge::security::permissions::PermissionMode;
 
 use super::markdown::{self, Md};
@@ -2197,8 +2198,8 @@ pub(super) fn draw_sidebar(frame: &mut Frame, area: Rect, watch: &Watch) {
 }
 
 /// A thin bar `cells` wide for `used` of `window` tokens, in half-cell steps
-/// (`━` whole, `╸` half), the track dimmer behind it. Amber, and red from 75%:
-/// that is where compaction starts (`CompactionConfig::threshold`), so red
+/// (`━` whole, `╸` half), the track dimmer behind it. Amber, and red from
+/// where compaction starts (`compaction::threshold`, not the full window), so red
 /// means "the next reply may be summarised". A window is only known when
 /// compaction is on, which is why the bar only exists then. Anything used
 /// shows at least half a cell, so a small start is not invisible.
@@ -2214,7 +2215,11 @@ fn ctx_bar(used: u64, window: u64, cells: usize) -> Vec<Span<'static>> {
     }
     let halves = halves.min(cells * 2);
     let (whole, half) = (halves / 2, halves % 2);
-    let color = if share >= 0.75 { RED } else { AMBER };
+    let color = if window > 0 && used >= threshold(window) {
+        RED
+    } else {
+        AMBER
+    };
     let track = cells - whole - half;
     vec![
         Span::styled("━".repeat(whole), Style::new().fg(color)),
@@ -2470,7 +2475,7 @@ pub(super) fn mode_color(label: &str) -> Color {
 fn mode_about(label: &str) -> &'static str {
     match label {
         "plan" => "reads only, changes nothing",
-        "work" => "asks before it changes anything",
+        "work" => "asks, unless you allowed it",
         "full" => "edits files without asking",
         "sandbox" => "edits and runs commands without asking",
         _ => "",
@@ -4112,9 +4117,12 @@ mod tests {
         let tenth = ctx_bar(12_400, 128_000, 20);
         assert_eq!(tenth[0].content.chars().count(), 2, "{}", text(&tenth));
         assert_eq!(ctx_bar(64_000, 128_000, 20)[0].content.chars().count(), 10);
-        // Amber below 75%, red from it: the compaction threshold.
-        assert_eq!(color(&ctx_bar(95_000, 128_000, 20)), Some(AMBER));
+        // Amber below the compaction threshold, red from it: 75% of a short
+        // window, 400k of a 1M one.
+        assert_eq!(color(&ctx_bar(95_999, 128_000, 20)), Some(AMBER));
         assert_eq!(color(&ctx_bar(96_000, 128_000, 20)), Some(RED));
+        assert_eq!(color(&ctx_bar(399_999, 1_000_000, 20)), Some(AMBER));
+        assert_eq!(color(&ctx_bar(400_000, 1_000_000, 20)), Some(RED));
         assert_eq!(
             color(&ctx_bar(300_000, 128_000, 20)),
             Some(RED),
@@ -4495,7 +4503,7 @@ mod tests {
         );
         // The mode is under the input box now, in its own colour.
         assert!(
-            shown.contains("▌ work  asks before it changes anything"),
+            shown.contains("▌ work  asks, unless you allowed it"),
             "{shown}"
         );
         // Tight: git and pwd stay, the notice gives way first.
