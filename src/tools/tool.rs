@@ -148,6 +148,13 @@ pub trait Invocation: Send {
     fn command(&self) -> Option<&str> {
         None
     }
+
+    /// Why the model wants this command to run outside the person's
+    /// confinement (`security::confine`), if it does. It is only a request:
+    /// the dispatcher turns it into a question.
+    fn unconfined(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// What a tool author writes. Every `TypedTool` is automatically a `Tool`.
@@ -171,6 +178,11 @@ pub trait TypedTool: Send + Sync + 'static {
         None
     }
 
+    /// See `Invocation::unconfined`.
+    fn unconfined(_args: &Self::Args) -> Option<&str> {
+        None
+    }
+
     fn run(&self, args: Self::Args, ctx: ToolContext) -> impl Future<Output = ToolOutcome> + Send;
 }
 
@@ -186,6 +198,10 @@ impl<T: TypedTool> Invocation for Prepared<T> {
 
     fn command(&self) -> Option<&str> {
         T::command(&self.args)
+    }
+
+    fn unconfined(&self) -> Option<&str> {
+        T::unconfined(&self.args)
     }
 }
 

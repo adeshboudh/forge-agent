@@ -20,13 +20,16 @@ const NOTICE_ALLOWANCE: usize = 1024;
 pub struct Checked {
     invocation: Box<dyn Invocation>,
     risk: ToolRisk,
+    unconfined: bool,
     pub decision: PermissionDecision,
 }
 
+/// `confined`: the person has commands confined (`security::confine`).
 pub fn check(
     registry: &ToolRegistry,
     mode: PermissionMode,
     rules: &CommandRules,
+    confined: bool,
     call: &ModelToolCall,
 ) -> Result<Checked, ToolOutcome> {
     let Some(tool) = registry.get(&call.name) else {
@@ -39,12 +42,28 @@ pub fn check(
     let risk = tool.risk();
     let invocation = tool.prepare(call.args.clone()).map_err(ToolOutcome::fail)?;
     let mut decision = decide(mode, risk);
+    let mut unconfined = false;
     if let Some(command) = invocation.command() {
+        if confined && matches!(decision, PermissionDecision::Ask { .. }) {
+            decision = PermissionDecision::Ask {
+                reason: "confined to what your settings allow".into(),
+            };
+        }
         decision = rules.tighten(decision, command);
+        // Last, so nothing softens it: leaving is a question in every mode that
+        // does not refuse outright, `sandbox` included. Forge writes the
+        // warning; the model's own reason shows below it, with the arguments.
+        unconfined = confined && invocation.unconfined().is_some();
+        if unconfined && !matches!(decision, PermissionDecision::Deny { .. }) {
+            decision = PermissionDecision::Ask {
+                reason: "OUTSIDE CONFINEMENT, with all your access".into(),
+            };
+        }
     }
     Ok(Checked {
         invocation,
         risk,
+        unconfined,
         decision,
     })
 }
@@ -52,6 +71,11 @@ pub fn check(
 impl Checked {
     pub fn risk(&self) -> ToolRisk {
         self.risk
+    }
+
+    /// Only a person may allow this, never a worker on their behalf.
+    pub fn needs_a_person(&self) -> bool {
+        self.risk == ToolRisk::Destructive || self.unconfined
     }
 
     /// See `Invocation::announce`.

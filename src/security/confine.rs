@@ -24,8 +24,11 @@
 //!
 //! NAIVE:
 //! - Linux only. macOS needs Seatbelt; asking for this elsewhere is an error.
-//! - No way out for one command. `git commit` fails, as `.git` is read-only.
-//!   Claude Code lets the model ask to run a command outside; that comes next.
+//! - The way out is all or nothing. `git commit` needs it, as `.git` is
+//!   read-only, and then has the network and `~/.ssh` too. Codex can also grant
+//!   one more folder or the network for a single command.
+//! - The person approves the command, not the files it runs. An unconfined
+//!   `./deploy.sh` runs whatever a confined command wrote there before.
 //! - Every command still asks. Letting confined ones run unasked waits until
 //!   this has been used for a while.
 //! - Secrets *in the workspace* (`.env`) are visible, and so is a credential
@@ -213,7 +216,8 @@ impl Confine {
         format!(
             "[This command was confined by the user's settings: it can change only the workspace \
              (not .git) and /tmp, which is emptied after each command, and has {}. If that is \
-             why it failed, say so instead of working around it.]",
+             why it failed, do not work around it: if the task needs this command, run it again \
+             with `unconfined_because`, and the user decides.]",
             if self.network {
                 "the network"
             } else {

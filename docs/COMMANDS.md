@@ -89,9 +89,13 @@ Both are read from your home folder only, never from a project, when a session s
 ```
 
 - A command can change only the workspace, its own empty `/tmp`, and the folders in `write`. `.git`, `.forge-agent` and
-  `.agents/skills` stay read-only, so `git commit` fails for now.
+  `.agents/skills` stay read-only, so `git commit` has to run outside (next point).
 - `network` is off unless `true`. Credential folders in your home (`~/.ssh`, `~/.aws` and others) look empty.
 - `{}` turns it on with these defaults; leaving `confine` out turns it off. If it cannot work here, forge does not start.
+- When a command cannot work inside, the model can ask to run that one outside. The question then starts with
+  `OUTSIDE CONFINEMENT` and shows the model's reason. It is asked every time, in every mode, `sandbox` included, and
+  with nobody there to answer it is refused. Your `deny` rules still apply. Look at what a script contains before you say
+  yes to it: a confined command may have written it.
 - Commands still ask as before. MCP servers are not confined. This is not the `sandbox` mode, which confines nothing.
 
 `~/.forge-agent/mcp.json`: a server gets only basic variables (`PATH`, `HOME`, `LANG` and the like), not your keys. To

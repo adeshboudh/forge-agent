@@ -20,7 +20,8 @@ Turned on in `~/.forge-agent/permissions.json` (see `docs/COMMANDS.md`), off by 
 | Default | on | off | off, while it is new |
 | Home credentials | readable unless denied | readable unless denied | a known list is hidden |
 | Network | off, or through a proxy | asks per host | off, or fully on |
-| Leaving the sandbox | *not read* | the model asks | not possible yet |
+| Leaving the sandbox | the model asks, with a justification | the model asks | the model asks, with a reason |
+| Can leaving be approved without a person | yes, a saved command prefix | yes, an allow rule or auto mode | never |
 
 ## What was learned
 
@@ -29,8 +30,23 @@ Turned on in `~/.forge-agent/permissions.json` (see `docs/COMMANDS.md`), off by 
 - A mount point cannot be renamed, but its parent can. Protecting `.git/hooks` alone fails to
   `mv .git old && cp -r old .git`. So `.git` as a whole is read-only, as in Codex. The price is that `git commit` fails.
 
+- The approval used to say a command "can do anything you can" even when it was confined. The question has to state what
+  this call can reach, or the person learns to ignore it.
+
+## The way out
+
+`bash` takes `unconfined_because`. It is one field, not a flag plus a reason (Codex: `sandbox_permissions` and
+`justification`, in `core/src/tools/handlers/shell_spec.rs`), so a request without a reason cannot be expressed. The model
+only asks: the dispatcher makes it a question in every mode, after the person's rules.
+
+Rejected: retrying outside automatically after a failure. A failure is exactly what a hostile command would produce, and
+the first run may already have done half the work.
+
+Limit: the person approves a command, not the files it runs. A confined command can write `deploy.sh`, or a git hook
+kept in the workspace (`core.hooksPath`), and an unconfined one can then run it.
+
 ## Next
 
-1. A way out for one command: the model asks, the person sees that it runs unconfined.
-2. Then `work` mode may run confined commands unasked (ARCHITECTURE.md section 22, checkpoint 5).
+1. More of a grant and less of an exit: one folder, or only the network, for one command.
+2. `work` mode may run confined commands unasked (ARCHITECTURE.md section 22, checkpoint 5).
 3. A seccomp filter; Seatbelt on macOS; secrets inside the workspace.

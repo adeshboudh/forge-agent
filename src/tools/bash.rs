@@ -2,8 +2,9 @@
 //!
 //! What protects you here is the approval question and your own rules
 //! (`security::commands`). Unless you turn on `security::confine`, an approved
-//! command can read any file you can, including `.env`, and use the network. Removing credential variables from its
-//! environment only stops accidents such as a stray `env` in a build script.
+//! command can read any file you can, including `.env`, and use the network.
+//! Removing credential variables from its environment only stops accidents such
+//! as a stray `env` in a build script.
 //!
 //! NAIVE: confinement is off by default, output is not streamed while the command
 //! runs, and if forge itself is killed the command is left running.
@@ -42,6 +43,10 @@ pub struct BashArgs {
     /// Seconds before the command is killed. Defaults to 120, at most 600.
     #[schemars(range(min = 1, max = 600))]
     timeout_seconds: Option<u64>,
+    /// Leave this out, unless a result said the command was confined and the
+    /// task cannot be done inside those limits. Then: one sentence for the
+    /// user on why this command needs to run outside them. They are asked.
+    unconfined_because: Option<String>,
 }
 
 pub struct Bash;
@@ -74,6 +79,13 @@ impl TypedTool for Bash {
         if args.command.trim().is_empty() {
             return Err("command: must not be empty".into());
         }
+        if args
+            .unconfined_because
+            .as_deref()
+            .is_some_and(|why| why.trim().is_empty())
+        {
+            return Err("unconfined_because: say why, or leave it out".into());
+        }
         match args.timeout_seconds {
             Some(0) => Err("timeout_seconds: must be at least 1".into()),
             Some(t) if t > MAX_TIMEOUT => {
@@ -85,6 +97,10 @@ impl TypedTool for Bash {
 
     fn command(args: &BashArgs) -> Option<&str> {
         Some(&args.command)
+    }
+
+    fn unconfined(args: &BashArgs) -> Option<&str> {
+        args.unconfined_because.as_deref()
     }
 
     async fn run(&self, args: BashArgs, ctx: ToolContext) -> ToolOutcome {
@@ -239,7 +255,13 @@ async fn run(args: BashArgs, ctx: ToolContext) -> std::io::Result<ToolOutcome> {
     // One pipe for both streams keeps errors next to the output around them.
     let (mut reader, writer) = std::io::pipe()?;
     let shell = platform::shell();
-    let mut command = match &ctx.confine {
+    // Leaving is safe to honour here: this runs only after the dispatcher has
+    // turned the request into a question and a person has said yes.
+    let confine = ctx
+        .confine
+        .as_ref()
+        .filter(|_| args.unconfined_because.is_none());
+    let mut command = match confine {
         Some(confine) => {
             let mut command = Command::new(confine.program());
             command
@@ -322,7 +344,7 @@ async fn run(args: BashArgs, ctx: ToolContext) -> std::io::Result<ToolOutcome> {
     let path = capture.file.as_ref().map(|(_, p)| p.clone());
     let total = capture.total;
     let mut text = format!("{ending}\n{}", capture.render());
-    if let Some(confine) = &ctx.confine
+    if let Some(confine) = confine
         && !ok
     {
         text = format!("{text}\n\n{}", confine.note());

@@ -31,7 +31,7 @@ use crate::session::repair::answer_dangling_calls;
 use crate::session::{EventLog, SessionError};
 use crate::tools::dispatcher::{Checked, check, execute};
 use crate::tools::registry::ToolRegistry;
-use crate::tools::tool::{ToolContext, ToolOutcome, ToolRisk};
+use crate::tools::tool::{ToolContext, ToolOutcome};
 
 #[derive(Debug, Clone)]
 pub struct RunConfig {
@@ -514,6 +514,7 @@ impl Runtime {
                         &self.registry,
                         self.mode(),
                         &self.config.command_rules,
+                        self.config.confine.is_some(),
                         &call,
                     ) {
                         Err(refused) => refused,
@@ -635,12 +636,12 @@ impl Runtime {
             PermissionDecision::Deny { reason } => {
                 return Ok(ToolOutcome::fail(format!("Permission denied: {reason}")));
             }
-            // A worker has nobody to ask: what is not destructive is allowed,
-            // and what is, is refused. Both are in the log like any decision.
+            // A worker has nobody to ask: what does not need a person is
+            // allowed, and what does is refused. Both are in the log like any decision.
             PermissionDecision::Ask { reason } if self.config.auto_allow => {
                 let id = call.id.clone();
-                let destructive = checked.risk() == ToolRisk::Destructive;
-                let choice = if destructive {
+                let refused = checked.needs_a_person();
+                let choice = if refused {
                     ApprovalChoice::Deny
                 } else {
                     ApprovalChoice::Allow
@@ -658,9 +659,9 @@ impl Runtime {
                     remembered: false,
                 };
                 out.emit(turn, decided).await?;
-                if destructive {
+                if refused {
                     return Ok(ToolOutcome::fail(
-                        "Permission denied: a sub-agent does not do destructive actions",
+                        "Permission denied: a sub-agent does not do destructive actions or leave confinement",
                     ));
                 }
             }

@@ -6,11 +6,18 @@
 use std::fs;
 use std::net::TcpListener;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use forge::agent::events::{ApprovalChoice, EventPayload};
+use forge::agent::runtime::{RunConfig, Runtime};
+use forge::providers::fake::{FakeProvider, calls_tool, says};
+use forge::security::commands::CommandRules;
 use forge::security::confine::{Confine, ConfineSettings};
+use forge::security::permissions::{ApprovalFuture, ApprovalRequest, Approver, PermissionMode};
+use forge::session::{EventLog, MemoryLog};
 use forge::tools::bash::Bash;
+use forge::tools::registry::ToolRegistry;
 use forge::tools::tool::{Tool, ToolContext, ToolOutcome};
 use serde_json::json;
 use tempfile::TempDir;
@@ -210,4 +217,138 @@ fn a_folder_that_is_missing_or_relative_is_an_error() {
         let error = Confine::new(&settings, dir.path(), Path::new("/usr")).unwrap_err();
         assert!(error.contains(bad), "{error}");
     }
+}
+
+/// Answers every question with `answer` and keeps what was asked.
+struct Person {
+    asked: Mutex<Vec<String>>,
+    answer: ApprovalChoice,
+}
+
+impl Approver for Person {
+    fn ask(&self, request: ApprovalRequest) -> ApprovalFuture<'_> {
+        self.asked.lock().unwrap().push(request.reason);
+        Box::pin(async { self.answer })
+    }
+}
+
+/// One loop in which the model writes beside the workspace: the event trace,
+/// what the person was asked, and whether the file is there.
+async fn write_outside(
+    confine: Option<Arc<Confine>>,
+    f: &Fixture,
+    why: Option<&str>,
+    set: impl FnOnce(&mut RunConfig),
+    answer: ApprovalChoice,
+) -> (Vec<EventPayload>, Vec<String>, bool) {
+    let _ = fs::remove_file(f.path("home/made"));
+    let mut args = json!({"command": "touch ../home/made"});
+    if let Some(why) = why {
+        args["unconfined_because"] = why.into();
+    }
+    let provider = FakeProvider::new(vec![calls_tool("bash", args), says("done")]);
+    let mut registry = ToolRegistry::default();
+    registry.register(Arc::new(Bash)).unwrap();
+    let mut config = RunConfig::new("fake", f.path("repo"));
+    config.confine = confine;
+    set(&mut config);
+    let person = Arc::new(Person {
+        asked: Mutex::default(),
+        answer,
+    });
+    let mut log = MemoryLog::default();
+    let (sender, _) = tokio::sync::mpsc::channel(1);
+    Runtime::new(Arc::new(provider), Arc::new(registry), config)
+        .with_approver(person.clone())
+        .run("go", &mut log, sender, Default::default())
+        .await
+        .unwrap();
+    let events = log.events().iter().map(|e| e.payload.clone()).collect();
+    let asked = person.asked.lock().unwrap().clone();
+    (events, asked, f.path("home/made").exists())
+}
+
+const OUTSIDE: &str = "OUTSIDE CONFINEMENT, with all your access";
+
+fn mode(mode: PermissionMode) -> impl FnOnce(&mut RunConfig) {
+    move |config| config.mode = mode
+}
+
+#[tokio::test]
+async fn leaving_is_a_question_in_every_mode_and_only_yes_opens_the_way() {
+    use ApprovalChoice::{Allow, Deny};
+    let Some(f) = Fixture::new(on()) else { return };
+    let on = || f.confine.clone();
+    let why = Some("needs the home folder");
+    for m in [
+        PermissionMode::Work,
+        PermissionMode::Full,
+        PermissionMode::Sandbox,
+    ] {
+        let (events, asked, made) = write_outside(on(), &f, why, mode(m), Allow).await;
+        assert_eq!(asked, [OUTSIDE], "{m:?}");
+        assert!(made, "{m:?}");
+        // The log says what was asked and why, before what happened.
+        let shape: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                EventPayload::ApprovalRequired { args, .. } => {
+                    Some(format!("asked: {}", args["unconfined_because"]))
+                }
+                EventPayload::ApprovalDecision { decision, .. } => Some(format!("{decision:?}")),
+                EventPayload::ToolResult { ok, .. } => Some(format!("ran: {ok}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            ["asked: \"needs the home folder\"", "Allow", "ran: true"]
+        );
+
+        let (_, asked, made) = write_outside(on(), &f, why, mode(m), Deny).await;
+        assert!(asked == [OUTSIDE] && !made, "{m:?}");
+    }
+    let (_, asked, made) = write_outside(on(), &f, why, mode(PermissionMode::Plan), Allow).await;
+    assert!(asked.is_empty() && !made, "plan refuses without asking");
+}
+
+#[tokio::test]
+async fn a_command_that_does_not_ask_to_leave_stays_inside() {
+    let Some(f) = Fixture::new(on()) else { return };
+    let work = mode(PermissionMode::Work);
+    let (events, asked, made) =
+        write_outside(f.confine.clone(), &f, None, work, ApprovalChoice::Allow).await;
+    assert_eq!(asked, ["confined to what your settings allow"]);
+    assert!(!made);
+    let told = events.iter().any(|e| {
+        matches!(e, EventPayload::ToolResult { error: Some(e), .. } if e.contains("unconfined_because"))
+    });
+    assert!(told, "the failure names the way out");
+}
+
+#[tokio::test]
+async fn a_deny_rule_and_a_worker_both_refuse_to_leave() {
+    let Some(f) = Fixture::new(on()) else { return };
+    let why = Some("because");
+    let allow = ApprovalChoice::Allow;
+    let rule = |c: &mut RunConfig| {
+        c.command_rules = CommandRules::new(&["touch".to_owned()], &[]).unwrap();
+    };
+    let (_, asked, made) = write_outside(f.confine.clone(), &f, why, rule, allow).await;
+    assert!(asked.is_empty() && !made);
+    let worker = |c: &mut RunConfig| c.auto_allow = true;
+    let (_, asked, made) = write_outside(f.confine.clone(), &f, why, worker, allow).await;
+    assert!(asked.is_empty() && !made, "nobody was there to say yes");
+}
+
+#[tokio::test]
+async fn without_confinement_the_request_changes_nothing() {
+    let Some(f) = Fixture::new(on()) else { return };
+    let sandbox = mode(PermissionMode::Sandbox);
+    let (_, asked, made) =
+        write_outside(None, &f, Some("because"), sandbox, ApprovalChoice::Deny).await;
+    assert!(
+        asked.is_empty() && made,
+        "an unattended run must not stop here"
+    );
 }

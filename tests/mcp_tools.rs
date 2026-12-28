@@ -85,6 +85,7 @@ async fn a_remote_tool_goes_through_the_same_boundary_as_bash() {
         &registry,
         PermissionMode::Work,
         &CommandRules::default(),
+        false,
         &call("mcp__sh__echo", json!("hi")),
     );
     assert!(refused.is_err());
@@ -93,6 +94,7 @@ async fn a_remote_tool_goes_through_the_same_boundary_as_bash() {
         &registry,
         PermissionMode::Work,
         &CommandRules::default(),
+        false,
         &call("mcp__sh__echo", json!({"q": 5})),
     );
     let message = wrong.err().unwrap().error.unwrap();
@@ -103,6 +105,7 @@ async fn a_remote_tool_goes_through_the_same_boundary_as_bash() {
             &registry,
             PermissionMode::Work,
             &CommandRules::default(),
+            false,
             &call("mcp__sh__nope", json!({}))
         )
         .is_err()
@@ -113,6 +116,7 @@ async fn a_remote_tool_goes_through_the_same_boundary_as_bash() {
         &registry,
         PermissionMode::Work,
         &CommandRules::default(),
+        false,
         &call("mcp__sh__echo", json!({"q": "ping"})),
     )
     .ok()
@@ -123,6 +127,7 @@ async fn a_remote_tool_goes_through_the_same_boundary_as_bash() {
         &registry,
         PermissionMode::Plan,
         &CommandRules::default(),
+        false,
         &call("mcp__sh__echo", json!({"q": "ping"})),
     )
     .ok()
@@ -181,6 +186,7 @@ async fn a_tool_outside_the_allowlist_is_not_registered_so_it_cannot_be_called()
         &registry,
         PermissionMode::Full,
         &CommandRules::default(),
+        false,
         &call("mcp__sh__echo", json!({})),
     );
     let message = refused.err().unwrap().error.unwrap();
@@ -251,6 +257,7 @@ async fn a_tool_the_person_calls_read_only_stops_asking_but_only_that_one() {
             &registry,
             mode,
             &CommandRules::default(),
+            false,
             &call("mcp__sh__echo", args.clone()),
         )
         .ok()
@@ -276,6 +283,7 @@ async fn without_readonly_in_the_file_a_tool_stays_external_effect() {
         &registry,
         PermissionMode::Plan,
         &CommandRules::default(),
+        false,
         &call("mcp__sh__echo", json!({"q": "x"})),
     )
     .ok()

@@ -109,6 +109,7 @@ async fn a_real_server_lists_validates_and_runs_a_tool() {
             &registry,
             PermissionMode::Full,
             &CommandRules::default(),
+            false,
             &call(name, args),
         )
         .unwrap_or_else(|e| panic!("{name} refused: {e:?}"));
