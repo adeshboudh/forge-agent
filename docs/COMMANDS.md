@@ -104,6 +104,28 @@ Both are read from your home folder only, never from a project, when a session s
 `~/.forge-agent/mcp.json`: a server gets only basic variables (`PATH`, `HOME`, `LANG` and the like), not your keys. To
 hand one on, name it: `"passEnv": ["GITHUB_TOKEN"]`. `"env": {"NAME": "value"}` sets one directly.
 
+`~/.forge-agent/hooks.json`: programs of yours that forge runs at a fixed moment, whatever the model does.
+
+```json
+{
+  "PostToolUse": [{ "tools": ["edit_file", "write_file"], "run": ["cargo", "clippy", "-q"] }],
+  "Stop": [{ "run": ["cargo", "test", "-q"], "timeout_seconds": 300 }]
+}
+```
+
+- `PostToolUse` runs after a tool call that worked; without `tools`, after each one. `Stop` runs when the model gives its
+  final answer.
+- Exit code 0 is silent. Any other code sends the output to the model: with the call's result, or, for `Stop`, back to
+  work, at most three times. If a check still fails then, forge says so at the end.
+- `run` is a program and its arguments, not a shell line. Use a name on `PATH`, or a path starting with `/` or `~/`;
+  never a file in the workspace. The event arrives as JSON on stdin.
+- A hook has 60 seconds unless `timeout_seconds` (up to 600) says otherwise. One that is too slow or cannot run is shown
+  to you, not to the model.
+- **A hook such as `cargo test` runs code the model wrote, without asking.** With `confine` on it is confined like a
+  command; `"unconfined": true` lifts that for one hook, such as a desktop notification. Without `confine` it has all your
+  access.
+- Hooks do not run in `plan` mode or for sub-agents. A broken file stops forge from starting.
+
 ## 2. Slash commands (in `forge tui`)
 
 Type `/` for the list; keep typing to filter; Enter runs it. "In session" means it is only offered while watching a

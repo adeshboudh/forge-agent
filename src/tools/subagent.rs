@@ -449,6 +449,8 @@ impl Prepared {
         // says so; nobody can be asked in the middle of a call.
         config.mode = ctx.mode;
         config.auto_allow = true;
+        // `config.hooks` stays empty: the person's checks run for the agent they
+        // talk to, once, not again for each worker's part of the job.
         config.max_turns = CHILD_TURNS;
         config.max_tool_calls = CHILD_CALLS;
         config.max_output_bytes = ctx.max_output_bytes;

@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 
 use super::events::{Event, EventPayload};
+use super::hooks::after_answer;
 use crate::providers::provider::{ModelMessage, ModelToolCall};
 
 pub const SYSTEM_PROMPT: &str = "You are forge, a coding agent working inside the user's \
@@ -145,6 +146,21 @@ pub fn build_messages(history: &[Event]) -> Vec<ModelMessage> {
                 },
                 ok: *ok,
             }),
+            // A `Stop` hook sent the model back. Kept in the history, unlike a
+            // reminder: the model works on this output for several turns.
+            EventPayload::HookRun {
+                call_id: None,
+                told: true,
+                hook,
+                exit_code,
+                output,
+                ..
+            } => {
+                open = None;
+                messages.push(ModelMessage::User {
+                    content: after_answer(hook, *exit_code, output),
+                });
+            }
             // A new run restarts turn numbers.
             EventPayload::RunStart { .. } => open = None,
             EventPayload::RunEnd { .. }
@@ -152,6 +168,7 @@ pub fn build_messages(history: &[Event]) -> Vec<ModelMessage> {
             | EventPayload::ModeChange { .. }
             | EventPayload::SessionRename { .. }
             | EventPayload::SubagentStart { .. }
+            | EventPayload::HookRun { .. }
             | EventPayload::ProjectInstructions { .. }
             | EventPayload::SkillManifest { .. }
             | EventPayload::ContextReminder { .. }

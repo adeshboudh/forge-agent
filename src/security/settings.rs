@@ -48,25 +48,35 @@ struct BashShape {
     confine: Option<ConfineSettings>,
 }
 
-/// No file is no limits. A file that cannot be used is an error.
-pub fn load(home: &Path) -> Result<Permissions, String> {
-    let broken = |why: String| {
-        format!("~/{FILE}: {why}. Fix or remove it: forge does not run with limits it cannot read")
-    };
-    let file = match File::open(home.join(FILE)) {
+/// One wording for every file that must not be ignored when broken.
+pub(crate) fn broken(name: &str, why: &str) -> String {
+    format!("~/{name}: {why}. Fix or remove it: forge does not run with settings it cannot use")
+}
+
+/// A settings file under `home`, or `None` when there is none.
+pub(crate) fn read(home: &Path, name: &str) -> Result<Option<String>, String> {
+    let file = match File::open(home.join(name)) {
         Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Permissions::default()),
-        Err(e) => return Err(broken(format!("cannot open it ({e})"))),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(broken(name, &format!("cannot open it ({e})"))),
     };
     let mut text = String::new();
     file.take(MAX_FILE + 1)
         .read_to_string(&mut text)
-        .map_err(|e| broken(format!("cannot read it ({e})")))?;
+        .map_err(|e| broken(name, &format!("cannot read it ({e})")))?;
     if text.len() as u64 > MAX_FILE {
-        return Err(broken(format!("larger than {MAX_FILE} bytes")));
+        return Err(broken(name, &format!("larger than {MAX_FILE} bytes")));
     }
-    let shape: Shape = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-        .map_err(|e| broken(e.to_string()))?;
+    Ok(Some(text.trim_start_matches('\u{feff}').to_owned()))
+}
+
+/// No file is no limits. A file that cannot be used is an error.
+pub fn load(home: &Path) -> Result<Permissions, String> {
+    let Some(text) = read(home, FILE)? else {
+        return Ok(Permissions::default());
+    };
+    let broken = |why: String| broken(FILE, &why);
+    let shape: Shape = serde_json::from_str(&text).map_err(|e| broken(e.to_string()))?;
     Ok(Permissions {
         commands: CommandRules::new(&shape.bash.deny, &shape.bash.ask).map_err(broken)?,
         confine: shape.bash.confine,

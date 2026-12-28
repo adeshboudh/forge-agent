@@ -941,6 +941,7 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     let home = forge::platform::home_dir().ok_or(NO_HOME)?;
     // Before anything starts: limits that cannot be applied stop the run.
     let limits = forge::security::settings::load(&home)?;
+    let hooks = forge::agent::hooks::load(&home, &workspace)?;
     let confine = limits
         .confine
         .map(|c| forge::security::confine::Confine::new(&c, &home, &workspace))
@@ -997,6 +998,10 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
         for note in &mcp_notes {
             eprintln!("forge: {note}");
         }
+        // A notice, not an error: the tool may belong to a server that is down.
+        for name in hooks.unknown_tools(&registry.names()) {
+            eprintln!("forge: a hook waits for the tool \"{name}\", which does not exist");
+        }
     }
 
     let sessions = sessions_dir(&home);
@@ -1027,6 +1032,7 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     config.instructions = instructions;
     config.command_rules = limits.commands;
     config.confine = confine.map(Arc::new);
+    config.hooks = hooks;
     config.skill_manifest = skill_manifest;
     config.artifacts_dir = Some(sessions.join(&id).join("artifacts"));
     config.compaction = cli.context_window.map(CompactionConfig::new);

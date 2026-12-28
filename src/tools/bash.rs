@@ -14,16 +14,18 @@ use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use crate::platform::{self, ProcessTree, create_private_dir, private_file};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
+use tokio_util::sync::CancellationToken;
 
 use super::tool::{ToolContext, ToolOutcome, ToolRisk, TypedTool};
 
@@ -136,7 +138,7 @@ impl Drop for Group {
 
 /// The first and last bytes in memory, and the whole output on disk once it no
 /// longer fits.
-struct Capture {
+pub(crate) struct Capture {
     head: Vec<u8>,
     tail: VecDeque<u8>,
     total: usize,
@@ -146,16 +148,14 @@ struct Capture {
 }
 
 impl Capture {
-    fn new(ctx: &ToolContext) -> Self {
+    /// `target`: the folder and name to save long output under, if it is kept.
+    pub(crate) fn new(target: Option<(PathBuf, String)>) -> Self {
         Self {
             head: Vec::new(),
             tail: VecDeque::new(),
             total: 0,
             newlines: 0,
-            target: ctx
-                .artifacts_dir
-                .clone()
-                .map(|dir| (dir, ctx.call_id.clone())),
+            target,
             file: None,
         }
     }
@@ -191,7 +191,7 @@ impl Capture {
         self.tail.drain(..excess);
     }
 
-    fn render(mut self) -> String {
+    pub(crate) fn render(mut self) -> String {
         let omitted = self.total - self.head.len() - self.tail.len();
         let tail = self.tail.make_contiguous();
         if omitted == 0 {
@@ -246,14 +246,25 @@ fn create_artifact(dir: &Path, call_id: &str) -> std::io::Result<(File, PathBuf)
     Err(ErrorKind::AlreadyExists.into())
 }
 
-enum Stopped {
+pub(crate) enum Stopped {
     TimedOut,
     Cancelled,
 }
 
+pub(crate) struct Finished {
+    pub(crate) status: ExitStatus,
+    pub(crate) stopped: Option<Stopped>,
+    pub(crate) capture: Capture,
+}
+
+/// Forge's own environment, without what looks like a credential.
+pub(crate) fn clean_env(command: &mut Command) {
+    command
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(name, _)| !is_credential(name)));
+}
+
 async fn run(args: BashArgs, ctx: ToolContext) -> std::io::Result<ToolOutcome> {
-    // One pipe for both streams keeps errors next to the output around them.
-    let (mut reader, writer) = std::io::pipe()?;
     let shell = platform::shell();
     // Leaving is safe to honour here: this runs only after the dispatcher has
     // turned the request into a question and a person has said yes.
@@ -273,66 +284,25 @@ async fn run(args: BashArgs, ctx: ToolContext) -> std::io::Result<ToolOutcome> {
     };
     command
         .args(shell.args(&args.command))
-        .current_dir(&ctx.workspace_root)
-        .env_clear()
-        .envs(std::env::vars_os().filter(|(name, _)| !is_credential(name)))
-        .stdin(Stdio::null())
-        .stdout(writer.try_clone()?)
-        .stderr(writer);
-    platform::lead_group(&mut command);
-    let mut child = command.spawn()?;
-    // The command object still holds the write end; the read would never end.
-    drop(command);
-    let group = Group(ProcessTree::of(child.id()));
-
-    let (sender, mut chunks) = mpsc::channel::<Vec<u8>>(16);
-    // A plain thread: a process that escaped the group can hold the pipe open
-    // for ever, and nothing should wait for this read.
-    std::thread::spawn(move || {
-        let mut buffer = [0; 8192];
-        while let Ok(n @ 1..) = reader.read(&mut buffer) {
-            if sender.blocking_send(buffer[..n].to_vec()).is_err() {
-                break;
-            }
-        }
-    });
-
+        .current_dir(&ctx.workspace_root);
+    clean_env(&mut command);
     let seconds = args.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT);
-    let deadline = sleep_until(Instant::now() + Duration::from_secs(seconds));
-    tokio::pin!(deadline);
-    let mut capture = Capture::new(&ctx);
-    let mut status = None;
-    let mut stopped = None;
-    loop {
-        tokio::select! {
-            chunk = chunks.recv() => match chunk {
-                Some(chunk) => capture.push(&chunk),
-                None => break,
-            },
-            exited = child.wait(), if status.is_none() => {
-                status = Some(exited?);
-                group.kill();
-                deadline.as_mut().reset(Instant::now() + DRAIN);
-            }
-            () = &mut deadline => {
-                if status.is_some() {
-                    break;
-                }
-                stopped.get_or_insert(Stopped::TimedOut);
-                group.kill();
-                deadline.as_mut().reset(Instant::now() + DRAIN);
-            }
-            () = ctx.cancel.cancelled(), if stopped.is_none() && status.is_none() => {
-                stopped = Some(Stopped::Cancelled);
-                group.kill();
-                deadline.as_mut().reset(Instant::now() + DRAIN);
-            }
-        }
-    }
-    let status = match status {
-        Some(status) => status,
-        None => child.wait().await?,
-    };
+    let target = ctx
+        .artifacts_dir
+        .clone()
+        .map(|dir| (dir, ctx.call_id.clone()));
+    let Finished {
+        status,
+        stopped,
+        capture,
+    } = supervise(
+        command,
+        None,
+        Duration::from_secs(seconds),
+        Capture::new(target),
+        &ctx.cancel,
+    )
+    .await?;
 
     let ending = match (&stopped, status.code()) {
         (Some(Stopped::TimedOut), _) => format!("timed out after {seconds}s and was killed"),
@@ -361,6 +331,92 @@ async fn run(args: BashArgs, ctx: ToolContext) -> std::io::Result<ToolOutcome> {
             "artifact": path,
         })),
         ..outcome
+    })
+}
+
+/// Run `command` to its end, its timeout or a cancellation, and leave nothing
+/// of it behind. Shared by the tool and by hooks, so both die the same way.
+pub(crate) async fn supervise(
+    mut command: Command,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+    mut capture: Capture,
+    cancel: &CancellationToken,
+) -> std::io::Result<Finished> {
+    // One pipe for both streams keeps errors next to the output around them.
+    let (mut reader, writer) = std::io::pipe()?;
+    command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(writer.try_clone()?)
+        .stderr(writer);
+    platform::lead_group(&mut command);
+    let mut child = command.spawn()?;
+    // The command object still holds the write end; the read would never end.
+    drop(command);
+    let group = Group(ProcessTree::of(child.id()));
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        // Its own task: a program that never reads would block us here. A
+        // failed write means it did not want the input, which is its business.
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&input).await;
+        });
+    }
+
+    let (sender, mut chunks) = mpsc::channel::<Vec<u8>>(16);
+    // A plain thread: a process that escaped the group can hold the pipe open
+    // for ever, and nothing should wait for this read.
+    std::thread::spawn(move || {
+        let mut buffer = [0; 8192];
+        while let Ok(n @ 1..) = reader.read(&mut buffer) {
+            if sender.blocking_send(buffer[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+
+    let deadline = sleep_until(Instant::now() + timeout);
+    tokio::pin!(deadline);
+    let mut status = None;
+    let mut stopped = None;
+    loop {
+        tokio::select! {
+            chunk = chunks.recv() => match chunk {
+                Some(chunk) => capture.push(&chunk),
+                None => break,
+            },
+            exited = child.wait(), if status.is_none() => {
+                status = Some(exited?);
+                group.kill();
+                deadline.as_mut().reset(Instant::now() + DRAIN);
+            }
+            () = &mut deadline => {
+                if status.is_some() {
+                    break;
+                }
+                stopped.get_or_insert(Stopped::TimedOut);
+                group.kill();
+                deadline.as_mut().reset(Instant::now() + DRAIN);
+            }
+            () = cancel.cancelled(), if stopped.is_none() && status.is_none() => {
+                stopped = Some(Stopped::Cancelled);
+                group.kill();
+                deadline.as_mut().reset(Instant::now() + DRAIN);
+            }
+        }
+    }
+    let status = match status {
+        Some(status) => status,
+        None => child.wait().await?,
+    };
+
+    Ok(Finished {
+        status,
+        stopped,
+        capture,
     })
 }
 

@@ -138,6 +138,13 @@ fn tokens(payload: &EventPayload) -> usize {
         EventPayload::ToolResult { output, error, .. } => {
             output.as_deref().or(error.as_deref()).map_or(0, str::len)
         }
+        // Only a `Stop` hook's output is a message of its own.
+        EventPayload::HookRun {
+            call_id: None,
+            told: true,
+            output,
+            ..
+        } => output.len(),
         _ => 0,
     };
     chars.div_ceil(4)

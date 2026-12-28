@@ -234,6 +234,27 @@ pub enum EventPayload {
         remembered: bool,
     },
 
+    /// A program of the person's ran at a fixed moment (`agent::hooks`).
+    #[serde(rename = "hook.run")]
+    HookRun {
+        /// `PostToolUse` or `Stop`.
+        on: String,
+        hook: String,
+        /// The call it ran after. Its text is then part of that call's result.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        /// The hook itself failed to do its work. Never sent to the model.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        output: String,
+        duration_ms: u64,
+        /// Whether the model was told. For `Stop` this means it was sent back
+        /// to work, and the context builder makes a message of this event.
+        told: bool,
+    },
+
     #[serde(rename = "usage", rename_all = "camelCase")]
     Usage {
         /// The whole prompt, cached part included.
@@ -274,6 +295,7 @@ impl EventPayload {
             | Self::ModeChange { .. }
             | Self::SessionRename { .. }
             | Self::SubagentStart { .. }
+            | Self::HookRun { .. }
             | Self::ProjectInstructions { .. }
             | Self::SkillManifest { .. }
             | Self::ContextReminder { .. }
