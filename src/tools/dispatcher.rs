@@ -11,6 +11,7 @@ use super::registry::ToolRegistry;
 use super::tool::{Invocation, ToolContext, ToolOutcome, ToolRisk, truncate};
 use crate::providers::provider::ModelToolCall;
 use crate::security::commands::CommandRules;
+use crate::security::confine::Confine;
 use crate::security::permissions::{PermissionDecision, PermissionMode, decide};
 
 /// Room above the limit for a tool's own notice and continuation hint.
@@ -24,12 +25,12 @@ pub struct Checked {
     pub decision: PermissionDecision,
 }
 
-/// `confined`: the person has commands confined (`security::confine`).
+/// `confine`: set when the person has commands confined.
 pub fn check(
     registry: &ToolRegistry,
     mode: PermissionMode,
     rules: &CommandRules,
-    confined: bool,
+    confine: Option<&Confine>,
     call: &ModelToolCall,
 ) -> Result<Checked, ToolOutcome> {
     let Some(tool) = registry.get(&call.name) else {
@@ -44,16 +45,24 @@ pub fn check(
     let mut decision = decide(mode, risk);
     let mut unconfined = false;
     if let Some(command) = invocation.command() {
-        if confined && matches!(decision, PermissionDecision::Ask { .. }) {
-            decision = PermissionDecision::Ask {
-                reason: "confined to what your settings allow".into(),
+        // Only a question can become a yes here, so `plan` still refuses. The
+        // person's own rules come after, and can make it a question again.
+        if let Some(confine) = confine
+            && matches!(decision, PermissionDecision::Ask { .. })
+        {
+            decision = if confine.runs_unasked(command) {
+                PermissionDecision::Allow
+            } else {
+                PermissionDecision::Ask {
+                    reason: "confined to what your settings allow".into(),
+                }
             };
         }
         decision = rules.tighten(decision, command);
         // Last, so nothing softens it: leaving is a question in every mode that
         // does not refuse outright, `sandbox` included. Forge writes the
         // warning; the model's own reason shows below it, with the arguments.
-        unconfined = confined && invocation.unconfined().is_some();
+        unconfined = confine.is_some() && invocation.unconfined().is_some();
         if unconfined && !matches!(decision, PermissionDecision::Deny { .. }) {
             decision = PermissionDecision::Ask {
                 reason: "OUTSIDE CONFINEMENT, with all your access".into(),

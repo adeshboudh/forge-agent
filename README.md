@@ -154,7 +154,7 @@ Ctrl-C stops the current run; Ctrl-D leaves.
 | `--mode` | What forge may do without asking |
 |---|---|
 | `plan` | Read only |
-| `work` (default) | Ask before every change |
+| `work` (default) | Ask before every change (confined commands can be [an exception](docs/COMMANDS.md)) |
 | `full` | Edit files without asking |
 | `sandbox` | Edit files and run commands without asking. Only for a disposable machine or container |
 

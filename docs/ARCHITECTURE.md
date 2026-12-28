@@ -369,9 +369,9 @@ The policy engine should evaluate the parsed command, working directory, environ
 
 The first version does not need a perfect command parser, but permission logic must be centralized so it can improve independently.
 
-### Until there is a sandbox
+### Without the OS sandbox
 
-Every `bash` command asks, in every mode that permits it. A "safe" build or test command runs arbitrary code from the repository, and that code can reach the network without any command that looks like an upload. Classification by command text is not a boundary on its own.
+Every `bash` command asks, in `WORK` and `FULL`. A "safe" build or test command runs arbitrary code from the repository, and that code can reach the network without any command that looks like an upload. Classification by command text is not a boundary on its own.
 
 ---
 
@@ -385,7 +385,7 @@ Three modes:
 | `WORK` | Workspace reads and edits, and safe local build and test commands. Asks before external effects (`git push`, uploads, deploys). |
 | `FULL` | Broad autonomy inside the workspace. Hard-deny rules still apply. |
 
-The `WORK` allowance for build and test commands takes effect only once the OS sandbox exists (§10).
+The `WORK` allowance for commands takes effect only when they are confined by the OS sandbox and the user has set `unasked` (§10, `notes/confinement.md`). As built, `WORK` also asks before each edit.
 
 ```rust
 pub enum PermissionDecision {

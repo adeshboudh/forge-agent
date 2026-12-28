@@ -352,3 +352,120 @@ async fn without_confinement_the_request_changes_nothing() {
         "an unattended run must not stop here"
     );
 }
+
+/// Runs one command in the real loop. Returns what was asked.
+async fn asked_for(f: &Fixture, command: &str, set: impl FnOnce(&mut RunConfig)) -> Vec<String> {
+    let args = json!({"command": command});
+    let provider = FakeProvider::new(vec![calls_tool("bash", args), says("done")]);
+    let mut registry = ToolRegistry::default();
+    registry.register(Arc::new(Bash)).unwrap();
+    let mut config = RunConfig::new("fake", f.path("repo"));
+    config.confine = f.confine.clone();
+    set(&mut config);
+    let person = Arc::new(Person {
+        asked: Mutex::default(),
+        answer: ApprovalChoice::Deny,
+    });
+    let (sender, _) = tokio::sync::mpsc::channel(1);
+    Runtime::new(Arc::new(provider), Arc::new(registry), config)
+        .with_approver(person.clone())
+        .run("go", &mut MemoryLog::default(), sender, Default::default())
+        .await
+        .unwrap();
+    person.asked.lock().unwrap().clone()
+}
+
+fn unasked() -> ConfineSettings {
+    ConfineSettings {
+        unasked: true,
+        ..on()
+    }
+}
+
+#[tokio::test]
+async fn a_confined_command_runs_unasked_when_the_person_chose_that() {
+    let Some(f) = Fixture::new(unasked()) else {
+        return;
+    };
+    for m in [PermissionMode::Work, PermissionMode::Full] {
+        let _ = fs::remove_file(f.path("repo/built"));
+        assert!(asked_for(&f, "touch built", mode(m)).await.is_empty());
+        assert!(f.path("repo/built").exists(), "{m:?}: it ran");
+        // Unasked is still confined.
+        assert!(
+            asked_for(&f, "touch ../home/made", mode(m))
+                .await
+                .is_empty()
+        );
+        assert!(!f.path("home/made").exists(), "{m:?}");
+    }
+    let _ = fs::remove_file(f.path("repo/built"));
+    assert!(
+        asked_for(&f, "touch built", mode(PermissionMode::Plan))
+            .await
+            .is_empty()
+    );
+    assert!(!f.path("repo/built").exists(), "plan still refuses");
+
+    let f = Fixture::new(on()).unwrap();
+    let asked = asked_for(&f, "touch built", mode(PermissionMode::Work)).await;
+    assert_eq!(asked, ["confined to what your settings allow"], "control");
+}
+
+#[tokio::test]
+async fn deleting_a_lot_leaving_and_the_persons_rules_still_ask() {
+    let Some(f) = Fixture::new(unasked()) else {
+        return;
+    };
+    let work = || mode(PermissionMode::Work);
+    for command in [
+        "rm -rf src",
+        "rm -r src",
+        "rm -fR src",
+        "cd src && rm --recursive .",
+        "git clean -fdx",
+        "find . -name x -delete",
+        "find . -exec rm {} +",
+        "ls | xargs rm",
+    ] {
+        assert_eq!(asked_for(&f, command, work()).await.len(), 1, "{command}");
+    }
+    let rule = |c: &mut RunConfig| {
+        c.command_rules = CommandRules::new(&[], &["touch".to_owned()]).unwrap();
+    };
+    assert_eq!(
+        asked_for(&f, "touch x", rule).await,
+        ["matches your rule \"touch\""]
+    );
+    let (_, asked, _) = write_outside(
+        f.confine.clone(),
+        &f,
+        Some("w"),
+        work(),
+        ApprovalChoice::Deny,
+    )
+    .await;
+    assert_eq!(asked, [OUTSIDE]);
+}
+
+#[test]
+fn unasked_and_the_network_together_are_refused() {
+    let settings = ConfineSettings {
+        network: true,
+        ..unasked()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let error = Confine::new(&settings, dir.path(), dir.path()).unwrap_err();
+    assert!(error.contains("unasked"), "{error}");
+}
+
+#[tokio::test]
+async fn in_the_home_folder_itself_commands_still_ask() {
+    let Some(mut f) = Fixture::new(unasked()) else {
+        return;
+    };
+    let repo = f.path("repo");
+    f.confine = Some(Arc::new(Confine::new(&unasked(), &repo, &repo).unwrap()));
+    let asked = asked_for(&f, "touch .bashrc", mode(PermissionMode::Work)).await;
+    assert_eq!(asked.len(), 1);
+}

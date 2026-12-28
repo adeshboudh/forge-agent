@@ -74,7 +74,7 @@ Both are read from your home folder only, never from a project, when a session s
 ```
 
 - `deny` refuses the command in every mode. `ask` asks even in `sandbox` mode, which otherwise does not (`work` and
-  `full` ask about every command anyway); with nobody to answer, that is a no. Deny wins. Rules never allow anything.
+  `full` ask about commands anyway, unless `unasked` is on); with nobody to answer, that is a no. Deny wins. Rules never allow anything.
 - A rule is a program and words that must all be there, in any order: `git push --force` matches
   `git push origin main --force`. `*` matches any characters in a word. `-rf`, `-fr` and `-r -f` are the same, but
   `-f` and `--force` are not, so write both.
@@ -96,7 +96,10 @@ Both are read from your home folder only, never from a project, when a session s
   `OUTSIDE CONFINEMENT` and shows the model's reason. It is asked every time, in every mode, `sandbox` included, and
   with nobody there to answer it is refused. Your `deny` rules still apply. Look at what a script contains before you say
   yes to it: a confined command may have written it.
-- Commands still ask as before. MCP servers are not confined. This is not the `sandbox` mode, which confines nothing.
+- Commands still ask, unless you add `"unasked": true`: then confined commands run without a question in `work` and
+  `full` mode. This includes commands that change or delete workspace files, which `edit_file` would ask about, so commit
+  first. Your `ask` rules, `rm -r`, `git clean` and `find -delete` still ask. It cannot be combined with `network`, and has
+  no effect when forge is started in your home folder. MCP servers are not confined. This is not the `sandbox` mode, which confines nothing.
 
 `~/.forge-agent/mcp.json`: a server gets only basic variables (`PATH`, `HOME`, `LANG` and the like), not your keys. To
 hand one on, name it: `"passEnv": ["GITHUB_TOKEN"]`. `"env": {"NAME": "value"}` sets one directly.

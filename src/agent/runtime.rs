@@ -514,7 +514,7 @@ impl Runtime {
                         &self.registry,
                         self.mode(),
                         &self.config.command_rules,
-                        self.config.confine.is_some(),
+                        self.config.confine.as_deref(),
                         &call,
                     ) {
                         Err(refused) => refused,

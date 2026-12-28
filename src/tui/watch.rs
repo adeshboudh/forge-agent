@@ -2475,7 +2475,7 @@ pub(super) fn mode_color(label: &str) -> Color {
 fn mode_about(label: &str) -> &'static str {
     match label {
         "plan" => "reads only, changes nothing",
-        "work" => "asks before it changes anything",
+        "work" => "asks, unless you allowed it",
         "full" => "edits files without asking",
         "sandbox" => "edits and runs commands without asking",
         _ => "",
@@ -4503,7 +4503,7 @@ mod tests {
         );
         // The mode is under the input box now, in its own colour.
         assert!(
-            shown.contains("▌ work  asks before it changes anything"),
+            shown.contains("▌ work  asks, unless you allowed it"),
             "{shown}"
         );
         // Tight: git and pwd stay, the notice gives way first.

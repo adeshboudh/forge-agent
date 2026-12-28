@@ -29,8 +29,9 @@
 //!   one more folder or the network for a single command.
 //! - The person approves the command, not the files it runs. An unconfined
 //!   `./deploy.sh` runs whatever a confined command wrote there before.
-//! - Every command still asks. Letting confined ones run unasked waits until
-//!   this has been used for a while.
+//! - `unasked` lets a command change workspace files that `edit_file` would
+//!   have asked about. There is no undo; `CAREFUL` only catches the usual ways
+//!   to delete a lot at once.
 //! - Secrets *in the workspace* (`.env`) are visible, and so is a credential
 //!   in a place `HIDDEN` does not name.
 //! - A protected folder that does not exist yet can be created.
@@ -41,12 +42,18 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use super::commands::CommandRules;
+use super::permissions::PermissionDecision;
+
 /// `"confine": {}` in `permissions.json` turns it on with these defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfineSettings {
     #[serde(default)]
     pub network: bool,
+    /// Run confined commands without asking, in `work` and `full` mode.
+    #[serde(default)]
+    pub unasked: bool,
     /// More folders a command may change, such as `~/.cargo`.
     #[serde(default)]
     pub write: Vec<String>,
@@ -77,11 +84,33 @@ const HIDDEN: [&str; 17] = [
 /// `paths::resolve_for_write`, which guards the file tools.
 const PROTECTED: [&str; 3] = [".git", ".forge-agent", ".agents/skills"];
 
+/// Asked about even when confined: the workspace is writable, and work that was
+/// never committed is gone for good. Codex also prompts for commands it calls
+/// dangerous inside its sandbox. This reads text, so it catches a habit, not an
+/// intent: `python -c` can delete as much.
+const CAREFUL: [&str; 7] = [
+    "rm -r",
+    "rm -R",
+    "rm --recursive",
+    "git clean",
+    "find -delete",
+    "find -exec rm",
+    "xargs rm",
+];
+
+fn careful() -> &'static CommandRules {
+    static RULES: std::sync::OnceLock<CommandRules> = std::sync::OnceLock::new();
+    RULES.get_or_init(|| {
+        CommandRules::new(&[], &CAREFUL.map(str::to_owned)).expect("the list above is valid")
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Confine {
     bwrap: PathBuf,
     home: PathBuf,
     network: bool,
+    unasked: bool,
     write: Vec<PathBuf>,
 }
 
@@ -89,6 +118,15 @@ impl Confine {
     /// Fails when confinement cannot be given, so that nobody who asked for it
     /// runs without it.
     pub fn new(settings: &ConfineSettings, home: &Path, workspace: &Path) -> Result<Self, String> {
+        // Reading everything, sending anywhere and asking nobody: together they
+        // are a leak. Any two of them are a choice.
+        if settings.unasked && settings.network {
+            return Err(
+                "bash.confine: \"unasked\" needs \"network\" off. A command nobody sees could \
+                 send your files away"
+                    .into(),
+            );
+        }
         if !cfg!(target_os = "linux") {
             return Err("bash.confine works on Linux only so far".into());
         }
@@ -117,8 +155,11 @@ impl Confine {
         let confine = Self {
             bwrap: find_bwrap(&workspace)
                 .ok_or("bash.confine needs `bwrap`: install the bubblewrap package")?,
-            home,
+            home: home.clone(),
             network: settings.network,
+            // Started in the home folder (or above it), "the workspace" is every
+            // startup file you have. Then each command asks again.
+            unasked: settings.unasked && !home.starts_with(&workspace),
             write,
         };
         // Some systems have the program and forbid what it needs (Ubuntu's
@@ -136,6 +177,12 @@ impl Confine {
             ));
         }
         Ok(confine)
+    }
+
+    /// Whether `command` may run confined without a question.
+    pub fn runs_unasked(&self, command: &str) -> bool {
+        self.unasked
+            && careful().tighten(PermissionDecision::Allow, command) == PermissionDecision::Allow
     }
 
     pub fn program(&self) -> &Path {

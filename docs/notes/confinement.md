@@ -45,8 +45,24 @@ the first run may already have done half the work.
 Limit: the person approves a command, not the files it runs. A confined command can write `deploy.sh`, or a git hook
 kept in the workspace (`core.hooksPath`), and an unconfined one can then run it.
 
+## Running unasked
+
+| | Codex (`core/src/exec_policy.rs`) | Claude Code (`sandbox-setup`) | forge |
+|---|---|---|---|
+| Sandboxed command asks | no, with approval on request | yes; "auto-allow" is a separate choice | yes; `unasked` is a separate choice |
+| Still asks | commands it calls dangerous | commands matching an ask rule, some others | recursive deletes, the person's ask rules |
+
+Separate from `confine`, because it gives something up. `work` asks before each edit, and `sed -i` is an edit. Whoever
+turns it on should have chosen that.
+
+Rejected: a list of safe commands such as `cargo test`. A test runs whatever the repository says, so the name tells
+nothing about what happens. The limit has to be on what it can reach.
+
+`unasked` with `network` is refused at the start: a command could read any file that is not hidden and send it away with
+nobody looking.
+
 ## Next
 
 1. More of a grant and less of an exit: one folder, or only the network, for one command.
-2. `work` mode may run confined commands unasked (ARCHITECTURE.md section 22, checkpoint 5).
+2. Undo for what an unasked command changed, so that `CAREFUL` is not the only help.
 3. A seccomp filter; Seatbelt on macOS; secrets inside the workspace.
