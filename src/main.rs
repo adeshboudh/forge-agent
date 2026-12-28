@@ -24,7 +24,7 @@ use std::time::SystemTime;
 use chat::{Accounts, Input};
 use clap::{Parser, Subcommand, ValueEnum};
 use forge::agent::compaction::CompactionConfig;
-use forge::agent::events::{EventPayload, StopReason};
+use forge::agent::events::StopReason;
 use forge::agent::instructions;
 use forge::agent::runtime::{RunConfig, Runtime};
 use forge::providers::catalog::{ProviderInfo, find};
@@ -924,26 +924,21 @@ async fn try_undo(id: Option<&str>, yes: bool) -> Result<bool, Box<dyn std::erro
             })
             .ok_or("no session of this folder has anything to undo")?,
     };
-    // Holds the session's lock from here on, so no run can start meanwhile, and
-    // a session that is running refuses.
-    let mut log = JsonlSession::open(&sessions, &id)?;
-    let workspace = PathBuf::from(last_cwd(log.events()).ok_or("this session never ran")?);
-    let snapshots = forge::undo::Snapshots::new(&home, &workspace, &id)?;
-    let plan = snapshots.plan(log.events()).await?;
+    let pending = forge::undo::Pending::open(&home, &sessions, &id).await?;
     let skipped = |list: &[(String, &str)]| {
         for (name, why) in list {
             println!("  leave    {} ({why})", render::clean(name));
         }
     };
-    println!("{} in {}:", id, workspace.display());
-    for name in &plan.restore {
+    println!("{} in {}:", id, pending.workspace.display());
+    for name in &pending.plan.restore {
         println!("  put back {}", render::clean(name));
     }
-    for name in &plan.remove {
+    for name in &pending.plan.remove {
         println!("  delete   {}", render::clean(name));
     }
-    skipped(&plan.skipped);
-    if !plan.is_empty() && !yes {
+    skipped(&pending.plan.skipped);
+    if !pending.plan.is_empty() && !yes {
         if !std::io::stdin().is_terminal() {
             return Err("there is no terminal to ask on; add --yes to undo without asking".into());
         }
@@ -954,24 +949,11 @@ async fn try_undo(id: Option<&str>, yes: bool) -> Result<bool, Box<dyn std::erro
             println!("Nothing was changed.");
             return Ok(false);
         }
-        // The question may have stood there for an hour.
-        if snapshots.plan(log.events()).await? != plan {
-            return Err("files changed in the meantime; run it again".into());
-        }
     }
-    let known = plan.skipped.len();
-    let done = snapshots.apply(plan).await?;
+    let known = pending.plan.skipped.len();
+    let done = pending.confirm().await?;
     skipped(&done.skipped[known..]);
     println!("{} put back, {} deleted.", done.restore.len(), done.remove.len());
-    // Recorded even when nothing was left to do, so the next undo takes the
-    // run before this one.
-    let turn = log.events().last().map_or(0, |e| e.turn);
-    let event = EventPayload::WorkspaceUndo {
-        restored: done.restore,
-        removed: done.remove,
-        was: done.now,
-    };
-    log.append(turn, event)?;
     Ok(true)
 }
 

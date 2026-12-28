@@ -35,6 +35,9 @@ use tokio::process::Command;
 use crate::agent::events::{Event, EventPayload};
 use crate::agent::hooks::find_program;
 use crate::platform::create_private_dir;
+use crate::session::state::is_held;
+use crate::session::store::{JsonlSession, check_id};
+use crate::session::{EventLog, last_cwd};
 
 const DIR: &str = ".forge-agent/snapshots";
 /// For one git command. A run must not hang on a slow disk.
@@ -349,6 +352,56 @@ pub struct Plan {
 impl Plan {
     pub fn is_empty(&self) -> bool {
         self.restore.is_empty() && self.remove.is_empty()
+    }
+}
+
+/// An undo somebody has been shown and has not answered yet. Holds the session's
+/// lock, so no run can start in it meanwhile. Used by `forge undo` and `/undo`,
+/// which only draw it and pass on the answer.
+pub struct Pending {
+    log: JsonlSession,
+    snapshots: Snapshots,
+    pub id: String,
+    pub workspace: PathBuf,
+    pub plan: Plan,
+}
+
+impl Pending {
+    pub async fn open(home: &Path, sessions: &Path, id: &str) -> Result<Self, String> {
+        check_id(id).map_err(|e| e.to_string())?;
+        if is_held(sessions, id).map_err(|e| e.to_string())? {
+            return Err(format!("{id} is running. Undo it when it has finished."));
+        }
+        let log = JsonlSession::open(sessions, id).map_err(|e| e.to_string())?;
+        let workspace = PathBuf::from(last_cwd(log.events()).ok_or("this session never ran")?);
+        let snapshots = Snapshots::new(home, &workspace, id)?;
+        let plan = snapshots.plan(log.events()).await?;
+        Ok(Self {
+            log,
+            snapshots,
+            id: id.to_owned(),
+            workspace,
+            plan,
+        })
+    }
+
+    /// The answer was yes. Returns what was really done.
+    pub async fn confirm(mut self) -> Result<Plan, String> {
+        // The question may have stood there for an hour.
+        if self.snapshots.plan(self.log.events()).await? != self.plan {
+            return Err("files changed in the meantime; ask for the undo again".into());
+        }
+        let done = self.snapshots.apply(self.plan).await?;
+        // Recorded even when nothing was left to do, so the next undo takes the
+        // run before this one.
+        let turn = self.log.events().last().map_or(0, |e| e.turn);
+        let event = EventPayload::WorkspaceUndo {
+            restored: done.restore.clone(),
+            removed: done.remove.clone(),
+            was: done.now.clone(),
+        };
+        self.log.append(turn, event).map_err(|e| e.to_string())?;
+        Ok(done)
     }
 }
 

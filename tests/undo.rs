@@ -1,6 +1,9 @@
 //! `forge undo`: real runs that change a real folder, then the real binary.
 #![cfg(unix)]
 
+#[allow(dead_code, reason = "this test does not use the mock model server")]
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -315,4 +318,22 @@ fn the_home_folder_is_not_stored() {
         assert!(Snapshots::new(&p.home(), &workspace, "s").is_err());
     }
     assert!(Snapshots::new(&p.home(), Path::new(&p.repo()), "s").is_ok());
+}
+
+/// The same thing typed into the real terminal interface.
+#[tokio::test]
+async fn slash_undo_in_the_real_terminal_interface() {
+    let p = Place::new();
+    p.run("echo bad > keep.txt; echo x > junk").await;
+    let mut tty = support::tty::Tty::forge(&p.home(), &[], &["tui", "--session", "s1"]);
+    tty.wait_after(0, "done").await;
+    let before = tty.screen().len();
+    tty.send(b"/undo\r");
+    tty.wait_after(before, "junk").await;
+    assert_eq!(p.read("keep.txt").unwrap(), "bad\n", "only asked so far");
+    let before = tty.screen().len();
+    tty.send(b"y");
+    tty.wait_after(before, "undone").await;
+    assert_eq!(p.read("keep.txt").unwrap(), "keep");
+    assert!(p.read("junk").is_none());
 }

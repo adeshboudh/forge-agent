@@ -47,4 +47,5 @@ nothing. On this repository (261 files) the first took 83 ms and the next 2 ms.
 - What you change while a run is going counts as the run's.
 - The person's `core.excludesFile` is not read (git's default place for it is).
 - Snapshots are not deleted. They hold copies of your files, in a folder only you can read.
-- Not in the terminal interface yet.
+- In the terminal interface (`/undo`) the screen waits while git compares, and `/diff` still lists the changes that were
+  undone: it is built from the tool calls, which did happen.

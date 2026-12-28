@@ -150,6 +150,7 @@ session. Aliases work the same as the name.
 | `/skill <name>` | | no | Start a skill yourself. |
 | `/skills` | | no | See installed skills; install more; remove. |
 | `/subagents` | `/agents`, `/workers` | yes | The sub-agents this session started. |
+| `/undo` | `/rewind` | yes | Take back what the last run did to the files. Shows the list; `y` does it, Esc closes. Refused while the run is going. |
 
 `//` at the start of a message sends a literal leading slash to the model.
 
