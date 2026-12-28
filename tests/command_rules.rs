@@ -143,6 +143,9 @@ fn no_file_is_no_rules_and_a_good_file_loads() {
     assert_eq!(settings::load(empty.path()), Ok(Permissions::default()));
     let loaded = load(r#"{"bash":{"deny":["git push --force"],"ask":["rm -rf"]}}"#).unwrap();
     assert_eq!(loaded.commands, rules(&["git push --force"], &["rm -rf"]));
+    assert!(loaded.confine.is_none(), "confinement is asked for by name");
+    let confine = load(r#"{"bash":{"confine":{}}}"#).unwrap().confine.unwrap();
+    assert!(!confine.network, "no network unless allowed");
 }
 
 #[test]
@@ -153,6 +156,8 @@ fn a_file_that_cannot_be_used_is_an_error_not_no_rules() {
         r#"{"Bash":{"deny":["rm -rf"]}}"#,
         r#"{"bash":{"deny":"rm -rf"}}"#,
         r#"{"bash":{"deny":[" "]}}"#,
+        r#"{"bash":{"confine":true}}"#,
+        r#"{"bash":{"confine":{"netwrok":true}}}"#,
     ] {
         let error = load(json).unwrap_err();
         assert!(error.contains("permissions.json"), "{error}");

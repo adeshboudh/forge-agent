@@ -60,7 +60,7 @@ const READ_ONLY: [&str; 4] = ["find_files", "grep", "list_directory", "read_file
 /// in the profile file, not something a model can ask for. `bash` is not here:
 /// a worker's questions are answered for it, and a command can do what the
 /// destructive refusal is meant to stop, which nothing yet tells from a safe one.
-/// The day it is, the person's `command_rules` must be handed to the worker too.
+/// The day it is, the person's `command_rules` and `confine` must be handed to the worker too.
 const EDITING: [&str; 2] = ["write_file", "edit_file"];
 
 pub struct Subagent {

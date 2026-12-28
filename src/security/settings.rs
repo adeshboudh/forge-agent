@@ -1,7 +1,7 @@
 //! `~/.forge-agent/permissions.json`: the person's own limits on `bash`.
 //!
 //! ```json
-//! { "bash": { "deny": ["sudo"], "ask": ["rm -rf"] } }
+//! { "bash": { "deny": ["sudo"], "ask": ["rm -rf"], "confine": { "network": false } } }
 //! ```
 //!
 //! - **The user's file only**, never the project's: a repository must not
@@ -17,6 +17,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use super::commands::CommandRules;
+use super::confine::ConfineSettings;
 
 /// Under the user's home, beside `mcp.json`.
 pub const FILE: &str = ".forge-agent/permissions.json";
@@ -25,6 +26,8 @@ const MAX_FILE: u64 = 64 * 1024;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Permissions {
     pub commands: CommandRules,
+    /// `None`: commands are not confined.
+    pub confine: Option<ConfineSettings>,
 }
 
 /// A misspelt key ("denny") must be an error, not a rule that never fires.
@@ -42,6 +45,7 @@ struct BashShape {
     deny: Vec<String>,
     #[serde(default)]
     ask: Vec<String>,
+    confine: Option<ConfineSettings>,
 }
 
 /// No file is no limits. A file that cannot be used is an error.
@@ -65,5 +69,6 @@ pub fn load(home: &Path) -> Result<Permissions, String> {
         .map_err(|e| broken(e.to_string()))?;
     Ok(Permissions {
         commands: CommandRules::new(&shape.bash.deny, &shape.bash.ask).map_err(broken)?,
+        confine: shape.bash.confine,
     })
 }

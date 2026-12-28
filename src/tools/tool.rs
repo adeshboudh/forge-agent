@@ -80,6 +80,9 @@ pub struct ToolContext {
     /// worker). `None` for the agent a person is talking to. Checked by the
     /// tools that write, after the protected-folder rule.
     pub write_lock: Option<std::sync::Arc<crate::security::lock::WriteLock>>,
+    /// Limits on any command this call starts. A tool that starts one must
+    /// apply them (see `security::confine`).
+    pub confine: Option<Arc<crate::security::confine::Confine>>,
 }
 
 impl ToolContext {

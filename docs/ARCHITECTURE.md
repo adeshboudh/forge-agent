@@ -402,7 +402,7 @@ The user's own `deny` and `ask` rules for `bash` commands (`~/.forge-agent/permi
 ### 11.1 Defence in depth
 
 - **Policy layer:** paths resolved and confined to the workspace or worktree, and a decision before execution.
-- **OS sandbox (checkpoint 5):** `bash` children get a sanitized environment, a restricted working directory, network restriction, and OS confinement (Landlock or Bubblewrap on Linux, Seatbelt on macOS). The sanitized environment keeps provider keys away from commands.
+- **OS sandbox (checkpoint 5):** `bash` children get a sanitized environment, a restricted working directory, network restriction, and OS confinement (Landlock or Bubblewrap on Linux, Seatbelt on macOS). The sanitized environment keeps provider keys away from commands. Built for Linux with Bubblewrap, opt-in, see `notes/confinement.md`.
 
 ---
 

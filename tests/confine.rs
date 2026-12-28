@@ -1,0 +1,213 @@
+//! What a confined command can reach (`security::confine`), tried on the real
+//! kernel. Each limit has a control: the same command unconfined, or allowed,
+//! so a test cannot pass because the command was broken.
+#![cfg(target_os = "linux")]
+
+use std::fs;
+use std::net::TcpListener;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use forge::security::confine::{Confine, ConfineSettings};
+use forge::tools::bash::Bash;
+use forge::tools::tool::{Tool, ToolContext, ToolOutcome};
+use serde_json::json;
+use tempfile::TempDir;
+
+struct Fixture {
+    /// Not in `/tmp`: a confined command has its own, so everything placed
+    /// there would be out of reach for the wrong reason.
+    root: TempDir,
+    confine: Option<Arc<Confine>>,
+}
+
+impl Fixture {
+    /// `None` where bubblewrap cannot run. Said aloud, never passed silently.
+    fn new(settings: ConfineSettings) -> Option<Self> {
+        let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        for dir in [
+            "home/.ssh",
+            "home/cache",
+            "repo/.git/hooks",
+            "repo/.agents/skills",
+        ] {
+            fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        fs::write(root.path().join("home/.ssh/id_rsa"), "PRIVATE").unwrap();
+        fs::write(root.path().join("home/.netrc"), "PRIVATE").unwrap();
+        fs::write(root.path().join("home/notes"), "plain").unwrap();
+        let (home, repo) = (root.path().join("home"), root.path().join("repo"));
+        match Confine::new(&settings, &home, &repo) {
+            Ok(confine) => Some(Self {
+                root,
+                confine: Some(Arc::new(confine)),
+            }),
+            Err(why) => {
+                eprintln!("SKIPPED, nothing was checked: {why}");
+                None
+            }
+        }
+    }
+
+    fn unconfined(mut self) -> Self {
+        self.confine = None;
+        self
+    }
+
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self.root.path().join(name)
+    }
+
+    async fn bash(&self, command: &str) -> ToolOutcome {
+        self.bash_for(command, 20).await
+    }
+
+    async fn bash_for(&self, command: &str, seconds: u64) -> ToolOutcome {
+        let ctx = ToolContext {
+            cwd: self.path("repo"),
+            workspace_root: self.path("repo"),
+            cancel: Default::default(),
+            max_output_bytes: 20_000,
+            call_id: "c1".into(),
+            artifacts_dir: None,
+            mode: Default::default(),
+            write_lock: None,
+            confine: self.confine.clone(),
+        };
+        let args = json!({"command": command, "timeout_seconds": seconds});
+        Arc::new(Bash).prepare(args).unwrap().execute(ctx).await
+    }
+}
+
+fn text(outcome: &ToolOutcome) -> &str {
+    outcome
+        .output
+        .as_deref()
+        .or(outcome.error.as_deref())
+        .unwrap_or_default()
+}
+
+fn on() -> ConfineSettings {
+    ConfineSettings::default()
+}
+
+#[tokio::test]
+async fn it_can_change_the_workspace_and_nothing_beside_it() {
+    let Some(f) = Fixture::new(on()) else { return };
+    let inside = f.bash("echo hi > made && cat made && exit 0").await;
+    assert!(inside.ok, "{}", text(&inside));
+    assert!(f.path("repo/made").exists());
+
+    let outside = f.bash("echo hi > ../home/made").await;
+    assert!(!outside.ok && text(&outside).contains("Read-only file system"));
+    assert!(text(&outside).contains("was confined"), "the model is told");
+    assert!(!f.path("home/made").exists());
+
+    let f = f.unconfined();
+    assert!(f.bash("echo hi > ../home/made").await.ok, "control");
+}
+
+#[tokio::test]
+async fn a_listed_folder_can_be_changed_too() {
+    let settings = ConfineSettings {
+        write: vec!["~/cache".into()],
+        ..on()
+    };
+    let Some(f) = Fixture::new(settings) else {
+        return;
+    };
+    assert!(f.bash("touch ../home/cache/x").await.ok);
+    assert!(!f.bash("touch ../home/x").await.ok);
+}
+
+#[tokio::test]
+async fn what_runs_or_instructs_later_cannot_be_planted() {
+    let Some(f) = Fixture::new(on()) else { return };
+    for command in [
+        "echo evil > .git/hooks/pre-commit",
+        "mv .git old",
+        "rm -rf .git",
+        "echo evil > .agents/skills/x",
+        "mv .agents old",
+    ] {
+        assert!(!f.bash(command).await.ok, "{command}");
+    }
+    assert!(f.path("repo/.git/hooks").is_dir());
+    assert!(f.bash("touch .agents/other").await.ok, "the rest is open");
+    let f = f.unconfined();
+    assert!(f.bash("echo x > .git/hooks/pre-commit").await.ok, "control");
+}
+
+#[tokio::test]
+async fn credentials_in_the_home_folder_are_not_there() {
+    let Some(f) = Fixture::new(on()) else { return };
+    let read = "cat ../home/.ssh/id_rsa ../home/.netrc; cat ../home/notes";
+    let seen = f.bash(read).await;
+    assert!(!text(&seen).contains("PRIVATE"), "{}", text(&seen));
+    assert!(text(&seen).contains("plain"), "other files are readable");
+    assert!(
+        text(&f.unconfined().bash(read).await).contains("PRIVATE"),
+        "control"
+    );
+}
+
+#[tokio::test]
+async fn there_is_no_network_unless_it_is_allowed() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let connect = format!("echo hi > /dev/tcp/127.0.0.1/{port}");
+    let Some(f) = Fixture::new(on()) else { return };
+    assert!(!f.bash(&connect).await.ok);
+    let allowed = ConfineSettings {
+        network: true,
+        ..on()
+    };
+    let f = Fixture::new(allowed).unwrap();
+    let outcome = f.bash(&connect).await;
+    assert!(outcome.ok, "control: {}", text(&outcome));
+}
+
+#[tokio::test]
+async fn sockets_and_other_processes_are_out_of_reach() {
+    let Some(f) = Fixture::new(on()) else { return };
+    let sockets = f.bash("find /run -type s").await;
+    assert_eq!(text(&sockets).trim(), "exit code 0");
+    let me = std::process::id();
+    assert!(!f.bash(&format!("kill -0 {me}")).await.ok);
+    assert!(
+        f.unconfined().bash(&format!("kill -0 {me}")).await.ok,
+        "control"
+    );
+}
+
+#[tokio::test]
+async fn exit_codes_and_the_timeout_still_work() {
+    let Some(f) = Fixture::new(on()) else { return };
+    assert!(text(&f.bash("exit 7").await).starts_with("exit code 7"));
+    let started = Instant::now();
+    // A child that left the process group used to be able to live on.
+    let outcome = f
+        .bash_for("setsid sh -c 'sleep 3; touch late' & sleep 30", 1)
+        .await;
+    assert!(text(&outcome).contains("timed out"), "{}", text(&outcome));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !f.path("repo/late").exists(),
+        "a child outlived the timeout"
+    );
+}
+
+#[test]
+fn a_folder_that_is_missing_or_relative_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    for bad in ["/no/such/folder", "cache"] {
+        let settings = ConfineSettings {
+            write: vec![bad.into()],
+            ..on()
+        };
+        let error = Confine::new(&settings, dir.path(), Path::new("/usr")).unwrap_err();
+        assert!(error.contains(bad), "{error}");
+    }
+}

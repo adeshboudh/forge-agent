@@ -8,7 +8,7 @@
 //! NOT A SECURITY BOUNDARY. A rule reads the command's text, and text can hide
 //! what it does: `$(echo cm0gLXJm | base64 -d)`, a script written a moment
 //! earlier, `python -c`. Rules stop honest accidents, which are most of them.
-//! Only an operating-system sandbox stops the rest.
+//! `confine` limits what a command can reach whatever its text says.
 //!
 //! - **Rules only tighten.** `tighten` can turn allow into ask and either into
 //!   deny, never the reverse, so there is no `allow` list to get wrong.

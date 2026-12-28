@@ -80,7 +80,19 @@ Both are read from your home folder only, never from a project, when a session s
   `-f` and `--force` are not, so write both.
 - Each part of a compound command is checked, and `sudo`, `timeout`, `xargs`, `bash -c` and `$(...)` are looked into.
 - A file with a mistake in it stops forge from starting a session, so a typo cannot switch your rules off.
-- This stops accidents, not a determined program: a script or an encoded command hides from it.
+- This stops accidents, not a determined program: a script or an encoded command hides from it. For that, add `confine`.
+
+`"confine"` in the same file makes the system limit every `bash` command (Linux, needs `bubblewrap`):
+
+```json
+{ "bash": { "confine": { "network": false, "write": ["~/.cargo"] } } }
+```
+
+- A command can change only the workspace, its own empty `/tmp`, and the folders in `write`. `.git`, `.forge-agent` and
+  `.agents/skills` stay read-only, so `git commit` fails for now.
+- `network` is off unless `true`. Credential folders in your home (`~/.ssh`, `~/.aws` and others) look empty.
+- `{}` turns it on with these defaults; leaving `confine` out turns it off. If it cannot work here, forge does not start.
+- Commands still ask as before. MCP servers are not confined. This is not the `sandbox` mode, which confines nothing.
 
 `~/.forge-agent/mcp.json`: a server gets only basic variables (`PATH`, `HOME`, `LANG` and the like), not your keys. To
 hand one on, name it: `"passEnv": ["GITHUB_TOKEN"]`. `"env": {"NAME": "value"}` sets one directly.

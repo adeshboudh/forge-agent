@@ -1,11 +1,11 @@
 //! `bash`: run a command (ARCHITECTURE.md sections 8.4 and 10).
 //!
-//! What protects you here is the approval question, and nothing else yet. There
-//! is no sandbox: an approved command can read any file you can, including
-//! `.env`, and use the network. Removing credential variables from its
+//! What protects you here is the approval question and your own rules
+//! (`security::commands`). Unless you turn on `security::confine`, an approved
+//! command can read any file you can, including `.env`, and use the network. Removing credential variables from its
 //! environment only stops accidents such as a stray `env` in a build script.
 //!
-//! NAIVE: no sandbox (checkpoint 5), output is not streamed while the command
+//! NAIVE: confinement is off by default, output is not streamed while the command
 //! runs, and if forge itself is killed the command is left running.
 
 use std::collections::VecDeque;
@@ -239,7 +239,16 @@ async fn run(args: BashArgs, ctx: ToolContext) -> std::io::Result<ToolOutcome> {
     // One pipe for both streams keeps errors next to the output around them.
     let (mut reader, writer) = std::io::pipe()?;
     let shell = platform::shell();
-    let mut command = Command::new(shell.program());
+    let mut command = match &ctx.confine {
+        Some(confine) => {
+            let mut command = Command::new(confine.program());
+            command
+                .args(confine.args(&ctx.workspace_root))
+                .arg(shell.program());
+            command
+        }
+        None => Command::new(shell.program()),
+    };
     command
         .args(shell.args(&args.command))
         .current_dir(&ctx.workspace_root)
@@ -312,7 +321,12 @@ async fn run(args: BashArgs, ctx: ToolContext) -> std::io::Result<ToolOutcome> {
     let ok = stopped.is_none() && status.success();
     let path = capture.file.as_ref().map(|(_, p)| p.clone());
     let total = capture.total;
-    let text = format!("{ending}\n{}", capture.render());
+    let mut text = format!("{ending}\n{}", capture.render());
+    if let Some(confine) = &ctx.confine
+        && !ok
+    {
+        text = format!("{text}\n\n{}", confine.note());
+    }
     let outcome = if ok {
         ToolOutcome::success(text)
     } else {

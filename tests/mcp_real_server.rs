@@ -33,6 +33,7 @@ fn ctx() -> ToolContext {
         artifacts_dir: None,
         mode: PermissionMode::Full,
         write_lock: None,
+        confine: None,
     }
 }
 

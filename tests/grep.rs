@@ -42,6 +42,7 @@ async fn grep_with(dir: &TempDir, args: Value, max_output_bytes: usize) -> ToolO
         artifacts_dir: None,
         mode: forge::security::permissions::PermissionMode::Work,
         write_lock: None,
+        confine: None,
     };
     match tool.prepare(args) {
         Ok(invocation) => invocation.execute(ctx).await,

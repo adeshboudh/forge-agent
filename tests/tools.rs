@@ -18,6 +18,7 @@ fn ctx(cancel: CancellationToken) -> ToolContext {
         artifacts_dir: None,
         mode: forge::security::permissions::PermissionMode::Work,
         write_lock: None,
+        confine: None,
     }
 }
 

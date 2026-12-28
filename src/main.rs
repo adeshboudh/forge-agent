@@ -941,6 +941,10 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     let home = forge::platform::home_dir().ok_or(NO_HOME)?;
     // Before anything starts: limits that cannot be applied stop the run.
     let limits = forge::security::settings::load(&home)?;
+    let confine = limits
+        .confine
+        .map(|c| forge::security::confine::Confine::new(&c, &home, &workspace))
+        .transpose()?;
     let mut registry = ToolRegistry::default();
     registry.register(Arc::new(ReadFile))?;
     registry.register(Arc::new(ListDirectory))?;
@@ -1022,6 +1026,7 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     let mut config = RunConfig::new(String::new(), workspace.clone());
     config.instructions = instructions;
     config.command_rules = limits.commands;
+    config.confine = confine.map(Arc::new);
     config.skill_manifest = skill_manifest;
     config.artifacts_dir = Some(sessions.join(&id).join("artifacts"));
     config.compaction = cli.context_window.map(CompactionConfig::new);
