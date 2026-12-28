@@ -230,3 +230,12 @@ data in that URL. So do not vouch for a tool that takes a URL or a path from the
 fires. Our client sends `notifications/cancelled` from inside the call, so in a close race the drop can
 land before that notification is written and the server keeps working on an abandoned request. The
 next request is unaffected (a late response is skipped by id).
+
+## What a server's environment holds
+
+Until December 2026 a server inherited forge's whole environment, provider keys included. Now it gets a short
+allowlist (`client::INHERITED`), the names in its `passEnv`, and its `env` values. Read on 2026-12-28: the MCP Python
+SDK (`client/stdio.py`, `DEFAULT_INHERITED_ENV_VARS`) and Codex (`rmcp-client/src/utils.rs`, `DEFAULT_ENV_VARS` plus
+`env_vars`) both do this. Rejected: `bash`'s filter, which removes names that look like credentials, because it lets
+`DATABASE_URL` through. The price: a server that relied on an inherited variable now has to name it. A name in
+`passEnv` that is not set is a warning at startup.

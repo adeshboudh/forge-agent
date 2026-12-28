@@ -63,6 +63,13 @@ prompt-file flag); they are not for typing.
 
 `forge help [COMMAND]` prints help for any of the above.
 
+### Settings files that limit what runs
+
+Read from your home folder only, never from a project, when a session starts.
+
+`~/.forge-agent/mcp.json`: a server gets only basic variables (`PATH`, `HOME`, `LANG` and the like), not your keys. To
+hand one on, name it: `"passEnv": ["GITHUB_TOKEN"]`. `"env": {"NAME": "value"}` sets one directly.
+
 ## 2. Slash commands (in `forge tui`)
 
 Type `/` for the list; keep typing to filter; Enter runs it. "In session" means it is only offered while watching a
