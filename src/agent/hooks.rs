@@ -200,7 +200,7 @@ impl Hook {
 
 /// A bare name is looked up on `PATH`, now, so a misspelt one is found at the
 /// start. Never a file in the workspace, which the model can write.
-fn find_program(name: &str, home: &Path, workspace: &Path) -> Result<PathBuf, String> {
+pub(crate) fn find_program(name: &str, home: &Path, workspace: &Path) -> Result<PathBuf, String> {
     let path = if let Some(rest) = name.strip_prefix("~/") {
         home.join(rest)
     } else if Path::new(name).is_absolute() {

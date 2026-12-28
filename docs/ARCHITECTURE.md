@@ -401,6 +401,8 @@ The user's own `deny` and `ask` rules for `bash` commands (`~/.forge-agent/permi
 
 The user's hooks (`~/.forge-agent/hooks.json`) run programs after a tool call and at the final answer. The runtime runs them, records each as `hook.run`, and confines them when commands are confined. See `notes/hooks.md`.
 
+Before the first change of a run, and at its end, the workspace is stored as a git tree in a repository of forge's own (`workspace.snapshot`). `forge undo` restores from it and records `workspace.undo`, which the model is told. See `notes/undo.md`.
+
 ### 11.1 Defence in depth
 
 - **Policy layer:** paths resolved and confined to the workspace or worktree, and a decision before execution.

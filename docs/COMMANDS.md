@@ -37,6 +37,7 @@ prompt-file flag); they are not for typing.
 | `forge attach <ID>` | Watch a session and answer its approvals. Closing it never stops the session. |
 | `forge cancel <ID>` | Stop a running session. |
 | `forge rename <ID> <NAME>...` | Name a finished session. Several words are fine. Refused while a worker holds the log; an empty or control-character name is refused. |
+| `forge undo [ID]` | Take back what the last run did to the files, commands included. Shows the list and asks first; `-y/--yes` does not ask. Without an id: the newest session of this folder. Again: the run before. Files you changed since stay as they are, and so does everything `.gitignore` names. |
 
 ### Other agents and updates
 
@@ -98,7 +99,7 @@ Both are read from your home folder only, never from a project, when a session s
   yes to it: a confined command may have written it.
 - Commands still ask, unless you add `"unasked": true`: then confined commands run without a question in `work` and
   `full` mode. This includes commands that change or delete workspace files, which `edit_file` would ask about, so commit
-  first. Your `ask` rules, `rm -r`, `git clean` and `find -delete` still ask. It cannot be combined with `network`, and has
+  first, or use `forge undo`. Your `ask` rules, `rm -r`, `git clean` and `find -delete` still ask. It cannot be combined with `network`, and has
   no effect when forge is started in your home folder. MCP servers are not confined. This is not the `sandbox` mode, which confines nothing.
 
 `~/.forge-agent/mcp.json`: a server gets only basic variables (`PATH`, `HOME`, `LANG` and the like), not your keys. To

@@ -30,9 +30,17 @@ use crate::security::permissions::{
 };
 use crate::session::repair::answer_dangling_calls;
 use crate::session::{EventLog, SessionError};
+use crate::undo::Snapshots;
 use crate::tools::dispatcher::{Checked, check, execute};
 use crate::tools::registry::ToolRegistry;
-use crate::tools::tool::{ToolContext, ToolOutcome};
+use crate::tools::tool::{ToolContext, ToolOutcome, ToolRisk};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stored {
+    NotYet,
+    Yes,
+    No,
+}
 
 /// A check the model cannot satisfy must not keep it working for ever. Claude
 /// Code stops after eight in a row; each round here can cost many turns.
@@ -67,6 +75,8 @@ pub struct RunConfig {
     pub command_rules: CommandRules,
     /// Limits the system puts on every command (see `security::confine`).
     pub confine: Option<Arc<Confine>>,
+    /// Stores the workspace before a run changes it. `None`: no undo.
+    pub snapshots: Option<Arc<Snapshots>>,
     /// The person's own programs, run at fixed moments.
     pub hooks: Hooks,
     /// Where full command output is saved. Without it the cut part is lost.
@@ -99,6 +109,7 @@ impl RunConfig {
             mode: PermissionMode::default(),
             command_rules: CommandRules::default(),
             confine: None,
+            snapshots: None,
             hooks: Hooks::default(),
             artifacts_dir: None,
             compaction: None,
@@ -328,6 +339,8 @@ impl Runtime {
         // a model that cannot satisfy it.
         let mut gated = false;
         let mut gate_note: Option<String> = None;
+        // What the snapshot before this run's first change came to.
+        let mut stored = Stored::NotYet;
         // How often `Stop` hooks sent the model back, and which still fail.
         let mut sent_back = 0;
         let mut failing: Vec<String> = Vec::new();
@@ -556,7 +569,7 @@ impl Runtime {
                         {
                             ToolOutcome::fail(why)
                         }
-                        Ok(checked) => self.permit(checked, &call, turn, &mut out, &cancel).await?,
+                        Ok(checked) => self.permit(checked, &call, turn, &mut stored, &mut out, &cancel).await?,
                     }
                 };
                 paused |= outcome
@@ -610,8 +623,42 @@ impl Runtime {
                 out.emit(turn, EventPayload::RunOpen { facts }).await?;
             }
         }
+        // Also after a cancellation: that is when undo is wanted most.
+        if stored == Stored::Yes {
+            self.snapshot(turn, true, &mut out).await?;
+        }
         out.emit(turn, EventPayload::RunEnd { reason }).await?;
         Ok(reason)
+    }
+
+    /// Without a snapshot the run goes on, and the person hears that there is
+    /// no undo. Stopping would make a convenience into a way to fail.
+    async fn snapshot<L: EventLog>(
+        &self,
+        turn: u32,
+        end: bool,
+        out: &mut Emitter<'_, L>,
+    ) -> Result<Stored, SessionError> {
+        let Some(snapshots) = &self.config.snapshots else {
+            return Ok(Stored::No);
+        };
+        match snapshots.take().await {
+            Ok(tree) => {
+                out.emit(turn, EventPayload::WorkspaceSnapshot { tree, end })
+                    .await?;
+                Ok(Stored::Yes)
+            }
+            Err(why) => {
+                let what = if end { "the end of" } else { "" };
+                let event = EventPayload::Error {
+                    message: format!("no undo for {what} this run: {why}").replace("  ", " "),
+                    category: ErrorCategory::Filesystem,
+                    recoverable: true,
+                };
+                out.emit(turn, event).await?;
+                Ok(Stored::No)
+            }
+        }
     }
 
     /// After a call that worked: what a failing hook says joins the result.
@@ -755,6 +802,7 @@ impl Runtime {
         checked: Checked,
         call: &ModelToolCall,
         turn: u32,
+        stored: &mut Stored,
         out: &mut Emitter<'_, L>,
         cancel: &CancellationToken,
     ) -> Result<ToolOutcome, SessionError> {
@@ -828,7 +876,15 @@ impl Runtime {
         }
         // After permission, before it runs: a tool that wants something in the
         // log while it is still working says so here.
-        if let Some(event) = checked.announce(&call.id) {
+        let announced = checked.announce(&call.id);
+        // A sub-agent counts as read-only, since its own calls are judged one by
+        // one, but it edits this workspace. It is the tool that announces.
+        if *stored == Stored::NotYet
+            && (checked.risk() != ToolRisk::ReadOnly || announced.is_some())
+        {
+            *stored = self.snapshot(turn, false, out).await?;
+        }
+        if let Some(event) = announced {
             out.emit(turn, event).await?;
         }
         let ctx = ToolContext {

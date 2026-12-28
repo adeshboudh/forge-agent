@@ -24,7 +24,7 @@ use std::time::SystemTime;
 use chat::{Accounts, Input};
 use clap::{Parser, Subcommand, ValueEnum};
 use forge::agent::compaction::CompactionConfig;
-use forge::agent::events::StopReason;
+use forge::agent::events::{EventPayload, StopReason};
 use forge::agent::instructions;
 use forge::agent::runtime::{RunConfig, Runtime};
 use forge::providers::catalog::{ProviderInfo, find};
@@ -162,6 +162,16 @@ enum Command {
         /// The new name (several words are fine).
         #[arg(required = true)]
         name: Vec<String>,
+    },
+    /// Take back what the last run did to the files, commands included. Shows
+    /// the list and asks first. Files changed since the run are left alone.
+    Undo {
+        /// The id `forge ps` shows. Default: the newest session of this folder
+        /// that has something to undo.
+        id: Option<String>,
+        /// Do not ask.
+        #[arg(short, long)]
+        yes: bool,
     },
     /// Add single skills from a git repository or a folder.
     Skill {
@@ -321,6 +331,7 @@ async fn main() -> ExitCode {
         Some(Command::Plugin { action }) => return plugin(action).await,
         Some(Command::Skill { action }) => return skill(action).await,
         Some(Command::Rename { id, name }) => return rename(id, &name.join(" ")),
+        Some(Command::Undo { id, yes }) => return undo(id.as_deref(), *yes).await,
         None => {}
     }
 
@@ -882,6 +893,88 @@ fn rename(id: &str, name: &str) -> ExitCode {
     }
 }
 
+async fn undo(id: Option<&str>, yes: bool) -> ExitCode {
+    match try_undo(id, yes).await {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(error) => {
+            eprintln!("forge undo: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn try_undo(id: Option<&str>, yes: bool) -> Result<bool, Box<dyn std::error::Error>> {
+    use forge::session::store::{log_path, read_events};
+    let home = forge::platform::home_dir().ok_or(NO_HOME)?;
+    let sessions = sessions_dir(&home);
+    let here = std::env::current_dir()?.canonicalize()?;
+    let id = match id {
+        Some(id) => id.to_owned(),
+        None => forge::session::list::list(&sessions)?
+            .into_iter()
+            .filter(|s| {
+                s.summary
+                    .as_ref()
+                    .is_ok_and(|s| s.cwd.as_deref() == Some(here.to_string_lossy().as_ref()))
+            })
+            .map(|s| s.id)
+            .find(|id| {
+                read_events(&log_path(&sessions, id)).is_ok_and(|e| forge::undo::can_undo(&e))
+            })
+            .ok_or("no session of this folder has anything to undo")?,
+    };
+    // Holds the session's lock from here on, so no run can start meanwhile, and
+    // a session that is running refuses.
+    let mut log = JsonlSession::open(&sessions, &id)?;
+    let workspace = PathBuf::from(last_cwd(log.events()).ok_or("this session never ran")?);
+    let snapshots = forge::undo::Snapshots::new(&home, &workspace, &id)?;
+    let plan = snapshots.plan(log.events()).await?;
+    let skipped = |list: &[(String, &str)]| {
+        for (name, why) in list {
+            println!("  leave    {} ({why})", render::clean(name));
+        }
+    };
+    println!("{} in {}:", id, workspace.display());
+    for name in &plan.restore {
+        println!("  put back {}", render::clean(name));
+    }
+    for name in &plan.remove {
+        println!("  delete   {}", render::clean(name));
+    }
+    skipped(&plan.skipped);
+    if !plan.is_empty() && !yes {
+        if !std::io::stdin().is_terminal() {
+            return Err("there is no terminal to ask on; add --yes to undo without asking".into());
+        }
+        eprint!("Undo this? [y/N] ");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        if !matches!(line.trim().to_lowercase().as_str(), "y" | "yes") {
+            println!("Nothing was changed.");
+            return Ok(false);
+        }
+        // The question may have stood there for an hour.
+        if snapshots.plan(log.events()).await? != plan {
+            return Err("files changed in the meantime; run it again".into());
+        }
+    }
+    let known = plan.skipped.len();
+    let done = snapshots.apply(plan).await?;
+    skipped(&done.skipped[known..]);
+    println!("{} put back, {} deleted.", done.restore.len(), done.remove.len());
+    // Recorded even when nothing was left to do, so the next undo takes the
+    // run before this one.
+    let turn = log.events().last().map_or(0, |e| e.turn);
+    let event = EventPayload::WorkspaceUndo {
+        restored: done.restore,
+        removed: done.remove,
+        was: done.now,
+    };
+    log.append(turn, event)?;
+    Ok(true)
+}
+
 fn agents() -> ExitCode {
     let dirs = forge::agents::search_path(
         std::env::var_os("PATH"),
@@ -1033,6 +1126,11 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     config.command_rules = limits.commands;
     config.confine = confine.map(Arc::new);
     config.hooks = hooks;
+    match forge::undo::Snapshots::new(&home, &workspace, &id) {
+        Ok(snapshots) => config.snapshots = Some(Arc::new(snapshots)),
+        Err(why) if !worker => eprintln!("forge: `forge undo` will not work here: {why}"),
+        Err(_) => {}
+    }
     config.skill_manifest = skill_manifest;
     config.artifacts_dir = Some(sessions.join(&id).join("artifacts"));
     config.compaction = cli.context_window.map(CompactionConfig::new);

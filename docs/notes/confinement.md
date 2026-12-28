@@ -64,5 +64,5 @@ nobody looking.
 ## Next
 
 1. More of a grant and less of an exit: one folder, or only the network, for one command.
-2. Undo for what an unasked command changed, so that `CAREFUL` is not the only help.
+2. Built: undo for what an unasked command changed, see `undo.md`.
 3. A seccomp filter; Seatbelt on macOS; secrets inside the workspace.

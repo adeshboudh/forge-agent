@@ -161,6 +161,14 @@ pub fn build_messages(history: &[Event]) -> Vec<ModelMessage> {
                     content: after_answer(hook, *exit_code, output),
                 });
             }
+            EventPayload::WorkspaceUndo {
+                restored, removed, ..
+            } if !(restored.is_empty() && removed.is_empty()) => {
+                open = None;
+                messages.push(ModelMessage::User {
+                    content: crate::undo::message(restored, removed),
+                });
+            }
             // A new run restarts turn numbers.
             EventPayload::RunStart { .. } => open = None,
             EventPayload::RunEnd { .. }
@@ -169,6 +177,8 @@ pub fn build_messages(history: &[Event]) -> Vec<ModelMessage> {
             | EventPayload::SessionRename { .. }
             | EventPayload::SubagentStart { .. }
             | EventPayload::HookRun { .. }
+            | EventPayload::WorkspaceSnapshot { .. }
+            | EventPayload::WorkspaceUndo { .. }
             | EventPayload::ProjectInstructions { .. }
             | EventPayload::SkillManifest { .. }
             | EventPayload::ContextReminder { .. }

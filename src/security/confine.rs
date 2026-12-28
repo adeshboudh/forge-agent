@@ -30,8 +30,9 @@
 //! - The person approves the command, not the files it runs. An unconfined
 //!   `./deploy.sh` runs whatever a confined command wrote there before.
 //! - `unasked` lets a command change workspace files that `edit_file` would
-//!   have asked about. There is no undo; `CAREFUL` only catches the usual ways
-//!   to delete a lot at once.
+//!   have asked about. `forge undo` takes that back, except for what
+//!   `.gitignore` names; `CAREFUL` catches the usual ways to delete a lot at
+//!   once.
 //! - Secrets *in the workspace* (`.env`) are visible, and so is a credential
 //!   in a place `HIDDEN` does not name.
 //! - A protected folder that does not exist yet can be created.

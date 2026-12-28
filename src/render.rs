@@ -12,7 +12,7 @@ use serde_json::Value;
 
 /// Model and file text can contain terminal escape sequences that rewrite the
 /// screen, so control characters are dropped before printing.
-fn clean(text: &str) -> String {
+pub fn clean(text: &str) -> String {
     text.chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
         .collect()
@@ -161,6 +161,13 @@ pub fn describe(payload: &EventPayload) -> Vec<String> {
         } => {
             vec![format!("sub-agent {}: {}", clean(profile), clean(session))]
         }
+        EventPayload::WorkspaceUndo {
+            restored, removed, ..
+        } => vec![format!(
+            "undone: {} put back, {} deleted",
+            restored.len(),
+            removed.len()
+        )],
         // Silence is success. A complaint shows what the model was told.
         EventPayload::HookRun {
             hook,
@@ -197,6 +204,7 @@ pub fn describe(payload: &EventPayload) -> Vec<String> {
         EventPayload::RunEnd { .. }
         | EventPayload::ToolResult { .. }
         | EventPayload::RunStart { .. }
+        | EventPayload::WorkspaceSnapshot { .. }
         | EventPayload::SkillManifest { .. }
         | EventPayload::ContextReminder { .. }
         | EventPayload::UserMessage { .. }

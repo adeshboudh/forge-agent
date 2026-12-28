@@ -57,6 +57,13 @@ fn transcript(events: &[Event]) -> String {
     for event in events {
         match &event.payload {
             EventPayload::UserMessage { text } => out.push_str(&format!("[User]: {text}\n")),
+            EventPayload::WorkspaceUndo {
+                restored, removed, ..
+            } => out.push_str(&format!(
+                "[User undid the last run's file changes]: put back {}; deleted {}\n",
+                cut(&restored.join(", ")),
+                cut(&removed.join(", "))
+            )),
             EventPayload::HookRun {
                 call_id: None,
                 told: true,
