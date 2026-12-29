@@ -32,7 +32,7 @@ use crate::security::permissions::{
 use crate::session::repair::answer_dangling_calls;
 use crate::session::{EventLog, SessionError};
 use crate::undo::Snapshots;
-use crate::tools::dispatcher::{Checked, check, execute};
+use crate::tools::dispatcher::{Checked, Remember, check, execute};
 use crate::tools::registry::ToolRegistry;
 use crate::tools::tool::{ToolContext, ToolOutcome, ToolRisk};
 
@@ -882,6 +882,7 @@ impl Runtime {
                     args: call.args.clone(),
                     reason: reason.clone(),
                     can_remember: false,
+                    covers: None,
                 };
                 out.emit(turn, required).await?;
                 let decided = EventPayload::ApprovalDecision {
@@ -892,7 +893,7 @@ impl Runtime {
                 out.emit(turn, decided).await?;
                 if refused {
                     return Ok(ToolOutcome::fail(
-                        "Permission denied: a sub-agent does not do destructive actions or leave confinement",
+                        "Permission denied: a sub-agent does not do destructive actions, control a browser or an app, or leave confinement",
                     ));
                 }
             }
@@ -903,6 +904,10 @@ impl Runtime {
                     args: call.args.clone(),
                     reason: reason.clone(),
                     can_remember: checked.can_remember().is_some(),
+                    covers: match checked.can_remember() {
+                        Some(Remember::Place(words)) => Some(words.clone()),
+                        _ => None,
+                    },
                 };
                 let required = EventPayload::ApprovalRequired {
                     id: request.id.clone(),
@@ -910,6 +915,7 @@ impl Runtime {
                     args: request.args.clone(),
                     reason: request.reason.clone(),
                     can_remember: request.can_remember,
+                    covers: request.covers.clone(),
                 };
                 out.emit(turn, required).await?;
                 let choice = tokio::select! {
@@ -922,8 +928,12 @@ impl Runtime {
                 // A client may say "always" to anything. What may be saved was
                 // settled in `check`; for the rest it is a yes for this once.
                 let saved = match (choice, checked.can_remember()) {
-                    (ApprovalChoice::AllowAlways, Some(command)) => {
+                    (ApprovalChoice::AllowAlways, Some(Remember::Command(command))) => {
                         Some(self.remember(command).await)
+                    }
+                    (ApprovalChoice::AllowAlways, Some(Remember::Place(_))) => {
+                        checked.grant();
+                        Some(Ok(()))
                     }
                     _ => None,
                 };

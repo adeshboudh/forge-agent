@@ -136,6 +136,8 @@ pub struct ApprovalRequest {
     pub reason: String,
     /// The answer may be `AllowAlways`.
     pub can_remember: bool,
+    /// See `EventPayload::ApprovalRequired`.
+    pub covers: Option<String>,
 }
 
 pub type ApprovalFuture<'a> = Pin<Box<dyn Future<Output = ApprovalChoice> + Send + 'a>>;

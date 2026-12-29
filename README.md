@@ -159,7 +159,8 @@ Ctrl-C stops the current run; Ctrl-D leaves.
 
 `--dangerously-skip-permissions`, in place of `--mode`, asks nothing. Only for a disposable machine or container.
 
-In `work`, answer `a` (Ctrl+Y on the screen) to always allow that exact command in that folder.
+In `work`, answer `a` (Ctrl+Y on the screen) to always allow that exact command in that folder. For a
+[browser or desktop app](docs/COMMANDS.md#browsers-and-desktop-apps), `a` allows that website or app for the session.
 
 Other flags: `--model` (or `FORGE_MODEL`), `--max-turns`, `--max-tool-calls`, `--context-window`
 (prunes old tool results at 75% of the window, at most 400k tokens), `--detach`. `FORGE_BASE_URL` points forge at a

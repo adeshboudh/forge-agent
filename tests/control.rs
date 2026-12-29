@@ -22,6 +22,7 @@ fn asked(id: &str) -> ApprovalRequest {
         args: json!({"command": "make"}),
         reason: "runs a command".into(),
         can_remember: false,
+        covers: None,
     }
 }
 

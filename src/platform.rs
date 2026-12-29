@@ -35,6 +35,103 @@ pub fn slashed(path: &Path) -> String {
     }
 }
 
+// ---- other processes ----
+
+/// A running program, as the operating system knows it. Nothing here is a name
+/// the program chose for itself, such as a window title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Process {
+    /// The executable's file name: `gedit`, `notepad.exe`. A script is shown as
+    /// its interpreter.
+    pub name: String,
+    pub parent: u32,
+    /// When it started, in the system's own units. Ids are used again; an id
+    /// with its start time is not.
+    pub started: u64,
+}
+
+/// `None` when there is no such process, when it is another user's, and on
+/// macOS (NAIVE: `libproc` would answer there; nothing here has been written
+/// for it yet).
+pub fn process(pid: u32) -> Option<Process> {
+    #[cfg(target_os = "linux")]
+    {
+        let exe = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let name = exe.file_name()?.to_string_lossy();
+        // What the link says once an update has replaced the file.
+        let name = name.strip_suffix(" (deleted)").unwrap_or(&name).to_owned();
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // `pid (name) state ppid ...`: the name can contain spaces and
+        // brackets, so count from the last one. Start time is field 22.
+        let (_, rest) = stat.rsplit_once(')')?;
+        let mut fields = rest.split_whitespace();
+        let parent = fields.nth(1)?.parse().ok()?;
+        let started = fields.nth(17)?.parse().ok()?;
+        Some(Process {
+            name,
+            parent,
+            started,
+        })
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        };
+
+        // SAFETY: every pointer is to a local that outlives its call, every
+        // length matches its buffer, and both handles are closed.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let mut path = [0u16; 1024];
+            let mut length = path.len() as u32;
+            let named = QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut length);
+            let mut times: [FILETIME; 4] = std::mem::zeroed();
+            let [created, exited, kernel, user] = &mut times;
+            let timed = GetProcessTimes(handle, created, exited, kernel, user);
+            CloseHandle(handle);
+            if named == 0 || timed == 0 {
+                return None;
+            }
+            let path = String::from_utf16_lossy(&path[..length as usize]);
+            let name = path.rsplit('\\').next()?.to_owned();
+            let started =
+                (u64::from(times[0].dwHighDateTime) << 32) | u64::from(times[0].dwLowDateTime);
+
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+            let mut more = Process32FirstW(snapshot, &mut entry);
+            while more != 0 && entry.th32ProcessID != pid {
+                more = Process32NextW(snapshot, &mut entry);
+            }
+            CloseHandle(snapshot);
+            (more != 0).then_some(Process {
+                name,
+                parent: entry.th32ParentProcessID,
+                started,
+            })
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 // ---- private files ----
 
 /// Create `dir` and its parents so that only this user can enter it.

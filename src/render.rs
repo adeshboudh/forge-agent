@@ -219,15 +219,25 @@ fn show(payload: &EventPayload) {
     for line in describe(payload) {
         eprintln!("{line}");
     }
-    if let EventPayload::ApprovalRequired { can_remember, .. } = payload {
-        eprint!(
-            "Allow? {} ",
-            if *can_remember {
-                "[y] once  [a] always, this command in this folder  [N] no:"
-            } else {
-                "[y/N]"
+    if let EventPayload::ApprovalRequired {
+        can_remember,
+        covers,
+        ..
+    } = payload
+    {
+        let choices = match covers {
+            Some(place) if *can_remember => {
+                format!(
+                    "[y] once  [a] always this session: {}  [N] no:",
+                    clean(place)
+                )
             }
-        );
+            None if *can_remember => {
+                "[y] once  [a] always, this command in this folder  [N] no:".to_owned()
+            }
+            _ => "[y/N]".to_owned(),
+        };
+        eprint!("Allow? {choices} ");
     }
 }
 

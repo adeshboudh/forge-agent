@@ -64,6 +64,7 @@ fn waiting_session(sessions: &Path, id: &str) {
                 args: json!({"command": "make release"}),
                 reason: "runs a command".into(),
                 can_remember: false,
+                covers: None,
             },
         ],
     );
@@ -95,6 +96,7 @@ async fn enter_reaches_the_session_that_is_waiting_as_an_allow() {
                 args: json!({"command": "make release"}),
                 reason: "runs a command".into(),
                 can_remember: false,
+                covers: None,
             })
             .await
     });

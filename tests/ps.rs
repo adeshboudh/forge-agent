@@ -90,6 +90,7 @@ fn a_live_session_is_running_and_one_awaiting_approval_says_so() {
                 args: json!({}),
                 reason: "runs a command".into(),
                 can_remember: false,
+                covers: None,
             },
         )
         .unwrap();

@@ -34,6 +34,11 @@
 //! given to every program listed here. `env` sets a value; `passEnv` keeps a
 //! secret out of this file.
 //!
+//! `screen` names a browser or desktop driver forge knows: `"playwright"` or
+//! `"cua"`. Its calls are then judged by what they touch (`screen`), and
+//! `readOnly` is ignored: it vouches for a name, and there the effect depends on
+//! the arguments.
+//!
 //! One bad entry is reported and skipped; it does not stop the others.
 
 use std::collections::BTreeMap;
@@ -43,6 +48,8 @@ use std::path::Path;
 
 use serde::Deserialize;
 use serde_json::Value;
+
+use super::screen::Driver;
 
 /// Under the user's home, beside `plugins.json`.
 pub const FILE: &str = ".forge-agent/mcp.json";
@@ -64,10 +71,13 @@ pub struct ServerConfig {
     pub tools: Option<Vec<String>>,
     /// Tools the person says only read. Names are the server's own.
     pub read_only: Vec<String>,
+    /// The person says this server is a browser or desktop driver forge knows.
+    pub screen: Option<Driver>,
 }
 
 #[derive(Deserialize)]
 struct Entry {
+    screen: Option<Driver>,
     tools: Option<Vec<String>>,
     #[serde(default, rename = "readOnly")]
     read_only: Vec<String>,
@@ -150,6 +160,7 @@ pub fn load(home: &Path) -> Loaded {
                     tools: entry.tools,
                     read_only: entry.read_only,
                     pass_env: entry.pass_env,
+                    screen: entry.screen,
                 });
             }
             Ok(_) => out
@@ -197,6 +208,7 @@ mod tests {
                 tools: None,
                 read_only: vec![],
                 pass_env: vec![],
+                screen: None,
             }]
         );
     }

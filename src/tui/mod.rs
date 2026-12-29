@@ -1950,6 +1950,7 @@ mod tests {
                     args: json!({"command": "make"}),
                     reason: "runs a command".into(),
                     can_remember: false,
+                    covers: None,
                 },
             ),
         ]
@@ -2393,6 +2394,7 @@ mod tests {
                     args: json!({"command": "make"}),
                     reason: "runs a command".into(),
                     can_remember: false,
+                    covers: None,
                 })
                 .await
         });
@@ -2450,6 +2452,7 @@ mod tests {
                     args: json!({"command": "make"}),
                     reason: "runs a command".into(),
                     can_remember: false,
+                    covers: None,
                 })
                 .await
         });
@@ -2506,6 +2509,7 @@ mod tests {
                     args: json!({}),
                     reason: "r".into(),
                     can_remember: false,
+                    covers: None,
                 })
                 .await
         });

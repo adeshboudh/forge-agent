@@ -104,7 +104,7 @@ Both are read from your home folder only, never from a project, when a session s
 - Git: `clean`, `reset --hard`, `restore`, `checkout --`, `branch -D`, `stash drop`, and `push` that forces or deletes.
 - `dd`, `mkfs`, `terraform destroy`, `kubectl delete`, `docker volume rm`, and SQL with `DROP`, `TRUNCATE` or `DELETE FROM`.
 - Any command that names `.forge-agent`, where your rules are.
-- MCP tools you have not marked read-only, because forge cannot see what they do.
+- MCP tools you have not marked read-only, because forge cannot see what they do. For browsers and desktop apps, see below.
 
 It reads the command's text, so it misses a delete inside `python -c` or a script, `> file` over an existing file, and
 PowerShell commands. It does not ask about `curl ... | sh`, which is risky but not on this list. `confine` limits all of these.
@@ -130,6 +130,22 @@ PowerShell commands. It does not ask about `curl ... | sh`, which is risky but n
 
 `~/.forge-agent/mcp.json`: a server gets only basic variables (`PATH`, `HOME`, `LANG` and the like), not your keys. To
 hand one on, name it: `"passEnv": ["GITHUB_TOKEN"]`. `"env": {"NAME": "value"}` sets one directly.
+
+#### Browsers and desktop apps
+
+Add `"screen": "playwright"` ([Playwright MCP](https://github.com/microsoft/playwright-mcp)) or `"screen": "cua"`
+([Cua Driver](https://github.com/trycua/cua), started with `--text-only`) to a server in `mcp.json`. Forge then asks about
+what a call touches, such as `click button "Save" on https://example.com`, and not only about a tool's name.
+
+- `a` (Ctrl+Y on the screen) allows one website, or one running app, until this session's forge process ends. A website is
+  scheme, host and port, so `http://` and `https://` are two. Nothing is saved.
+- Reading a web page's snapshot does not ask. Saving it to a file does, as does any tool or argument forge does not know.
+- Forge asks every time for an element in a frame from another page, one that was not in the last snapshot, and
+  anything that takes over your real mouse or keyboard.
+- Terminals are refused: typing into one would go around the rules for commands. A terminal inside an editor is not
+  recognized, so think before you allow an editor.
+- `readOnly` has no effect on such a server. `plan` allows only the snapshot. Images are not shown to the model yet.
+- On macOS, apps ask every time.
 
 `~/.forge-agent/hooks.json`: programs of yours that forge runs at a fixed moment, whatever the model does.
 

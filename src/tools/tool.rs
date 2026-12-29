@@ -15,6 +15,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::events::EventPayload;
+use crate::mcp::screen::Reach;
 
 /// A boxed, sendable future. Needed wherever a trait object returns async work.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -159,6 +160,15 @@ pub trait Invocation: Send {
     fn unconfined(&self) -> Option<&str> {
         None
     }
+
+    /// What a call to a browser or desktop driver would touch (`mcp::screen`).
+    /// The dispatcher uses it in place of the tool's fixed risk.
+    fn reach(&self) -> Option<&Reach> {
+        None
+    }
+
+    /// The person said "always" to what `reach` covers.
+    fn grant(&self) {}
 }
 
 /// What a tool author writes. Every `TypedTool` is automatically a `Tool`.

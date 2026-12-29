@@ -150,6 +150,8 @@ struct Question {
     change: Option<(String, usize, usize)>,
     /// "Always" may be answered.
     can_remember: bool,
+    /// What "always" covers, when it is a website or an app.
+    covers: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -574,6 +576,7 @@ impl Watch {
                 args,
                 reason,
                 can_remember,
+                covers,
             } => {
                 self.asked += 1;
                 let change = self.changes.pending(id).map(|(path, hunk)| {
@@ -588,6 +591,7 @@ impl Watch {
                     shown: Instant::now(),
                     change,
                     can_remember: *can_remember,
+                    covers: covers.as_deref().map(|c| one_line(c, 160)),
                 });
             }
             EventPayload::ApprovalDecision {
@@ -596,7 +600,16 @@ impl Watch {
                 remembered,
             } => {
                 if *remembered {
-                    self.push(Tone::Note, "always allowed in this folder from now on");
+                    let covers = self
+                        .asking
+                        .iter()
+                        .find(|q| &q.id == id)
+                        .and_then(|q| q.covers.clone());
+                    let note = match covers {
+                        Some(place) => format!("allowed for this session: {place}"),
+                        None => "always allowed in this folder from now on".to_owned(),
+                    };
+                    self.push(Tone::Note, &note);
                 }
                 self.asking.retain(|q| &q.id != id);
                 if *decision == ApprovalChoice::Allow
@@ -2705,6 +2718,12 @@ fn dialog_lines(screen: Size, watch: &Watch, question: &Question) -> Vec<Line<'s
         Span::raw(question.reason.clone()),
     ])];
     lines.extend(body);
+    if fits && let Some(place) = &question.covers {
+        lines.push(Line::styled(
+            format!("Always would cover: {place}"),
+            Style::new().fg(DIM),
+        ));
+    }
     let mut choices = Vec::new();
     if fits {
         choices.push(Span::styled(" Enter ", key.fg(GREEN)));
@@ -2712,7 +2731,11 @@ fn dialog_lines(screen: Size, watch: &Watch, question: &Question) -> Vec<Line<'s
         if question.can_remember {
             let chord = watch.keys.label(Bind::Always);
             choices.push(Span::styled(format!(" {chord} "), key.fg(GREEN)));
-            choices.push(Span::raw(" always here   "));
+            choices.push(Span::raw(if question.covers.is_some() {
+                " always this session   "
+            } else {
+                " always here   "
+            }));
         }
     }
     choices.push(Span::styled(" Esc ", key.fg(RED)));
@@ -2830,6 +2853,7 @@ mod tests {
             args,
             reason: "can run anything".into(),
             can_remember: false,
+            covers: None,
         });
     }
 
@@ -2898,6 +2922,7 @@ mod tests {
                 args: json!({"command": "make"}),
                 reason: "r".into(),
                 can_remember,
+                covers: None,
             });
             w
         };
@@ -3087,6 +3112,7 @@ mod tests {
                     args: json!({}),
                     reason: "r".into(),
                     can_remember: false,
+                    covers: None,
                 },
                 1,
             ),

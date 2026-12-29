@@ -231,6 +231,10 @@ pub enum EventPayload {
         /// The answer may be "always". Left out when it may not.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         can_remember: bool,
+        /// What "always" covers, in words, when it is a website or an app for
+        /// this session. Absent for a command, where it is the command itself.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        covers: Option<String>,
     },
     #[serde(rename = "approval.decision")]
     ApprovalDecision {

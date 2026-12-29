@@ -9,6 +9,7 @@
 
 use super::registry::ToolRegistry;
 use super::tool::{Invocation, ToolContext, ToolOutcome, ToolRisk, truncate};
+use crate::mcp::screen::Verdict;
 use crate::providers::provider::ModelToolCall;
 use crate::security::allow::Allowed;
 use crate::security::commands::CommandRules;
@@ -25,8 +26,17 @@ pub struct Checked {
     risk: ToolRisk,
     unconfined: bool,
     /// Set when "always" may be offered: the command it would be for.
-    can_remember: Option<String>,
+    can_remember: Option<Remember>,
     pub decision: PermissionDecision,
+}
+
+/// What an "always" would save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Remember {
+    /// This command in this folder, in the person's settings.
+    Command(String),
+    /// A website or an app, until this forge process ends. In words.
+    Place(String),
 }
 
 /// `confine`: set when the person has commands confined. `allowed`: what they
@@ -96,7 +106,35 @@ pub fn check(
             && matches!(decision, PermissionDecision::Ask { .. })
             && decision == by_mode
         {
-            can_remember = Some(command.to_owned());
+            can_remember = Some(Remember::Command(command.to_owned()));
+        }
+    }
+    if let Some(reach) = invocation.reach() {
+        // `RemoteEffect` stands for "forge cannot see what it does". Here it can.
+        match &reach.verdict {
+            Verdict::Reads => {
+                risk = ToolRisk::ReadOnly;
+                decision = decide(mode, risk);
+            }
+            // Not in `bypass`, which is for a machine that is thrown away.
+            Verdict::Refused(why) if mode != PermissionMode::Bypass => {
+                decision = PermissionDecision::Deny {
+                    reason: why.clone(),
+                };
+            }
+            Verdict::Granted | Verdict::Asks | Verdict::Refused(_) => {
+                risk = ToolRisk::RemoteEffect;
+                decision = decide(mode, risk);
+                // Only a question can become a yes, so `plan` still refuses.
+                if let PermissionDecision::Ask { reason } = &mut decision {
+                    if reach.verdict == Verdict::Granted {
+                        decision = PermissionDecision::Allow;
+                    } else {
+                        reason.clone_from(&reach.what);
+                        can_remember = reach.covers.clone().map(Remember::Place);
+                    }
+                }
+            }
         }
     }
     Ok(Checked {
@@ -113,14 +151,19 @@ impl Checked {
         self.risk
     }
 
-    /// The command an "always" would be for, when it may be offered.
-    pub fn can_remember(&self) -> Option<&str> {
-        self.can_remember.as_deref()
+    /// What an "always" would be for, when it may be offered.
+    pub fn can_remember(&self) -> Option<&Remember> {
+        self.can_remember.as_ref()
+    }
+
+    /// See `Invocation::grant`.
+    pub fn grant(&self) {
+        self.invocation.grant();
     }
 
     /// Only a person may allow this, never a worker on their behalf.
     pub fn needs_a_person(&self) -> bool {
-        self.risk == ToolRisk::Destructive || self.unconfined
+        self.risk == ToolRisk::Destructive || self.unconfined || self.invocation.reach().is_some()
     }
 
     /// See `Invocation::announce`.
