@@ -433,7 +433,7 @@ fn child_events(ran: &Ran) -> Vec<forge::agent::events::Event> {
 }
 
 #[tokio::test]
-async fn a_writer_in_work_mode_changes_the_file_and_the_log_says_the_question_was_answered_for_it() {
+async fn a_writer_in_work_mode_changes_the_file_without_a_question() {
     let ran = run(
         &[("writer", WRITER)],
         vec![spawn_writer(), write_call(), says("wrote it"), says("done")],
@@ -449,7 +449,7 @@ async fn a_writer_in_work_mode_changes_the_file_and_the_log_says_the_question_wa
             _ => None,
         })
         .collect();
-    assert_eq!(decisions, [forge::agent::events::ApprovalChoice::Allow]);
+    assert!(decisions.is_empty(), "{decisions:?}");
 }
 
 #[tokio::test]

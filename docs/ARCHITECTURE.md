@@ -371,7 +371,16 @@ The first version does not need a perfect command parser, but permission logic m
 
 ### Until there is a sandbox
 
-Every `bash` command asks, in every mode that permits it. A "safe" build or test command runs arbitrary code from the repository, and that code can reach the network without any command that looks like an upload. Classification by command text is not a boundary on its own.
+A command is judged by its text (`src/security/command.rs`). In `WORK` and `FULL` it runs without a question unless the text shows one of these:
+
+- **It cannot be undone:** `rm` of anything but build output (`target`, `node_modules`, ...), `git reset --hard`, `git clean`, a force push, `sudo`, `DROP TABLE`.
+- **It reaches outside this machine:** `git push`, a publish, a deploy, an upload, `ssh`.
+- **It names a secrets file or a protected folder**, which the file tools refuse outright.
+- **It cannot be read:** an unclosed quote, `$TOOL --flag`, `curl ... | sh`.
+
+With nobody to answer, a question is a refusal.
+
+**This is not a boundary.** A "safe" build or test command runs arbitrary code from the repository, and that code can delete files or reach the network without its text showing it. The earlier rule, that every command asks, did not have this hole. We gave it up on purpose (2026-12-29): a question on every `rg` teaches people to press Enter without reading, and then the one that matters is not read either. The sandbox is what closes the hole. Until then, `PLAN` is the mode for a repository you do not trust.
 
 ---
 
@@ -382,10 +391,10 @@ Three modes:
 | Mode | Allows |
 |---|---|
 | `PLAN` | Read, search, `load_skill`, `todo_write`. No repository changes and no shell side effects. |
-| `WORK` | Workspace reads and edits, and safe local build and test commands. Asks before external effects (`git push`, uploads, deploys). |
+| `WORK` | Workspace reads and edits, and local commands. Asks before what cannot be undone and before external effects (`git push`, uploads, deploys). |
 | `FULL` | Broad autonomy inside the workspace. Hard-deny rules still apply. |
 
-The `WORK` allowance for build and test commands takes effect only once the OS sandbox exists (§10).
+Until the OS sandbox exists, `WORK` and `FULL` follow the same table (§10).
 
 ```rust
 pub enum PermissionDecision {
@@ -755,7 +764,7 @@ forge "inspect this repository and explain where authentication is implemented"
 
 ### Checkpoint 2: mutations, policy, output shaping
 
-`edit_file`, `write_file`, `bash` (asks every time), `PLAN`/`WORK`/`FULL`, approval flow, output shaping and artifacts, streaming.
+`edit_file`, `write_file`, `bash` (asked every time until 2026-12-29; now see §10), `PLAN`/`WORK`/`FULL`, approval flow, output shaping and artifacts, streaming.
 
 ```bash
 forge "find the failing test, fix the problem, and run the relevant tests"
@@ -804,7 +813,7 @@ These do not need to be answered before checkpoint 1, but should be tracked:
 5. What is the default tool-output truncation policy?
 6. How should context compaction summarize old tool results?
 7. Should Git checkpoints be automatic before a mutation run?
-8. ~~When to sandbox?~~ Checkpoint 5; until then every `bash` command asks (§10).
+8. ~~When to sandbox?~~ Checkpoint 5; until then commands are judged by their text (§10).
 9. Do extensions run in-process or through a separate protocol?
 10. Which public APIs should be considered stable for a future SDK?
 

@@ -261,12 +261,13 @@ struct Limits {
 enum Mode {
     /// Read only.
     Plan,
-    /// Ask before changes.
+    /// Edit files and run commands; ask before what cannot be undone or
+    /// reaches outside this machine.
     Work,
-    /// Edit files without asking.
+    /// The same as work, until there is a sandbox.
     Full,
     /// Edit files and run commands without asking. Only for a disposable
-    /// machine or container; destructive actions still ask.
+    /// machine or container: destructive commands run too.
     Sandbox,
 }
 

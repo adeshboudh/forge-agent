@@ -48,7 +48,7 @@ impl TypedTool for Types {
     }
 }
 
-/// A write, which work mode asks about.
+/// Something that cannot be undone, which work mode asks about.
 struct Writes;
 
 impl TypedTool for Writes {
@@ -60,7 +60,7 @@ impl TypedTool for Writes {
         "Writes."
     }
     fn risk(&self) -> ToolRisk {
-        ToolRisk::WorkspaceWrite
+        ToolRisk::Destructive
     }
     async fn run(&self, _: NoArgs, _: ToolContext) -> ToolOutcome {
         ToolOutcome::success("written")

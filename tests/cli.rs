@@ -115,9 +115,9 @@ async fn a_failed_run_exits_nonzero_and_says_why() {
 
 /// One run where the model asks to run a command that leaves a file behind,
 /// with nobody at a terminal. Returns whether the command ran.
-async fn command_ran_unattended(extra: &[&str]) -> bool {
+async fn command_ran_unattended(shell: &str, extra: &[&str]) -> bool {
     let home = tempfile::tempdir().unwrap();
-    let args = json!({ "command": "echo ran> marker.txt" }).to_string();
+    let args = json!({ "command": shell }).to_string();
     let call = json!({"choices": [{"finish_reason": "tool_calls", "message": {
         "role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function",
         "function": {"name": "bash", "arguments": args}}]}}]});
@@ -133,19 +133,19 @@ async fn command_ran_unattended(extra: &[&str]) -> bool {
 }
 
 #[tokio::test]
-async fn a_command_needs_approval_unless_the_run_is_in_sandbox_mode() {
-    assert!(
-        !command_ran_unattended(&[]).await,
-        "by default nobody to ask means no"
-    );
-    assert!(
-        !command_ran_unattended(&["--mode", "full"]).await,
-        "full mode still asks about commands"
-    );
-    assert!(
-        command_ran_unattended(&["--mode", "sandbox"]).await,
-        "sandbox mode runs it"
-    );
+async fn unattended_only_what_cannot_be_undone_is_refused_and_nothing_is_in_sandbox_mode() {
+    let harmless = "echo ran> marker.txt";
+    let deletes = "echo ran> marker.txt; rm old.txt";
+    for mode in ["work", "full"] {
+        let mode = ["--mode", mode];
+        assert!(command_ran_unattended(harmless, &mode).await, "{mode:?}");
+        assert!(
+            !command_ran_unattended(deletes, &mode).await,
+            "{mode:?}: nobody to ask means no"
+        );
+    }
+    assert!(!command_ran_unattended(harmless, &["--mode", "plan"]).await);
+    assert!(command_ran_unattended(deletes, &["--mode", "sandbox"]).await);
 }
 
 #[tokio::test]

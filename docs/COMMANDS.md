@@ -15,7 +15,7 @@ Runs the agent. With a prompt it does that task and prints the events. With no p
 | Option | What it does |
 |---|---|
 | `--model <MODEL>` | Model to use (env `FORGE_MODEL`). |
-| `--mode <plan\|work\|full\|sandbox>` | What forge may do without asking. `plan` read only; `work` (default) asks before changes; `full` edits files without asking; `sandbox` edits and runs commands without asking (disposable machine only; destructive actions still ask). |
+| `--mode <plan\|work\|full\|sandbox>` | What forge may do without asking. `plan` read only; `work` (default) edits files and runs commands, and asks before what cannot be undone (`rm`, `git reset --hard`, a force push) or reaches outside this machine (`git push`, a publish, an MCP tool not marked read only); `full` is the same as `work` until there is a sandbox; `sandbox` asks nothing (disposable machine only). |
 | `--context-window <N>` | The model's window in tokens. Turns on pruning of old tool results at 75%. Without it, the window comes from the cached models.dev list when the model is in it. |
 | `--max-turns <N>` | Most model replies in one run (default 30). |
 | `--max-tool-calls <N>` | Most tool calls in one run (default 100). |
@@ -133,9 +133,12 @@ is read at start, so restart to apply. Only chords (a modifier or a function key
 | Key | What it does |
 |---|---|
 | Enter | Send; with a question open, allow. |
-| Up / Down | Earlier / later message in the input history. Down again picks the sub-agents button. |
-| PgUp / PgDn / Home / End | Scroll the transcript (with a diff open, PgUp/PgDn scroll the diff). |
-| Backspace and printable keys | Edit the message. |
+| Left / Right, Home / End | Move the cursor by a letter, or to the start or end of the line. |
+| Ctrl+Left / Ctrl+Right | Move the cursor by a word. |
+| Up / Down | Move the cursor between rows. On the first or last row: earlier / later message in the input history. Down again picks the sub-agents button. |
+| Shift with any of these, or a mouse drag | Select. Typing, pasting, Backspace or Delete replaces what is selected. A drag copies it on release; Ctrl+C copies it too (and only then goes back to meaning quit). |
+| PgUp / PgDn | Scroll the transcript (with a diff open, the diff). Home / End do too while the box is empty. |
+| Backspace, Delete and printable keys | Edit the message at the cursor. A pasted block counts as one letter. |
 | `//` | Start a message with a slash. |
 
 ### 3.4 Keys inside each screen

@@ -26,9 +26,9 @@ fn the_decision_table() {
     };
     let table = [
         (ReadOnly, ["allow", "allow", "allow", "allow"]),
-        (WorkspaceWrite, ["deny", "ask", "allow", "allow"]),
+        (WorkspaceWrite, ["deny", "allow", "allow", "allow"]),
         (ExternalEffect, ["deny", "ask", "ask", "allow"]),
-        (Destructive, ["deny", "deny", "ask", "ask"]),
+        (Destructive, ["deny", "ask", "ask", "allow"]),
     ];
     for (risk, expected) in table {
         for (mode, want) in [Plan, Work, Full, Sandbox].into_iter().zip(expected) {
@@ -40,10 +40,9 @@ fn the_decision_table() {
 #[derive(Deserialize, JsonSchema)]
 struct NoArgs {}
 
-#[derive(Default)]
-struct Write(Arc<AtomicUsize>);
+struct Act(Arc<AtomicUsize>, ToolRisk);
 
-impl TypedTool for Write {
+impl TypedTool for Act {
     type Args = NoArgs;
     fn name(&self) -> &'static str {
         "write"
@@ -52,7 +51,7 @@ impl TypedTool for Write {
         "Writes."
     }
     fn risk(&self) -> ToolRisk {
-        ToolRisk::WorkspaceWrite
+        self.1
     }
     async fn run(&self, _: NoArgs, _: ToolContext) -> ToolOutcome {
         self.0.fetch_add(1, Ordering::SeqCst);
@@ -87,10 +86,10 @@ struct Run {
     asked: usize,
 }
 
-async fn run(mode: PermissionMode, answer: Option<ApprovalChoice>) -> Run {
+async fn run(mode: PermissionMode, risk: ToolRisk, answer: Option<ApprovalChoice>) -> Run {
     let ran = Arc::new(AtomicUsize::new(0));
     let mut registry = ToolRegistry::default();
-    registry.register(Arc::new(Write(ran.clone()))).unwrap();
+    registry.register(Arc::new(Act(ran.clone(), risk))).unwrap();
     let cancel = CancellationToken::new();
     let approver = Arc::new(Scripted {
         answer,
@@ -141,7 +140,12 @@ fn result_text(log: &MemoryLog) -> String {
 
 #[tokio::test]
 async fn an_allowed_request_runs_and_is_recorded_first() {
-    let run = run(PermissionMode::Work, Some(ApprovalChoice::Allow)).await;
+    let run = run(
+        PermissionMode::Work,
+        ToolRisk::Destructive,
+        Some(ApprovalChoice::Allow),
+    )
+    .await;
     assert_eq!((run.ran, run.asked), (1, 1));
     assert_eq!(
         types(&run.log)[2..7],
@@ -157,26 +161,67 @@ async fn an_allowed_request_runs_and_is_recorded_first() {
 
 #[tokio::test]
 async fn a_refusal_stops_the_tool_and_the_model_is_told() {
-    let run = run(PermissionMode::Work, Some(ApprovalChoice::Deny)).await;
+    let run = run(
+        PermissionMode::Work,
+        ToolRisk::Destructive,
+        Some(ApprovalChoice::Deny),
+    )
+    .await;
     assert_eq!(run.ran, 0);
     assert_eq!(run.reason, StopReason::FinalResponse);
     assert!(result_text(&run.log).contains("user declined"));
 }
 
 #[tokio::test]
-async fn plan_denies_and_full_allows_without_asking() {
-    let plan = run(PermissionMode::Plan, Some(ApprovalChoice::Allow)).await;
+async fn plan_denies_and_the_others_edit_without_asking() {
+    let edit = ToolRisk::WorkspaceWrite;
+    let plan = run(PermissionMode::Plan, edit, Some(ApprovalChoice::Allow)).await;
     assert_eq!((plan.ran, plan.asked), (0, 0));
     assert!(result_text(&plan.log).contains("Permission denied"));
 
-    let full = run(PermissionMode::Full, Some(ApprovalChoice::Deny)).await;
-    assert_eq!((full.ran, full.asked), (1, 0));
+    for mode in [PermissionMode::Work, PermissionMode::Full] {
+        let free = run(mode, edit, Some(ApprovalChoice::Deny)).await;
+        assert_eq!((free.ran, free.asked), (1, 0));
+    }
 }
 
 #[tokio::test]
 async fn cancelling_while_waiting_runs_nothing() {
-    let run = run(PermissionMode::Work, None).await;
+    let run = run(PermissionMode::Work, ToolRisk::Destructive, None).await;
     assert_eq!(run.ran, 0);
     assert_eq!(run.reason, StopReason::Cancelled);
     assert!(result_text(&run.log).contains("cancelled"));
+}
+
+/// The same tool, two calls: the risk is the call's, and the person is told
+/// what it would do instead of that "bash can do anything".
+#[test]
+fn a_command_is_judged_by_what_it_says_and_the_question_says_why() {
+    use forge::providers::provider::ModelToolCall;
+    let mut registry = ToolRegistry::default();
+    registry
+        .register(Arc::new(forge::tools::bash::Bash))
+        .unwrap();
+    let decision = |mode, command: &str| {
+        let call = ModelToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            args: json!({ "command": command }),
+        };
+        forge::tools::dispatcher::check(&registry, mode, &call)
+            .unwrap_or_else(|_| panic!("{command} is a valid call"))
+            .decision
+    };
+    for mode in [PermissionMode::Work, PermissionMode::Full] {
+        assert_eq!(decision(mode, "rg foo src"), PermissionDecision::Allow);
+        let PermissionDecision::Ask { reason } = decision(mode, "git reset --hard") else {
+            panic!("{mode:?} did not ask");
+        };
+        assert!(reason.contains("not committed"), "{reason}");
+    }
+    // However harmless a command looks, plan mode runs none.
+    assert!(matches!(
+        decision(PermissionMode::Plan, "ls"),
+        PermissionDecision::Deny { .. }
+    ));
 }

@@ -8,7 +8,7 @@
 //! unanswered call, and the model learns from a failure it can read.
 
 use super::registry::ToolRegistry;
-use super::tool::{Invocation, ToolContext, ToolOutcome, ToolRisk, truncate};
+use super::tool::{Invocation, Judgement, ToolContext, ToolOutcome, ToolRisk, truncate};
 use crate::providers::provider::ModelToolCall;
 use crate::security::permissions::{PermissionDecision, PermissionMode, decide};
 
@@ -34,12 +34,21 @@ pub fn check(
             registry.names().join(", ")
         )));
     };
-    let risk = tool.risk();
+    let declared = Judgement {
+        risk: tool.risk(),
+        why: None,
+    };
     let invocation = tool.prepare(call.args.clone()).map_err(ToolOutcome::fail)?;
+    // The tool says how risky the call is; only `decide` says what follows.
+    let Judgement { risk, why } = invocation.judge().unwrap_or(declared);
+    let mut decision = decide(mode, risk);
+    if let (PermissionDecision::Ask { reason }, Some(why)) = (&mut decision, why) {
+        *reason = why.to_owned();
+    }
     Ok(Checked {
         invocation,
         risk,
-        decision: decide(mode, risk),
+        decision,
     })
 }
 

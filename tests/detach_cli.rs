@@ -45,6 +45,9 @@ fn answer(text: &str) -> (u16, String) {
     (200, body.to_string())
 }
 
+/// A command that has to be approved: it deletes something.
+const ASKS: &str = "rm -f old-marker && touch ran-marker";
+
 /// The model asks to run `command` through the bash tool.
 fn runs(command: &str) -> (u16, String) {
     let args = json!({ "command": command }).to_string();
@@ -127,7 +130,7 @@ async fn detach_returns_at_once_and_the_session_finishes_on_its_own() {
 #[tokio::test]
 async fn a_detached_session_waits_for_approval_and_goes_on_when_given_it() {
     let home = tempfile::tempdir().unwrap();
-    let mock = support::serve(vec![runs("touch ran-marker"), answer("ran it")]).await;
+    let mock = support::serve(vec![runs(ASKS), answer("ran it")]).await;
     let id = detach(home.path(), &mock.url, "run it").await;
 
     eventually("the approval question", || {
@@ -155,7 +158,7 @@ async fn a_detached_session_waits_for_approval_and_goes_on_when_given_it() {
 #[tokio::test]
 async fn a_denial_means_the_command_never_runs() {
     let home = tempfile::tempdir().unwrap();
-    let mock = support::serve(vec![runs("touch ran-marker"), answer("understood")]).await;
+    let mock = support::serve(vec![runs(ASKS), answer("understood")]).await;
     let id = detach(home.path(), &mock.url, "run it").await;
 
     eventually("the approval question", || {
@@ -173,7 +176,7 @@ async fn a_denial_means_the_command_never_runs() {
 #[tokio::test]
 async fn cancel_stops_a_session_that_is_waiting() {
     let home = tempfile::tempdir().unwrap();
-    let mock = support::serve(vec![runs("touch ran-marker")]).await;
+    let mock = support::serve(vec![runs(ASKS)]).await;
     let id = detach(home.path(), &mock.url, "run it").await;
     eventually("the approval question", || {
         has(home.path(), &id, "approval.required")
@@ -246,7 +249,7 @@ async fn attach_replays_a_finished_session() {
 #[tokio::test]
 async fn a_piped_attach_follows_a_live_session_but_never_answers_for_you() {
     let home = tempfile::tempdir().unwrap();
-    let mock = support::serve(vec![runs("touch ran-marker"), answer("ran it")]).await;
+    let mock = support::serve(vec![runs(ASKS), answer("ran it")]).await;
     let id = detach(home.path(), &mock.url, "run it").await;
 
     let mut command = forge(home.path(), "http://127.0.0.1:1/v1", false);

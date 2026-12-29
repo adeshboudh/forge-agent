@@ -2,7 +2,7 @@
 <h1 align="center">forge</h1>
 
 <p align="center"><b>A coding agent for your terminal, written in Rust.</b><br>
-It explores your code, edits it, runs commands and tests, and asks before anything that changes your machine.</p>
+It explores your code, edits it, runs commands and tests, and asks before anything that cannot be undone.</p>
 
 <p align="center">
 <a href="https://github.com/adeshboudh/forge-agent/releases/latest">Releases</a> ·
@@ -154,8 +154,8 @@ Ctrl-C stops the current run; Ctrl-D leaves.
 | `--mode` | What forge may do without asking |
 |---|---|
 | `plan` | Read only |
-| `work` (default) | Ask before every change |
-| `full` | Edit files without asking |
+| `work` (default) | Edit files and run commands. Asks before what cannot be undone (`rm`, `git reset --hard`) or leaves your machine (`git push`, a publish). It judges a command by its text, so it catches accidents, not a hostile script: use `plan` for code you do not trust |
+| `full` | The same as `work`, until there is a sandbox |
 | `sandbox` | Edit files and run commands without asking. Only for a disposable machine or container |
 
 Other flags: `--model` (or `FORGE_MODEL`), `--max-turns`, `--max-tool-calls`, `--context-window`

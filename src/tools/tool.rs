@@ -29,6 +29,14 @@ pub enum ToolRisk {
     Destructive,
 }
 
+/// How dangerous one *call* is, for a tool where that depends on the arguments
+/// (`bash`), and why, in words for the person who is asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Judgement {
+    pub risk: ToolRisk,
+    pub why: Option<&'static str>,
+}
+
 /// What a tool returns. Not the `tool.result` event: a tool does not know its
 /// call id or duration, so the dispatcher adds those.
 #[derive(Debug, Clone, PartialEq)]
@@ -139,6 +147,11 @@ pub trait Invocation: Send {
     fn announce(&self, _call_id: &str) -> Option<EventPayload> {
         None
     }
+
+    /// The risk of this very call. `None`: what the tool declares.
+    fn judge(&self) -> Option<Judgement> {
+        None
+    }
 }
 
 /// What a tool author writes. Every `TypedTool` is automatically a `Tool`.
@@ -150,6 +163,11 @@ pub trait TypedTool: Send + Sync + 'static {
     fn name(&self) -> &'static str;
     fn description(&self) -> &'static str;
     fn risk(&self) -> ToolRisk;
+
+    /// The risk of a call with these arguments, when it is not always the same.
+    fn judge(&self, _args: &Self::Args) -> Option<Judgement> {
+        None
+    }
 
     /// Checks the type cannot express. A schema `range` only *describes* a
     /// limit to the model; it does not enforce it.
@@ -168,6 +186,10 @@ struct Prepared<T: TypedTool> {
 impl<T: TypedTool> Invocation for Prepared<T> {
     fn execute(self: Box<Self>, ctx: ToolContext) -> BoxFuture<ToolOutcome> {
         Box::pin(async move { self.tool.run(self.args, ctx).await })
+    }
+
+    fn judge(&self) -> Option<Judgement> {
+        self.tool.judge(&self.args)
     }
 }
 

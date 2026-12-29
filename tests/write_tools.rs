@@ -45,7 +45,6 @@ async fn edit(dir: &TempDir, path: &str, old: &str, new: &str) -> ToolOutcome {
     call(Arc::new(EditFile), dir, args, false).await
 }
 
-#[cfg(unix)]
 async fn write(dir: &TempDir, path: &str, content: &str) -> ToolOutcome {
     let args = json!({"path": path, "content": content});
     call(Arc::new(WriteFile), dir, args, false).await

@@ -1,9 +1,13 @@
 //! The permission decision (ARCHITECTURE.md sections 3.5 and 11). Enforced in
 //! code: a system prompt is not a security boundary.
 //!
-//! NAIVE: looks only at the mode and the tool's declared risk. Production also
-//! weighs the parsed arguments and the command line, and can remember an
-//! approval. Every write asks again here.
+//! The rule: ask only about what cannot be undone or what leaves this machine.
+//! How risky a call is comes from the tool, and for `bash` from the command's
+//! text (`security::command`); what follows from it is decided here alone.
+//!
+//! NAIVE: an approval is not remembered, so the same question is asked again.
+//! And an edit counts as undoable, which holds for what git has seen; Claude
+//! Code and Gemini CLI save a checkpoint before edits to make it hold always.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -17,17 +21,20 @@ use crate::tools::tool::ToolRisk;
 pub enum PermissionMode {
     /// Look, do not touch.
     Plan,
-    /// Ask before anything that changes something.
+    /// Work in the workspace without asking: edits and commands. Ask before
+    /// what cannot be undone and what reaches outside this machine.
     #[default]
     Work,
-    /// Edit the workspace freely. Commands still ask until there is a sandbox.
+    /// The same table as `Work` today. Kept apart because it is where `Work`
+    /// and `Full` will differ once there is a sandbox (ARCHITECTURE.md 11),
+    /// and because saved sessions and scripts name it.
     Full,
     /// The sandbox: edit and run commands without asking. For a machine or
     /// container that is thrown away (a benchmark run, CI), where there is
     /// nobody to answer and nothing to protect. Never a default, and only
-    /// chosen by name. Destructive actions still ask, which unattended means
-    /// refused: the permission table is still what decides, only its answers
-    /// differ.
+    /// chosen by name. Nothing asks here, a destructive command included:
+    /// unattended, a question is a refusal, and a benchmark task may well need
+    /// an `rm`.
     Sandbox,
 }
 
@@ -112,14 +119,11 @@ pub fn decide(mode: PermissionMode, risk: ToolRisk) -> PermissionDecision {
     };
     // Every pair is written out, so a new mode or risk cannot slip through.
     match (mode, risk) {
-        (_, ReadOnly) | (Full | Sandbox, WorkspaceWrite) | (Sandbox, ExternalEffect) => {
-            PermissionDecision::Allow
-        }
+        (_, ReadOnly) | (Work | Full, WorkspaceWrite) => PermissionDecision::Allow,
+        (Sandbox, WorkspaceWrite | ExternalEffect | Destructive) => PermissionDecision::Allow,
         (Plan, WorkspaceWrite | ExternalEffect | Destructive) => deny("plan mode is read-only"),
-        (Work, WorkspaceWrite) => ask("changes files in the workspace"),
         (Work | Full, ExternalEffect) => ask("can do anything you can, including use the network"),
-        (Work, Destructive) => deny("destructive actions need full mode"),
-        (Full | Sandbox, Destructive) => ask("destructive"),
+        (Work | Full, Destructive) => ask("cannot be undone"),
     }
 }
 

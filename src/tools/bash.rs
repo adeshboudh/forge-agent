@@ -1,8 +1,10 @@
 //! `bash`: run a command (ARCHITECTURE.md sections 8.4 and 10).
 //!
-//! What protects you here is the approval question, and nothing else yet. There
-//! is no sandbox: an approved command can read any file you can, including
-//! `.env`, and use the network. Removing credential variables from its
+//! What protects you here is the approval question, and nothing else yet. It is
+//! asked when the text shows something that cannot be undone or leaves this
+//! machine (see `security::command`, and what that misses). There is no
+//! sandbox: a command that runs can read any file you can and use the network,
+//! whatever its text looked like. Removing credential variables from its
 //! environment only stops accidents such as a stray `env` in a build script.
 //!
 //! NAIVE: no sandbox (checkpoint 5), output is not streamed while the command
@@ -24,7 +26,7 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
 
-use super::tool::{ToolContext, ToolOutcome, ToolRisk, TypedTool};
+use super::tool::{Judgement, ToolContext, ToolOutcome, ToolRisk, TypedTool};
 
 const DEFAULT_TIMEOUT: u64 = 120;
 const MAX_TIMEOUT: u64 = 600;
@@ -66,8 +68,13 @@ impl TypedTool for Bash {
         })
     }
 
+    /// What a command is until its text has been judged.
     fn risk(&self) -> ToolRisk {
         ToolRisk::ExternalEffect
+    }
+
+    fn judge(&self, args: &BashArgs) -> Option<Judgement> {
+        Some(crate::security::command::judge(&args.command))
     }
 
     fn validate(&self, args: &BashArgs) -> Result<(), String> {
