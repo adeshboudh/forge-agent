@@ -92,7 +92,7 @@ async fn each_line_is_a_turn_of_one_conversation() {
 async fn an_approval_is_answered_at_the_same_prompt() {
     let home = tempfile::tempdir().unwrap();
     let mock = support::serve(vec![runs("touch ran-marker"), answer("DONE-ANSWER")]).await;
-    let mut tty = forge_chat(home.path(), &mock.url, &["--plain"]);
+    let mut tty = forge_chat(home.path(), &mock.url, &["--plain", "--mode", "work"]);
 
     tty.wait_for("> ").await;
     tty.line("please run it");
@@ -113,7 +113,7 @@ async fn an_approval_is_answered_at_the_same_prompt() {
 async fn ctrl_c_stops_the_run_and_the_next_line_is_not_swallowed() {
     let home = tempfile::tempdir().unwrap();
     let mock = support::serve(vec![runs("touch ran-marker"), answer("AFTER-ANSWER")]).await;
-    let mut tty = forge_chat(home.path(), &mock.url, &["--plain"]);
+    let mut tty = forge_chat(home.path(), &mock.url, &["--plain", "--mode", "work"]);
 
     tty.wait_for("> ").await;
     tty.line("please run it");

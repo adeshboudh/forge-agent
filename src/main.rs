@@ -78,7 +78,7 @@ struct Cli {
     #[arg(long)]
     model: Option<String>,
     /// What forge may do without asking.
-    #[arg(long, value_name = MODES, value_parser = parse_mode, default_value = "work")]
+    #[arg(long, value_name = MODES, value_parser = parse_mode, default_value = DEFAULT_MODE)]
     mode: PermissionMode,
     /// Ask nothing, destructive commands included. Only for a machine or
     /// container you can throw away. Your own deny and ask rules still count.
@@ -130,7 +130,7 @@ enum Command {
         #[arg(long)]
         model: Option<String>,
         /// What forge may do without asking.
-        #[arg(long, value_name = MODES, value_parser = parse_mode, default_value = "work")]
+        #[arg(long, value_name = MODES, value_parser = parse_mode, default_value = DEFAULT_MODE)]
         mode: PermissionMode,
         /// Ask nothing, destructive commands included. Only for a machine or
         /// container you can throw away. Your own deny and ask rules still count.
@@ -277,6 +277,10 @@ struct Limits {
 }
 
 const MODES: &str = "plan|work|auto";
+/// What `forge` starts in when nobody says. Not `PermissionMode::default()`,
+/// which is for code that uses forge as a library and named no mode: that stays
+/// `work`, the one that asks more.
+const DEFAULT_MODE: &str = "auto";
 const SKIP: &str = "--dangerously-skip-permissions";
 
 /// `plan` reads only, `work` asks before changes, `auto` asks before destroying

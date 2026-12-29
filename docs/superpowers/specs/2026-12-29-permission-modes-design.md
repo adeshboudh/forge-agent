@@ -5,6 +5,8 @@ Status: approved 2026-12-29, all items marked **(call)** included, and built on 
 Changed 2026-12-30, when `dev` was merged: `auto` also asks about commands that reach outside this machine, name a secrets
 file or cannot be read (`src/security/command.rs`). This replaces the non-goal about downloads, uploads and `curl | sh`.
 
+Changed 2026-12-30: `forge` starts in `auto` when no `--mode` is given. It was `work`.
+
 ## Intent
 
 Fewer questions during normal work, without losing the ones that matter. Today `full` still asks about every command, and

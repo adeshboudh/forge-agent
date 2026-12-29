@@ -15,7 +15,7 @@ Runs the agent. With a prompt it does that task and prints the events. With no p
 | Option | What it does |
 |---|---|
 | `--model <MODEL>` | Model to use (env `FORGE_MODEL`). |
-| `--mode <plan\|work\|auto>` | What forge may do without asking. `plan` read only; `work` (default) asks before changes; `auto` edits files and runs commands, and asks before what cannot be undone, what leaves this machine, and MCP tools (see [below](#what-auto-asks-about)). |
+| `--mode <plan\|work\|auto>` | What forge may do without asking. `plan` read only; `work` asks before changes; `auto` (default) edits files and runs commands, and asks before what cannot be undone, what leaves this machine, and MCP tools (see [below](#what-auto-asks-about)). |
 | `--dangerously-skip-permissions` | Asks nothing, destructive commands included. Disposable machine only. Your own `deny` and `ask` rules still count. Cannot be combined with `--mode`. |
 | `--context-window <N>` | The model's window in tokens. Turns on pruning of old tool results at 75%, or at 400k tokens if that is less. Without it, the window comes from the cached models.dev list when the model is in it. |
 | `--max-turns <N>` | Most model replies in one run (default 30). |

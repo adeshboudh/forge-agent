@@ -1965,7 +1965,7 @@ pub fn draw(
             inner,
         );
     }
-    let label = watch.mode().unwrap_or("work");
+    let label = watch.mode().unwrap_or(crate::DEFAULT_MODE);
     let button = subagent_label(watch);
     let full = mode_line(label);
     // The mode is at the right end; the button, when there is one, takes the
@@ -2594,7 +2594,7 @@ fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch, tick: u64) {
         Block::bordered()
             .title(title)
             .style(surface)
-            .border_style(Style::new().fg(mode_color(watch.mode().unwrap_or("work"))))
+            .border_style(Style::new().fg(mode_color(watch.mode().unwrap_or(crate::DEFAULT_MODE))))
     };
     let hint = if watch.has_question() {
         "type a reason to deny with it"
