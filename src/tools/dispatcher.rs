@@ -26,6 +26,8 @@ pub struct Checked {
     invocation: Box<dyn Invocation>,
     risk: ToolRisk,
     unconfined: bool,
+    /// The person's own `ask` rule asked, not the mode.
+    by_rule: bool,
     /// Set when "always" may be offered: the command it would be for.
     can_remember: Option<Remember>,
     pub decision: PermissionDecision,
@@ -61,6 +63,7 @@ pub fn check(
     let invocation = tool.prepare(call.args.clone()).map_err(ToolOutcome::fail)?;
     let mut decision = decide(mode, risk);
     let mut unconfined = false;
+    let mut by_rule = false;
     let mut can_remember = None;
     if let Some(command) = invocation.command() {
         // `bash` has one risk for everything from `ls` to `mkfs`. The text says
@@ -101,6 +104,7 @@ pub fn check(
         }
         let by_mode = decision.clone();
         decision = rules.tighten(decision, command);
+        by_rule = decision != by_mode;
         // Last, so nothing softens it: leaving is a question in every mode that
         // does not refuse outright, `bypass` included. Forge writes the
         // warning; the model's own reason shows below it, with the arguments.
@@ -153,6 +157,7 @@ pub fn check(
         invocation,
         risk,
         unconfined,
+        by_rule,
         can_remember,
         decision,
     })
@@ -173,9 +178,13 @@ impl Checked {
         self.invocation.grant();
     }
 
-    /// Only a person may allow this, never a worker on their behalf.
+    /// Only a person may allow this, never a worker on their behalf. What is
+    /// left is ordinary work: an edit, or a command whose text shows nothing.
     pub fn needs_a_person(&self) -> bool {
-        self.risk == ToolRisk::Destructive || self.unconfined || self.invocation.reach().is_some()
+        matches!(self.risk, ToolRisk::Destructive | ToolRisk::RemoteEffect)
+            || self.unconfined
+            || self.by_rule
+            || self.invocation.reach().is_some()
     }
 
     /// See `Invocation::announce`.

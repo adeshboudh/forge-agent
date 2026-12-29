@@ -58,9 +58,10 @@ const CHILD_CALLS: u32 = 40;
 const READ_ONLY: [&str; 4] = ["find_files", "grep", "list_directory", "read_file"];
 /// What a profile may add by listing it. A worker that edits is a choice made
 /// in the profile file, not something a model can ask for. `bash` is not here:
-/// a worker's questions are answered for it, and a command can do what the
-/// destructive refusal is meant to stop, which nothing yet tells from a safe one.
-/// The day it is, the person's `command_rules` and `confine` must be handed to the worker too.
+/// a worker's questions are answered for it, and a command can do more than its
+/// text shows. What the text does show is refused (`Checked::needs_a_person`).
+/// The day `bash` is added, the person's `command_rules`, `confine` and
+/// `allowed` must be handed to the worker too: today it gets none of them.
 const EDITING: [&str; 2] = ["write_file", "edit_file"];
 
 pub struct Subagent {
@@ -445,7 +446,7 @@ impl Prepared {
         // The manager's own mode, as it is now: a worker is never more
         // permitted than the agent that started it. In plan mode it cannot
         // edit even if its profile lists the tools. Its questions are
-        // answered for it (allowed, or refused if destructive), and the log
+        // answered for it (allowed, or refused if it takes a person), and the log
         // says so; nobody can be asked in the middle of a call.
         config.mode = ctx.mode;
         config.auto_allow = true;

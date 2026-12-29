@@ -88,10 +88,10 @@ pub struct RunConfig {
     /// `None` sends the whole history however long it grows.
     pub compaction: Option<CompactionConfig>,
     /// A worker's setting: a call the mode would ask about is allowed, and
-    /// logged as allowed, because there is nobody to ask. A destructive call is
-    /// refused instead. The mode still forbids what it forbids (plan mode
-    /// writes nothing); this only answers the questions. Never on for the
-    /// agent a person is talking to.
+    /// logged as allowed, because there is nobody to ask. What only a person
+    /// may allow is refused instead (`Checked::needs_a_person`). The mode still
+    /// forbids what it forbids (plan mode writes nothing); this only answers
+    /// the questions. Never on for the agent a person is talking to.
     pub auto_allow: bool,
     /// A worker's scope: the files it may change (see `security::lock`). Every
     /// write tool call in this run is held to it.
@@ -893,7 +893,9 @@ impl Runtime {
                 out.emit(turn, decided).await?;
                 if refused {
                     return Ok(ToolOutcome::fail(
-                        "Permission denied: a sub-agent does not do destructive actions, control a browser or an app, or leave confinement",
+                        "Permission denied: this needs a person's yes, and a sub-agent has nobody to \
+                         ask. Do not look for another way to do it; say in your report that it is \
+                         left to do, and why",
                     ));
                 }
             }

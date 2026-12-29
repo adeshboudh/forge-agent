@@ -230,3 +230,74 @@ async fn a_denied_command_never_runs_and_nobody_is_asked_in_any_mode() {
         assert!(error.unwrap().contains("the user's rule \"touch\""));
     }
 }
+
+/// One command in the loop with a sub-agent's setting: its questions are
+/// answered for it. Returns the answers in the log, the error, and whether the
+/// command ran. A real sub-agent has no `bash` yet, so this is the only way in.
+#[cfg(unix)]
+async fn as_worker(
+    mode: PermissionMode,
+    rules: CommandRules,
+    command: &str,
+) -> (Vec<forge::agent::events::ApprovalChoice>, String, bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(FakeProvider::new(vec![
+        calls_tool("bash", json!({ "command": command })),
+        says("done"),
+    ]));
+    let mut registry = ToolRegistry::default();
+    registry.register(Arc::new(Bash)).unwrap();
+    let mut config = RunConfig::new("fake-1", dir.path().to_path_buf());
+    config.mode = mode;
+    config.command_rules = rules;
+    config.auto_allow = true;
+    let mut log = MemoryLog::default();
+    let (sender, _) = tokio::sync::mpsc::channel(1);
+    Runtime::new(provider, Arc::new(registry), config)
+        .run("go", &mut log, sender, Default::default())
+        .await
+        .unwrap();
+    let mut answers = Vec::new();
+    let mut said = String::new();
+    for event in log.events() {
+        match &event.payload {
+            EventPayload::ApprovalDecision { decision, .. } => answers.push(*decision),
+            EventPayload::ToolResult { error, .. } => said = error.clone().unwrap_or_default(),
+            _ => {}
+        }
+    }
+    (answers, said, dir.path().join("made").exists())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn nobody_says_yes_for_a_worker_to_what_a_person_should_see() {
+    use forge::agent::events::ApprovalChoice::{Allow, Deny};
+    // The folder is not a repository, so `git push` could not send anything.
+    for mode in [PermissionMode::Work, PermissionMode::Auto] {
+        for command in [
+            "touch made; git push",
+            "touch made; cat .env",
+            "touch made; $TOOL --now",
+            "touch made; rm -f other",
+        ] {
+            let (answers, said, made) = as_worker(mode, rules(&[], &[]), command).await;
+            assert_eq!((answers, made), (vec![Deny], false), "{mode:?} {command}");
+            assert!(said.contains("sub-agent"), "{said}");
+        }
+    }
+    // The person's own `ask` rule means "ask me", in every mode.
+    for mode in [
+        PermissionMode::Work,
+        PermissionMode::Auto,
+        PermissionMode::Bypass,
+    ] {
+        let (answers, _, made) = as_worker(mode, rules(&[], &["touch"]), "touch made").await;
+        assert_eq!((answers, made), (vec![Deny], false), "{mode:?}");
+    }
+    // Ordinary work is still answered for it, or needs no answer.
+    let (answers, _, made) = as_worker(PermissionMode::Work, rules(&[], &[]), "touch made").await;
+    assert_eq!((answers, made), (vec![Allow], true));
+    let (answers, _, made) = as_worker(PermissionMode::Auto, rules(&[], &[]), "touch made").await;
+    assert_eq!((answers, made), (vec![], true));
+}
