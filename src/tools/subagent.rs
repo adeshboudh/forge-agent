@@ -165,7 +165,7 @@ impl Tool for Subagent {
     }
 
     // NAIVE: spawning is called read-only so plan mode may use it, even though
-    // a worker with editing tools in a work or full mode can change files, its
+    // a worker with editing tools in work or auto mode can change files, its
     // questions answered for it. In plan mode the worker is in plan mode too,
     // so it changes nothing there. A per-call risk (a profile's tools decide)
     // would make the manager ask once per delegation in work mode.

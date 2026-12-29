@@ -21,6 +21,7 @@ fn asked(id: &str) -> ApprovalRequest {
         tool: "bash".into(),
         args: json!({"command": "make"}),
         reason: "runs a command".into(),
+        can_remember: false,
     }
 }
 
@@ -28,6 +29,7 @@ fn approve(id: &str, allow: bool) -> Request {
     Request::Approve {
         id: id.into(),
         allow,
+        always: false,
     }
 }
 

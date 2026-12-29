@@ -112,13 +112,16 @@ fn changes(log: &MemoryLog) -> Vec<(String, String)> {
 }
 
 #[test]
-fn the_ring_is_plan_work_full_and_sandbox_is_not_in_it() {
-    use PermissionMode::{Full, Plan, Sandbox, Work};
+fn the_ring_is_plan_work_auto_and_bypass_is_not_in_it() {
+    use PermissionMode::{Auto, Bypass, Plan, Work};
     assert_eq!(Plan.next(), Work);
-    assert_eq!(Work.next(), Full);
-    assert_eq!(Full.next(), Plan);
-    assert_eq!(Sandbox.next(), Sandbox);
-    assert_eq!(PermissionMode::from_label("full"), Some(Full));
+    assert_eq!(Work.next(), Auto);
+    assert_eq!(Auto.next(), Plan);
+    assert_eq!(Bypass.next(), Bypass);
+    assert_eq!(PermissionMode::from_label("auto"), Some(Auto));
+    for old in ["full", "sandbox"] {
+        assert_eq!(PermissionMode::from_label(old), None, "not read as a mode of today");
+    }
     assert_eq!(PermissionMode::from_label("nope"), None);
 }
 
@@ -148,10 +151,10 @@ async fn a_switch_to_plan_mid_run_refuses_the_next_write_and_the_log_says_why() 
 }
 
 #[tokio::test]
-async fn a_switch_to_full_mid_run_lets_the_next_write_through() {
-    let (log, ran) = run(PermissionMode::Plan, PermissionMode::Full).await;
+async fn a_switch_to_auto_mid_run_lets_the_next_write_through() {
+    let (log, ran) = run(PermissionMode::Plan, PermissionMode::Auto).await;
     assert_eq!(ran, 1);
-    assert_eq!(changes(&log), [("plan".to_owned(), "full".to_owned())]);
+    assert_eq!(changes(&log), [("plan".to_owned(), "auto".to_owned())]);
 }
 
 #[tokio::test]
@@ -161,23 +164,23 @@ async fn no_request_means_no_change_event() {
 }
 
 #[tokio::test]
-async fn the_socket_sets_the_mode_but_never_to_sandbox_or_a_stranger() {
+async fn the_socket_sets_the_mode_but_never_to_bypass_or_a_stranger() {
     let dir = tempfile::tempdir().unwrap();
     let (server, _approver) = serve(dir.path(), "s1", CancellationToken::new()).unwrap();
     let live = server.live_mode();
     assert_eq!(live.get(), None);
     let set = |mode: &str| Request::SetMode { mode: mode.into() };
-    for refused in ["sandbox", "root", ""] {
+    for refused in ["bypass", "sandbox", "full", "root", ""] {
         send(dir.path(), "s1", &set(refused)).await.unwrap();
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(live.get(), None, "none of those is a mode a key may pick");
-    send(dir.path(), "s1", &set("full")).await.unwrap();
+    send(dir.path(), "s1", &set("auto")).await.unwrap();
     for _ in 0..50 {
         if live.get().is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(live.get(), Some(PermissionMode::Full));
+    assert_eq!(live.get(), Some(PermissionMode::Auto));
 }

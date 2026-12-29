@@ -23,6 +23,7 @@ use crate::providers::pricing::PriceBook;
 use crate::providers::provider::{
     LlmProvider, ModelRequest, ModelResponse, ModelStopReason, ModelToolCall, ProviderError,
 };
+use crate::security::allow::Allowed;
 use crate::security::commands::CommandRules;
 use crate::security::confine::Confine;
 use crate::security::permissions::{
@@ -73,6 +74,9 @@ pub struct RunConfig {
     pub mode: PermissionMode,
     /// The person's own `bash` rules, on top of the mode. Only ever stricter.
     pub command_rules: CommandRules,
+    /// Commands they always allow in this folder, and where a new one is saved.
+    /// `None`: "always" is not offered.
+    pub allowed: Option<Arc<Allowed>>,
     /// Limits the system puts on every command (see `security::confine`).
     pub confine: Option<Arc<Confine>>,
     /// Stores the workspace before a run changes it. `None`: no undo.
@@ -108,6 +112,7 @@ impl RunConfig {
             skill_manifest: None,
             mode: PermissionMode::default(),
             command_rules: CommandRules::default(),
+            allowed: None,
             confine: None,
             snapshots: None,
             hooks: Hooks::default(),
@@ -553,6 +558,7 @@ impl Runtime {
                         self.mode(),
                         &self.config.command_rules,
                         self.config.confine.as_deref(),
+                        self.config.allowed.as_deref(),
                         &call,
                     ) {
                         Err(refused) => refused,
@@ -833,6 +839,18 @@ impl Runtime {
         }
     }
 
+    /// Save an "always". Off the async thread, because it writes to disk and may
+    /// wait for another session.
+    async fn remember(&self, command: &str) -> Result<(), String> {
+        let Some(allowed) = self.config.allowed.clone() else {
+            return Err("there is nowhere to save it".into());
+        };
+        let command = command.to_owned();
+        tokio::task::spawn_blocking(move || allowed.remember(&command))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
     /// Act on the permission decision for a checked call.
     async fn permit<L: EventLog>(
         &self,
@@ -863,6 +881,7 @@ impl Runtime {
                     tool: call.name.clone(),
                     args: call.args.clone(),
                     reason: reason.clone(),
+                    can_remember: false,
                 };
                 out.emit(turn, required).await?;
                 let decided = EventPayload::ApprovalDecision {
@@ -883,12 +902,14 @@ impl Runtime {
                     tool: call.name.clone(),
                     args: call.args.clone(),
                     reason: reason.clone(),
+                    can_remember: checked.can_remember().is_some(),
                 };
                 let required = EventPayload::ApprovalRequired {
                     id: request.id.clone(),
                     tool: request.tool.clone(),
                     args: request.args.clone(),
                     reason: request.reason.clone(),
+                    can_remember: request.can_remember,
                 };
                 out.emit(turn, required).await?;
                 let choice = tokio::select! {
@@ -898,12 +919,32 @@ impl Runtime {
                     }
                     choice = self.approver.ask(request) => choice,
                 };
+                // A client may say "always" to anything. What may be saved was
+                // settled in `check`; for the rest it is a yes for this once.
+                let saved = match (choice, checked.can_remember()) {
+                    (ApprovalChoice::AllowAlways, Some(command)) => {
+                        Some(self.remember(command).await)
+                    }
+                    _ => None,
+                };
+                let choice = match choice {
+                    ApprovalChoice::AllowAlways => ApprovalChoice::Allow,
+                    other => other,
+                };
                 let decided = EventPayload::ApprovalDecision {
                     id: call.id.clone(),
                     decision: choice,
-                    remembered: false,
+                    remembered: matches!(saved, Some(Ok(()))),
                 };
                 out.emit(turn, decided).await?;
+                if let Some(Err(why)) = saved {
+                    let event = EventPayload::Error {
+                        message: format!("allowed once, but not saved: {why}"),
+                        category: ErrorCategory::Filesystem,
+                        recoverable: true,
+                    };
+                    out.emit(turn, event).await?;
+                }
                 if choice == ApprovalChoice::Deny {
                     return Ok(ToolOutcome::fail(
                         "Permission denied: the user declined this call",

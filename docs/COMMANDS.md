@@ -15,7 +15,8 @@ Runs the agent. With a prompt it does that task and prints the events. With no p
 | Option | What it does |
 |---|---|
 | `--model <MODEL>` | Model to use (env `FORGE_MODEL`). |
-| `--mode <plan\|work\|full\|sandbox>` | What forge may do without asking. `plan` read only; `work` (default) asks before changes; `full` edits files without asking; `sandbox` edits and runs commands without asking (disposable machine only; destructive actions still ask). |
+| `--mode <plan\|work\|auto>` | What forge may do without asking. `plan` read only; `work` (default) asks before changes; `auto` edits files and runs commands, and asks only before destructive commands and MCP tools (see [below](#what-auto-asks-about)). |
+| `--dangerously-skip-permissions` | Asks nothing, destructive commands included. Disposable machine only. Your own `deny` and `ask` rules still count. Cannot be combined with `--mode`. |
 | `--context-window <N>` | The model's window in tokens. Turns on pruning of old tool results at 75%, or at 400k tokens if that is less. Without it, the window comes from the cached models.dev list when the model is in it. |
 | `--max-turns <N>` | Most model replies in one run (default 30). |
 | `--max-tool-calls <N>` | Most tool calls in one run (default 100). |
@@ -74,14 +75,39 @@ Both are read from your home folder only, never from a project, when a session s
 { "bash": { "deny": ["git push --force", "sudo"], "ask": ["rm -rf", "git push"] } }
 ```
 
-- `deny` refuses the command in every mode. `ask` asks even in `sandbox` mode, which otherwise does not (`work` and
-  `full` ask about commands anyway, unless `unasked` is on); with nobody to answer, that is a no. Deny wins. Rules never allow anything.
+- `deny` refuses the command in every mode. `ask` asks even in `auto` and with
+  `--dangerously-skip-permissions`; with nobody to answer, that is a no. Deny wins. These rules never allow anything.
 - A rule is a program and words that must all be there, in any order: `git push --force` matches
   `git push origin main --force`. `*` matches any characters in a word. `-rf`, `-fr` and `-r -f` are the same, but
   `-f` and `--force` are not, so write both.
 - Each part of a compound command is checked, and `sudo`, `timeout`, `xargs`, `bash -c` and `$(...)` are looked into.
 - A file with a mistake in it stops forge from starting a session, so a typo cannot switch your rules off.
 - This stops accidents, not a determined program: a script or an encoded command hides from it. For that, add `confine`.
+
+`"allow"` holds what you answered "always" to in `work` mode (`a` in the line chat and `forge attach`, Ctrl+Y on the screen):
+
+```json
+{ "bash": { "allow": [{ "command": "cargo test", "folder": "/home/me/project" }] } }
+```
+
+- It is that exact command in that exact folder. `cargo test foo` or `cargo test && ls` asks again.
+- Forge writes these entries. To take one back, delete it; sessions that are running keep it until they end.
+- `deny` and `ask` rules, destructive commands and leaving confinement come first, so "always" is not offered there.
+- You allow the command, not what it runs: `cargo test` runs whatever the tests say at that moment.
+- A forge older than this feature refuses to start with a file that has `allow` in it.
+
+#### What `auto` asks about
+
+`work` asks about these every time too. The full list is in `src/security/destructive.rs`.
+
+- Deleting: every `rm`, `unlink`, `shred`, `truncate`, `find -delete`.
+- Git: `clean`, `reset --hard`, `restore`, `checkout --`, `branch -D`, `stash drop`, and `push` that forces or deletes.
+- `dd`, `mkfs`, `terraform destroy`, `kubectl delete`, `docker volume rm`, and SQL with `DROP`, `TRUNCATE` or `DELETE FROM`.
+- Any command that names `.forge-agent`, where your rules are.
+- MCP tools you have not marked read-only, because forge cannot see what they do.
+
+It reads the command's text, so it misses a delete inside `python -c` or a script, `> file` over an existing file, and
+PowerShell commands. It does not ask about `curl ... | sh`, which is risky but not on this list. `confine` limits all of these.
 
 `"confine"` in the same file makes the system limit every `bash` command (Linux, needs `bubblewrap`):
 
@@ -94,13 +120,13 @@ Both are read from your home folder only, never from a project, when a session s
 - `network` is off unless `true`. Credential folders in your home (`~/.ssh`, `~/.aws` and others) look empty.
 - `{}` turns it on with these defaults; leaving `confine` out turns it off. If it cannot work here, forge does not start.
 - When a command cannot work inside, the model can ask to run that one outside. The question then starts with
-  `OUTSIDE CONFINEMENT` and shows the model's reason. It is asked every time, in every mode, `sandbox` included, and
+  `OUTSIDE CONFINEMENT` and shows the model's reason. It is asked every time, in every mode, `--dangerously-skip-permissions` included, and
   with nobody there to answer it is refused. Your `deny` rules still apply. Look at what a script contains before you say
   yes to it: a confined command may have written it.
-- Commands still ask, unless you add `"unasked": true`: then confined commands run without a question in `work` and
-  `full` mode. This includes commands that change or delete workspace files, which `edit_file` would ask about, so commit
-  first, or use `forge undo`. Your `ask` rules, `rm -r`, `git clean` and `find -delete` still ask. It cannot be combined with `network`, and has
-  no effect when forge is started in your home folder. MCP servers are not confined. This is not the `sandbox` mode, which confines nothing.
+- Commands still ask, unless you add `"unasked": true`: then confined commands run without a question in `work`
+  mode. This includes commands that change or delete workspace files, which `edit_file` would ask about, so commit
+  first, or use `forge undo`. Your `ask` rules and destructive commands still ask. It cannot be combined with `network`, and has
+  no effect when forge is started in your home folder. MCP servers are not confined. This is separate from `--dangerously-skip-permissions`, which confines nothing.
 
 `~/.forge-agent/mcp.json`: a server gets only basic variables (`PATH`, `HOME`, `LANG` and the like), not your keys. To
 hand one on, name it: `"passEnv": ["GITHUB_TOKEN"]`. `"env": {"NAME": "value"}` sets one directly.
@@ -182,7 +208,8 @@ is read at start, so restart to apply. Only chords (a modifier or a function key
 | `interrupt` | Esc | Deny, close the diff, or interrupt; twice clears typing. |
 | `cancel` | F4 | Cancel the run (same as interrupt). |
 | `palette` | Ctrl+P | Open the command list. |
-| `mode` | Shift+Tab | Next permission mode: plan, work, full. |
+| `mode` | Shift+Tab | Next permission mode: plan, work, auto. |
+| `always_allow` | Ctrl+Y | Allow the asked command, now and from here on in this folder. Only where the question offers it. |
 | `newline` | Alt+Enter, Shift+Enter, Ctrl+J | A line break in the message instead of sending. |
 | `clear_input` | Ctrl+L | Clear what is typed. |
 | `paste` | Ctrl+V | Paste the clipboard; again, right after, opens a block as text. |

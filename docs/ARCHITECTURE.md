@@ -371,7 +371,7 @@ The first version does not need a perfect command parser, but permission logic m
 
 ### Without the OS sandbox
 
-Every `bash` command asks, in `WORK` and `FULL`. A "safe" build or test command runs arbitrary code from the repository, and that code can reach the network without any command that looks like an upload. Classification by command text is not a boundary on its own.
+Every `bash` command asks in `WORK`, unless the user always allows it. `AUTO` asks only about destructive ones, found by their text. A "safe" build or test command runs arbitrary code from the repository, and that code can reach the network without any command that looks like an upload. Classification by command text is not a boundary on its own.
 
 ---
 
@@ -383,9 +383,11 @@ Three modes:
 |---|---|
 | `PLAN` | Read, search, `load_skill`, `todo_write`. No repository changes and no shell side effects. |
 | `WORK` | Workspace reads and edits, and safe local build and test commands. Asks before external effects (`git push`, uploads, deploys). |
-| `FULL` | Broad autonomy inside the workspace. Hard-deny rules still apply. |
+| `AUTO` | Edits and commands without asking. Asks before destructive commands and MCP tools. |
 
-The `WORK` allowance for commands takes effect only when they are confined by the OS sandbox and the user has set `unasked` (§10, `notes/confinement.md`). As built, `WORK` also asks before each edit.
+`--dangerously-skip-permissions` is a fourth, `BYPASS`: it asks nothing, and no key or message to a running session enters it. The user's `deny` and `ask` rules apply in every mode.
+
+The `WORK` allowance for commands takes effect only when they are confined by the OS sandbox and the user has set `unasked` (§10, `notes/confinement.md`). As built, `WORK` also asks before each edit. The user can answer "always" to a command, which allows that exact text in that folder (`security::allow`).
 
 ```rust
 pub enum PermissionDecision {
@@ -571,7 +573,7 @@ Commands, as built (every option and key is in `COMMANDS.md`; `forge --help` is 
 ```bash
 forge                              # no prompt: the full-screen interface (--plain: a line chat)
 forge "explain this repository"    # one run
-forge --model <MODEL> --mode plan|work|full|sandbox
+forge --model <MODEL> --mode plan|work|auto
 forge --resume <session-id> "next message"
 forge --detach "fix the failing test"
 forge tui [--session <id>]         # the same screen, or watch one session
@@ -761,7 +763,7 @@ forge "inspect this repository and explain where authentication is implemented"
 
 ### Checkpoint 2: mutations, policy, output shaping
 
-`edit_file`, `write_file`, `bash` (asks every time), `PLAN`/`WORK`/`FULL`, approval flow, output shaping and artifacts, streaming.
+`edit_file`, `write_file`, `bash` (asks every time), `PLAN`/`WORK`/`AUTO`, approval flow, output shaping and artifacts, streaming.
 
 ```bash
 forge "find the failing test, fix the problem, and run the relevant tests"

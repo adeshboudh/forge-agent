@@ -155,8 +155,11 @@ Ctrl-C stops the current run; Ctrl-D leaves.
 |---|---|
 | `plan` | Read only |
 | `work` (default) | Ask before every change (confined commands can be [an exception](docs/COMMANDS.md)) |
-| `full` | Edit files without asking |
-| `sandbox` | Edit files and run commands without asking. Only for a disposable machine or container |
+| `auto` | Ask only before destructive commands (`rm`, force push, `DROP TABLE` and others) and MCP tools |
+
+`--dangerously-skip-permissions`, in place of `--mode`, asks nothing. Only for a disposable machine or container.
+
+In `work`, answer `a` (Ctrl+Y on the screen) to always allow that exact command in that folder.
 
 Other flags: `--model` (or `FORGE_MODEL`), `--max-turns`, `--max-tool-calls`, `--context-window`
 (prunes old tool results at 75% of the window, at most 400k tokens), `--detach`. `FORGE_BASE_URL` points forge at a
@@ -216,8 +219,9 @@ what real agents do instead, is in [`docs/notes/`](docs/notes/).
 
 ## Know before you run it
 
-- **There is no sandbox yet.** An approved command can do anything you can. Use `--mode sandbox`
-  only in a container or a throwaway machine.
+- **Commands are not confined unless you turn it on** ([`confine`](docs/COMMANDS.md), Linux). Without it, a command
+  that runs can do anything you can. `auto` finds destructive commands by their text, so it misses a delete
+  inside a script. Use `--dangerously-skip-permissions` only in a container or a throwaway machine.
 - `read_file` contents are sent to the model. Files that look like secrets by name (`.env`,
   `*.pem`, `*.key`, SSH keys and similar) are refused, but a secret inside any other file is not
   detected.

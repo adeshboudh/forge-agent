@@ -17,8 +17,8 @@ use tokio_util::sync::CancellationToken;
 
 #[test]
 fn the_decision_table() {
-    use PermissionMode::{Full, Plan, Sandbox, Work};
-    use ToolRisk::{Destructive, ExternalEffect, ReadOnly, WorkspaceWrite};
+    use PermissionMode::{Auto, Bypass, Plan, Work};
+    use ToolRisk::{Destructive, ExternalEffect, ReadOnly, RemoteEffect, WorkspaceWrite};
     let kind = |mode, risk| match decide(mode, risk) {
         PermissionDecision::Allow => "allow",
         PermissionDecision::Ask { .. } => "ask",
@@ -27,11 +27,12 @@ fn the_decision_table() {
     let table = [
         (ReadOnly, ["allow", "allow", "allow", "allow"]),
         (WorkspaceWrite, ["deny", "ask", "allow", "allow"]),
-        (ExternalEffect, ["deny", "ask", "ask", "allow"]),
-        (Destructive, ["deny", "deny", "ask", "ask"]),
+        (ExternalEffect, ["deny", "ask", "allow", "allow"]),
+        (RemoteEffect, ["deny", "ask", "ask", "allow"]),
+        (Destructive, ["deny", "ask", "ask", "allow"]),
     ];
     for (risk, expected) in table {
-        for (mode, want) in [Plan, Work, Full, Sandbox].into_iter().zip(expected) {
+        for (mode, want) in [Plan, Work, Auto, Bypass].into_iter().zip(expected) {
             assert_eq!(kind(mode, risk), want, "{mode:?} {risk:?}");
         }
     }
@@ -164,13 +165,13 @@ async fn a_refusal_stops_the_tool_and_the_model_is_told() {
 }
 
 #[tokio::test]
-async fn plan_denies_and_full_allows_without_asking() {
+async fn plan_denies_and_auto_allows_without_asking() {
     let plan = run(PermissionMode::Plan, Some(ApprovalChoice::Allow)).await;
     assert_eq!((plan.ran, plan.asked), (0, 0));
     assert!(result_text(&plan.log).contains("Permission denied"));
 
-    let full = run(PermissionMode::Full, Some(ApprovalChoice::Deny)).await;
-    assert_eq!((full.ran, full.asked), (1, 0));
+    let auto = run(PermissionMode::Auto, Some(ApprovalChoice::Deny)).await;
+    assert_eq!((auto.ran, auto.asked), (1, 0));
 }
 
 #[tokio::test]

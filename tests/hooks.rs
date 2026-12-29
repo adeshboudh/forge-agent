@@ -50,7 +50,7 @@ impl Place {
         let mut registry = ToolRegistry::default();
         registry.register(Arc::new(Bash)).unwrap();
         let mut config = RunConfig::new("fake", self.path("repo"));
-        config.mode = PermissionMode::Sandbox;
+        config.mode = PermissionMode::Bypass;
         config.hooks = self.load(&hooks.to_string()).unwrap();
         set(&mut config);
         let mut log = MemoryLog::default();

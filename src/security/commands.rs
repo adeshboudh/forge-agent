@@ -11,7 +11,8 @@
 //! `confine` limits what a command can reach whatever its text says.
 //!
 //! - **Rules only tighten.** `tighten` can turn allow into ask and either into
-//!   deny, never the reverse, so there is no `allow` list to get wrong.
+//!   deny, never the reverse. What the person always allows is not a rule: it
+//!   is an exact command, kept in `allow`.
 //! - The file itself, and what happens when it is broken: `settings`.
 //!
 //! Matching follows Claude Code's documented behaviour in two ways: a rule is
@@ -81,13 +82,7 @@ impl CommandRules {
             return decision;
         }
         let parts = simple_commands(command);
-        let hit = |rules: &[Rule]| {
-            rules
-                .iter()
-                .find(|rule| parts.iter().any(|part| rule.matches(part)))
-                .map(|rule| rule.text.clone())
-        };
-        if let Some(rule) = hit(&self.deny) {
+        if let Some(rule) = hit(&self.deny, &parts) {
             return PermissionDecision::Deny {
                 reason: format!(
                     "the user's rule \"{rule}\" forbids this command. Do not look for another \
@@ -95,13 +90,25 @@ impl CommandRules {
                 ),
             };
         }
-        if let Some(rule) = hit(&self.ask) {
+        if let Some(rule) = hit(&self.ask, &parts) {
             return PermissionDecision::Ask {
                 reason: format!("matches your rule \"{rule}\""),
             };
         }
         decision
     }
+
+    /// The first `ask` rule that matches one of these commands.
+    pub(super) fn asks_about(&self, parts: &[Vec<String>]) -> Option<&str> {
+        hit(&self.ask, parts)
+    }
+}
+
+fn hit<'a>(rules: &'a [Rule], parts: &[Vec<String>]) -> Option<&'a str> {
+    rules
+        .iter()
+        .find(|rule| parts.iter().any(|part| rule.matches(part)))
+        .map(|rule| rule.text.as_str())
 }
 
 impl Rule {
@@ -130,7 +137,7 @@ impl Rule {
 }
 
 /// `/usr/bin/rm` is `rm`.
-fn base(word: &str) -> &str {
+pub(super) fn base(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
@@ -183,7 +190,7 @@ fn glob(pattern: &str, text: &str) -> bool {
 }
 
 /// Every simple command in a script, as words with the quotes removed.
-fn simple_commands(script: &str) -> Vec<Vec<String>> {
+pub(super) fn simple_commands(script: &str) -> Vec<Vec<String>> {
     let mut found = Vec::new();
     split(script, 0, &mut found);
     found

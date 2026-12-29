@@ -31,6 +31,7 @@ pub enum Bind {
     Cancel,
     Palette,
     Mode,
+    Always,
     Newline,
     Clear,
     Paste,
@@ -84,8 +85,14 @@ const ALL: &[Info] = &[
     Info {
         bind: Bind::Mode,
         name: "mode",
-        what: "next permission mode: plan, work, full",
+        what: "next permission mode: plan, work, auto",
         defaults: &["Shift+Tab"],
+    },
+    Info {
+        bind: Bind::Always,
+        name: "always_allow",
+        what: "allow the asked command, now and from here on in this folder",
+        defaults: &["Ctrl+Y"],
     },
     Info {
         bind: Bind::Newline,

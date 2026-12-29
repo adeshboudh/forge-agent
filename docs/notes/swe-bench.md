@@ -37,7 +37,7 @@ Details, the internet leak that voided the first A/B, and caveats: `swe-bench-ab
   per task, inside that task's own Docker image (repo at `/testbed`, Python
   environment built), and gives it a prompt file: the issue text plus "don't
   edit existing tests; run the relevant tests".
-- **`forge --mode sandbox`**, up to 100 turns and 300 tool calls, 20 minutes per
+- **`forge --mode sandbox`** (now `--dangerously-skip-permissions`), up to 100 turns and 300 tool calls, 20 minutes per
   task. `sandbox` is a permission mode for disposable machines: edits and
   commands are allowed without asking, destructive actions still ask (which
   unattended means refused). Without it a run with nobody at a terminal cannot

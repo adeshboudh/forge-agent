@@ -50,7 +50,7 @@ kept in the workspace (`core.hooksPath`), and an unconfined one can then run it.
 | | Codex (`core/src/exec_policy.rs`) | Claude Code (`sandbox-setup`) | forge |
 |---|---|---|---|
 | Sandboxed command asks | no, with approval on request | yes; "auto-allow" is a separate choice | yes; `unasked` is a separate choice |
-| Still asks | commands it calls dangerous | commands matching an ask rule, some others | recursive deletes, the person's ask rules |
+| Still asks | commands it calls dangerous | commands matching an ask rule, some others | destructive commands (`security::destructive`), the person's ask rules |
 
 Separate from `confine`, because it gives something up. `work` asks before each edit, and `sed -i` is an edit. Whoever
 turns it on should have chosen that.

@@ -1,6 +1,6 @@
 //! Policy: nobody reads a secrets file through a tool, whatever the mode.
 //! The check is in the path layer, below the permission decision, so no mode
-//! (`full`, `sandbox`) and no approval can lift it. An agent that needs a value
+//! (`auto`, `bypass`) and no approval can lift it. An agent that needs a value
 //! in `.env` sets it with a command and checks it is there by its length.
 
 use std::sync::Arc;
@@ -21,8 +21,8 @@ async fn no_mode_lets_a_tool_read_a_secrets_file_but_a_template_is_fine() {
     for mode in [
         PermissionMode::Plan,
         PermissionMode::Work,
-        PermissionMode::Full,
-        PermissionMode::Sandbox,
+        PermissionMode::Auto,
+        PermissionMode::Bypass,
     ] {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".env"), "TOKEN=hunter2\n").unwrap();

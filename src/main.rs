@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use chat::{Accounts, Input};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use forge::agent::compaction::CompactionConfig;
 use forge::agent::events::StopReason;
 use forge::agent::instructions;
@@ -33,6 +33,7 @@ use forge::providers::openai_compatible::OpenAiCompatible;
 use forge::providers::selection::Selection;
 use forge::providers::switchboard::Switchboard;
 use forge::providers::vault::Vault;
+use forge::security::allow::Allowed;
 use forge::security::permissions::{Approver, PermissionMode};
 use forge::session::control::{self, Request};
 use forge::session::list::list;
@@ -77,8 +78,12 @@ struct Cli {
     #[arg(long)]
     model: Option<String>,
     /// What forge may do without asking.
-    #[arg(long, value_enum, default_value_t = Mode::Work)]
-    mode: Mode,
+    #[arg(long, value_name = MODES, value_parser = parse_mode, default_value = "work")]
+    mode: PermissionMode,
+    /// Ask nothing, destructive commands included. Only for a machine or
+    /// container you can throw away. Your own deny and ask rules still count.
+    #[arg(long, conflicts_with = "mode")]
+    dangerously_skip_permissions: bool,
     /// The model's context window in tokens. Turns on pruning of old tool
     /// results once 75% of it, or 400k tokens, is used. Without it, the window is taken from
     /// the cached model list (models.dev) when the model is in it; when it
@@ -125,8 +130,12 @@ enum Command {
         #[arg(long)]
         model: Option<String>,
         /// What forge may do without asking.
-        #[arg(long, value_enum, default_value_t = Mode::Work)]
-        mode: Mode,
+        #[arg(long, value_name = MODES, value_parser = parse_mode, default_value = "work")]
+        mode: PermissionMode,
+        /// Ask nothing, destructive commands included. Only for a machine or
+        /// container you can throw away. Your own deny and ask rules still count.
+        #[arg(long, conflicts_with = "mode")]
+        dangerously_skip_permissions: bool,
         /// The model's context window in tokens (see `forge --help`). Without
         /// it the window is read from the model list (models.dev), when listed.
         #[arg(long)]
@@ -267,17 +276,29 @@ struct Limits {
     time_limit: Option<u64>,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum Mode {
-    /// Read only.
-    Plan,
-    /// Ask before changes.
-    Work,
-    /// Edit files without asking.
-    Full,
-    /// Edit files and run commands without asking. Only for a disposable
-    /// machine or container; destructive actions still ask.
-    Sandbox,
+const MODES: &str = "plan|work|auto";
+const SKIP: &str = "--dangerously-skip-permissions";
+
+/// `plan` reads only, `work` asks before changes, `auto` asks before destroying
+/// something. The old names are errors, not aliases: `full` asked about every
+/// command and `auto` does not, so an alias would quietly drop a protection.
+fn parse_mode(name: &str) -> Result<PermissionMode, String> {
+    match PermissionMode::from_label(name) {
+        Some(PermissionMode::Bypass) => Err(format!("use {SKIP}")),
+        Some(mode) => Ok(mode),
+        None => Err(match name {
+            "full" => "`full` is gone. `auto` edits files and runs commands without asking, and \
+                       asks before destructive ones; `work` asks about each"
+                .into(),
+            "sandbox" => format!("`sandbox` is gone. In a disposable container, use {SKIP}"),
+            _ => format!("the modes are {MODES}"),
+        }),
+    }
+}
+
+/// The flag wins over the default of `--mode`; clap refuses both together.
+fn mode_of(mode: PermissionMode, skip: bool) -> PermissionMode {
+    if skip { PermissionMode::Bypass } else { mode }
 }
 
 /// A problem with how forge was invoked, as opposed to a failed run.
@@ -317,11 +338,13 @@ async fn main() -> ExitCode {
             session,
             model,
             mode,
+            dangerously_skip_permissions,
             context_window,
             limits,
         }) => {
             // The same options a detached run takes, minus the prompt.
-            let worker = worker_args(model, *mode, *context_window, *limits, None, None);
+            let mode = mode_of(*mode, *dangerously_skip_permissions);
+            let worker = worker_args(model, mode, *context_window, *limits, None, None);
             return tui(worker, prompt.clone(), session.clone()).await;
         }
         Some(Command::Attach { id }) => return attach(id).await,
@@ -354,7 +377,8 @@ async fn main() -> ExitCode {
     // screen does not take (the screen starts its own workers, and resumes by
     // watching a session, not by continuing it).
     if cli.prompt.is_none() && !cli.plain && cli.resume.is_none() && cli.worker.is_none() {
-        let worker = worker_args(&cli.model, cli.mode, cli.context_window, cli.limits, None, None);
+        let mode = mode_of(cli.mode, cli.dangerously_skip_permissions);
+        let worker = worker_args(&cli.model, mode, cli.context_window, cli.limits, None, None);
         return tui(worker, None, None).await;
     }
 
@@ -596,7 +620,7 @@ fn home_sessions() -> Result<PathBuf, String> {
 /// What the worker is run with: this command's own options, minus `--detach`.
 fn worker_args(
     model: &Option<String>,
-    mode: Mode,
+    mode: PermissionMode,
     context_window: Option<u64>,
     limits: Limits,
     resume: Option<&String>,
@@ -606,8 +630,10 @@ fn worker_args(
     if let Some(model) = model {
         args.extend(["--model".into(), model.clone()]);
     }
-    if let Some(name) = mode.to_possible_value() {
-        args.extend(["--mode".into(), name.get_name().to_owned()]);
+    if mode == PermissionMode::Bypass {
+        args.push(SKIP.into());
+    } else {
+        args.extend(["--mode".into(), mode.label().to_owned()]);
     }
     if let Some(window) = context_window {
         args.extend(["--context-window".into(), window.to_string()]);
@@ -634,7 +660,7 @@ async fn detach(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let id = cli.resume.clone().unwrap_or_else(new_session_id);
     let args = worker_args(
         &cli.model,
-        cli.mode,
+        mode_of(cli.mode, cli.dangerously_skip_permissions),
         cli.context_window,
         cli.limits,
         cli.resume.as_ref(),
@@ -1105,6 +1131,7 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     // Only a fallback: the board names the model once something is connected.
     let mut config = RunConfig::new(String::new(), workspace.clone());
     config.instructions = instructions;
+    config.allowed = Allowed::new(&home, &workspace, &limits.allow).map(Arc::new);
     config.command_rules = limits.commands;
     config.confine = confine.map(Arc::new);
     config.hooks = hooks;
@@ -1116,12 +1143,7 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     config.skill_manifest = skill_manifest;
     config.artifacts_dir = Some(sessions.join(&id).join("artifacts"));
     config.compaction = cli.context_window.map(CompactionConfig::new);
-    config.mode = match cli.mode {
-        Mode::Plan => PermissionMode::Plan,
-        Mode::Work => PermissionMode::Work,
-        Mode::Full => PermissionMode::Full,
-        Mode::Sandbox => PermissionMode::Sandbox,
-    };
+    config.mode = mode_of(cli.mode, cli.dangerously_skip_permissions);
     if let Some(n) = cli.limits.max_turns {
         config.max_turns = n;
     }

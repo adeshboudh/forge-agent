@@ -93,6 +93,7 @@ async fn show(
             tool,
             args,
             reason,
+            can_remember,
         } if !decided.contains(id) => {
             // Only a person at a terminal can consent. A script that attached
             // must not answer, and `Terminal` would answer no on its behalf.
@@ -110,11 +111,13 @@ async fn show(
                     tool: tool.clone(),
                     args: args.clone(),
                     reason: reason.clone(),
+                    can_remember: *can_remember,
                 })
                 .await;
             let answer = Request::Approve {
                 id: id.clone(),
-                allow: choice == ApprovalChoice::Allow,
+                allow: choice != ApprovalChoice::Deny,
+                always: choice == ApprovalChoice::AllowAlways,
             };
             send(sessions, session, &answer).await?;
             Ok(None)

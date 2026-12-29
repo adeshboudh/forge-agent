@@ -22,7 +22,7 @@
 //! has no say in it.
 //!
 //! `readOnly` is an optional list of tool names the *person* vouches only read:
-//! those register as `ReadOnly` instead of `ExternalEffect`, so they stop asking
+//! those register as `ReadOnly` instead of `RemoteEffect`, so they stop asking
 //! in work mode and run in plan mode. It only ever lowers a tool to read-only.
 //! The server's own `readOnlyHint` is never used (the spec calls annotations
 //! untrusted). Vouching is a claim about *effects*, not about *inputs*: a tool

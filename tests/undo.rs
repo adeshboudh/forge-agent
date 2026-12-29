@@ -76,7 +76,7 @@ impl Place {
         let mut registry = ToolRegistry::default();
         registry.register(Arc::new(Bash)).unwrap();
         let mut config = RunConfig::new("fake", self.repo());
-        config.mode = PermissionMode::Sandbox;
+        config.mode = PermissionMode::Bypass;
         let snapshots = Snapshots::new(&self.home(), &self.repo(), "s1").unwrap();
         config.snapshots = Some(Arc::new(snapshots));
         let turns = vec![

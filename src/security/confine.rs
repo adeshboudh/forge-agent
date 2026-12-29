@@ -4,7 +4,7 @@
 //! The permission layer decides *whether* a command runs, by reading its text.
 //! Text can hide what it does. This decides what the command can *reach*, and
 //! the kernel enforces it, whatever the text said. Not to be confused with
-//! `PermissionMode::Sandbox`, which confines nothing: it means "do not ask".
+//! `PermissionMode::Bypass`, which confines nothing: it means "do not ask".
 //!
 //! How: `bwrap` (bubblewrap) starts the command in its own mount, process and
 //! network namespaces, a private view of the machine. In that view
@@ -31,8 +31,7 @@
 //!   `./deploy.sh` runs whatever a confined command wrote there before.
 //! - `unasked` lets a command change workspace files that `edit_file` would
 //!   have asked about. `forge undo` takes that back, except for what
-//!   `.gitignore` names; `CAREFUL` catches the usual ways to delete a lot at
-//!   once.
+//!   `.gitignore` names; `destructive` catches the usual ways to delete.
 //! - Secrets *in the workspace* (`.env`) are visible, and so is a credential
 //!   in a place `HIDDEN` does not name.
 //! - A protected folder that does not exist yet can be created.
@@ -43,16 +42,14 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use super::commands::CommandRules;
-use super::permissions::PermissionDecision;
-
 /// `"confine": {}` in `permissions.json` turns it on with these defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfineSettings {
     #[serde(default)]
     pub network: bool,
-    /// Run confined commands without asking, in `work` and `full` mode.
+    /// Run confined commands without asking, in `work` mode. `auto` does not
+    /// ask about commands anyway.
     #[serde(default)]
     pub unasked: bool,
     /// More folders a command may change, such as `~/.cargo`.
@@ -84,27 +81,6 @@ const HIDDEN: [&str; 17] = [
 /// In the workspace, never written by a command. The same list as
 /// `paths::resolve_for_write`, which guards the file tools.
 const PROTECTED: [&str; 3] = [".git", ".forge-agent", ".agents/skills"];
-
-/// Asked about even when confined: the workspace is writable, and work that was
-/// never committed is gone for good. Codex also prompts for commands it calls
-/// dangerous inside its sandbox. This reads text, so it catches a habit, not an
-/// intent: `python -c` can delete as much.
-const CAREFUL: [&str; 7] = [
-    "rm -r",
-    "rm -R",
-    "rm --recursive",
-    "git clean",
-    "find -delete",
-    "find -exec rm",
-    "xargs rm",
-];
-
-fn careful() -> &'static CommandRules {
-    static RULES: std::sync::OnceLock<CommandRules> = std::sync::OnceLock::new();
-    RULES.get_or_init(|| {
-        CommandRules::new(&[], &CAREFUL.map(str::to_owned)).expect("the list above is valid")
-    })
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Confine {
@@ -180,10 +156,11 @@ impl Confine {
         Ok(confine)
     }
 
-    /// Whether `command` may run confined without a question.
-    pub fn runs_unasked(&self, command: &str) -> bool {
+    /// Whether confined commands may run without a question. Destructive ones
+    /// are not asked about here: the workspace is writable, and work that was
+    /// never committed is gone for good, so the dispatcher asks about those.
+    pub fn unasked(&self) -> bool {
         self.unasked
-            && careful().tighten(PermissionDecision::Allow, command) == PermissionDecision::Allow
     }
 
     pub fn program(&self) -> &Path {
