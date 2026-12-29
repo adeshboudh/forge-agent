@@ -10,15 +10,28 @@
 //! character, the paste's number, another private-use character, with the
 //! pasted text in a side list. That keeps `draft` a string everywhere else in
 //! the TUI (the `/` commands, Esc Esc, tests). The proper shape is a list of
-//! segments (`Text` or `Paste`) with a cursor inside it; this box has no
-//! cursor movement yet (typing and Backspace work at the end only), so the
-//! marker is enough. The two characters are stripped from anything typed or
-//! pasted, so text cannot forge a label.
+//! segments (`Text` or `Paste`). The marker survives a cursor because every
+//! step goes through `before` and `after`, which treat a whole label as one
+//! character, so the cursor is never inside one. The two characters are
+//! stripped from anything typed or pasted, so text cannot forge a label.
+//!
+//! The cursor is a byte offset into the text, always on a character boundary
+//! (a Rust `str` is UTF-8 and panics if cut inside one; a Python `str` index
+//! cannot go wrong that way). A selection is that plus where it began.
+//!
+//! NAIVE: one step is one `char`, so an emoji built from several (a flag, a
+//! family) takes several presses. Editors step by grapheme cluster, which
+//! needs the `unicode-segmentation` tables.
 
+use std::cell::Cell;
+use std::ops::Range;
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::watch::inline_spans;
+use super::watch::{BLUE, inline_spans};
 
 const OPEN: char = '\u{E000}';
 const CLOSE: char = '\u{E001}';
@@ -32,6 +45,42 @@ const CHIP_CHARS: usize = 200;
 pub struct Draft {
     text: String,
     pastes: Vec<String>,
+    /// Where typing goes: a byte offset into `text`, never inside a label.
+    cursor: usize,
+    /// The other end of the selection, when something is selected.
+    anchor: Option<usize>,
+    /// The column Up and Down aim for, so passing a short line keeps it.
+    goal: Option<usize>,
+    /// Where the text was last drawn, and the first row shown. Written while
+    /// drawing (which only has `&self`, hence `Cell`), read by the mouse and
+    /// by Up and Down, which need to know how the text was wrapped.
+    area: Cell<Rect>,
+    scroll: Cell<usize>,
+}
+
+/// One drawn character: whether it belongs to a label, the offset it stands
+/// for (a label's characters all stand for its start), and its cells.
+struct Glyph {
+    c: char,
+    chip: bool,
+    at: usize,
+    width: usize,
+}
+
+/// One drawn row, and the offset the cursor has at its end.
+#[derive(Default)]
+struct Row {
+    glyphs: Vec<Glyph>,
+    end: usize,
+    /// It ends because the box is full, not at a line break. Its end is then
+    /// the start of the next row.
+    wrapped: bool,
+}
+
+impl Row {
+    fn width(&self) -> usize {
+        self.glyphs.iter().map(|g| g.width).sum()
+    }
 }
 
 fn clean(c: char) -> bool {
@@ -49,36 +98,230 @@ impl Draft {
         self.text.is_empty()
     }
 
-    /// Replace everything (a command completing itself, or clearing).
+    /// Replace everything (a command completing itself, or clearing). The
+    /// cursor goes to the end.
     pub fn set(&mut self, text: String) {
         self.text = text.chars().filter(|c| clean(*c)).collect();
         self.pastes.clear();
+        self.place(self.text.len(), false);
     }
 
     pub fn clear(&mut self) {
-        self.text.clear();
-        self.pastes.clear();
+        self.set(String::new());
     }
 
+    /// Type one character: at the cursor, or over the selection.
     pub fn push(&mut self, c: char) {
         if clean(c) {
-            self.text.push(c);
+            self.insert(c.encode_utf8(&mut [0; 4]));
         }
     }
 
     pub fn newline(&mut self) {
-        self.text.push('\n');
+        self.insert("\n");
     }
 
-    /// Remove the last character, or the whole label if that is what ends it.
+    /// Backspace: remove the selection, or the character before the cursor
+    /// (the whole label, if that is what is there).
     pub fn pop(&mut self) {
-        if self.text.ends_with(CLOSE) {
-            if let Some(at) = self.text.rfind(OPEN) {
-                self.text.truncate(at);
-            }
-            return;
+        let range = self
+            .selection()
+            .unwrap_or_else(|| self.before(self.cursor)..self.cursor);
+        self.remove(range);
+    }
+
+    /// Delete: the selection, or what is after the cursor.
+    pub fn delete(&mut self) {
+        let range = self
+            .selection()
+            .unwrap_or_else(|| self.cursor..self.after(self.cursor));
+        self.remove(range);
+    }
+
+    fn remove(&mut self, range: Range<usize>) {
+        let start = range.start;
+        self.text.replace_range(range, "");
+        self.place(start, false);
+    }
+
+    /// Put `text` at the cursor, over the selection if there is one.
+    fn insert(&mut self, text: &str) {
+        if let Some(range) = self.selection() {
+            self.remove(range);
         }
-        self.text.pop();
+        self.text.insert_str(self.cursor, text);
+        self.place(self.cursor + text.len(), false);
+    }
+
+    /// Move the cursor. `select` keeps the other end where it was.
+    fn place(&mut self, at: usize, select: bool) {
+        self.anchor = if select {
+            Some(self.anchor.unwrap_or(self.cursor))
+        } else {
+            None
+        };
+        self.cursor = at;
+        self.goal = None;
+    }
+
+    /// What is selected, in order. A selection of nothing is none.
+    fn selection(&self) -> Option<Range<usize>> {
+        let anchor = self.anchor.filter(|a| *a != self.cursor)?;
+        Some(anchor.min(self.cursor)..anchor.max(self.cursor))
+    }
+
+    /// The selected text as it would be sent, for copying.
+    pub fn selected(&self) -> Option<String> {
+        self.selection().map(|range| self.expand(&self.text[range]))
+    }
+
+    pub fn deselect(&mut self) {
+        self.anchor = None;
+    }
+
+    /// The offset one step left of `at`. A label is one step.
+    fn before(&self, at: usize) -> usize {
+        let left = &self.text[..at];
+        if left.ends_with(CLOSE) {
+            return left.rfind(OPEN).unwrap_or(0);
+        }
+        at - left.chars().next_back().map_or(0, char::len_utf8)
+    }
+
+    /// The offset one step right of `at`.
+    fn after(&self, at: usize) -> usize {
+        let right = &self.text[at..];
+        if right.starts_with(OPEN) {
+            return right
+                .find(CLOSE)
+                .map_or(self.text.len(), |n| at + n + CLOSE.len_utf8());
+        }
+        at + right.chars().next().map_or(0, char::len_utf8)
+    }
+
+    /// Whether the step starting at `at` is part of a word. A label is a word
+    /// of its own, which `word_left` and `word_right` see to.
+    fn in_word(&self, at: usize) -> bool {
+        self.text[at..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    }
+
+    fn is_label(&self, at: usize) -> bool {
+        self.text[at..].starts_with(OPEN)
+    }
+
+    /// The start of the word at or before the cursor.
+    fn word_left(&self) -> usize {
+        let mut at = self.cursor;
+        while at > 0 {
+            let step = self.before(at);
+            if self.is_label(step) {
+                return step;
+            }
+            at = step;
+            if self.in_word(step) {
+                break;
+            }
+        }
+        while at > 0 && self.in_word(self.before(at)) {
+            at = self.before(at);
+        }
+        at
+    }
+
+    /// The end of the word at or after the cursor.
+    fn word_right(&self) -> usize {
+        let mut at = self.cursor;
+        while at < self.text.len() && !self.in_word(at) {
+            let label = self.is_label(at);
+            at = self.after(at);
+            if label {
+                return at;
+            }
+        }
+        while self.in_word(at) {
+            at = self.after(at);
+        }
+        at
+    }
+
+    /// Up or Down by one row as drawn, or `None` past the first or last.
+    fn vertical(&self, up: bool) -> Option<(usize, usize)> {
+        let rows = self.rows(self.width());
+        let (row, column) = self.find(&rows);
+        let goal = self.goal.unwrap_or(column);
+        let mut row = row;
+        loop {
+            row = if up { row.checked_sub(1)? } else { row + 1 };
+            let at = offset_in(rows.get(row)?, goal);
+            // A label wider than the box covers several rows with one offset:
+            // keep going until the cursor would really move.
+            if (up && at < self.cursor) || (!up && at > self.cursor) {
+                return Some((at, goal));
+            }
+        }
+    }
+
+    /// The cursor keys: arrows, Home and End, with Ctrl for words and Shift to
+    /// select. False when the key is not one of them or has nothing to do
+    /// here, so the screen may use it (Up for history, Home to scroll).
+    pub fn on_move(&mut self, key: &KeyEvent) -> bool {
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.text.is_empty() || key.modifiers.contains(KeyModifiers::ALT) {
+            return false;
+        }
+        // Without Shift, Left and Right on a selection go to its edge.
+        let edge = self.selection().filter(|_| !shift);
+        let to = match (key.code, ctrl) {
+            (KeyCode::Left, false) => {
+                edge.map_or_else(|| self.before(self.cursor), |range| range.start)
+            }
+            (KeyCode::Right, false) => {
+                edge.map_or_else(|| self.after(self.cursor), |range| range.end)
+            }
+            (KeyCode::Left, true) => self.word_left(),
+            (KeyCode::Right, true) => self.word_right(),
+            (KeyCode::Home, false) => self.text[..self.cursor].rfind('\n').map_or(0, |n| n + 1),
+            (KeyCode::End, false) => self.text[self.cursor..]
+                .find('\n')
+                .map_or(self.text.len(), |n| self.cursor + n),
+            (KeyCode::Up | KeyCode::Down, false) => {
+                let up = key.code == KeyCode::Up;
+                match self.vertical(up) {
+                    Some((at, goal)) => {
+                        self.place(at, shift);
+                        self.goal = Some(goal);
+                        return true;
+                    }
+                    // Nowhere further to select but the rest of the row.
+                    None if shift && up => 0,
+                    None if shift => self.text.len(),
+                    None => return false,
+                }
+            }
+            _ => return false,
+        };
+        self.place(to, shift);
+        true
+    }
+
+    /// The mouse, at a screen cell: put the cursor there, or with `select`
+    /// drag the selection to it. False when a press is not on the text.
+    pub fn on_mouse(&mut self, column: u16, row: u16, select: bool) -> bool {
+        let area = self.area.get();
+        if area.is_empty() || (!select && !area.contains((column, row).into())) {
+            return false;
+        }
+        let rows = self.rows(self.width());
+        // A drag may leave the box: past an edge is the edge.
+        let line = row.clamp(area.y, area.bottom() - 1) - area.y;
+        let line = (self.scroll.get() + line as usize).min(rows.len() - 1);
+        let at = offset_in(&rows[line], column.saturating_sub(area.x) as usize);
+        self.place(at, select);
+        true
     }
 
     /// Add pasted text (already cleaned by `render::paste_text`).
@@ -88,30 +331,27 @@ impl Draft {
     /// read and edited. (Ctrl+V twice.)
     pub fn paste(&mut self, text: &str) {
         let text: String = text.chars().filter(|c| clean(*c)).collect();
-        if self.open_last(&text) {
+        if self.selection().is_none() && self.open_last(&text) {
             return;
         }
         let lines = text.split('\n').count();
         if lines > CHIP_LINES || text.chars().count() > CHIP_CHARS {
             self.pastes.push(text);
-            self.text
-                .push_str(&format!("{OPEN}{}{CLOSE}", self.pastes.len()));
+            self.insert(&format!("{OPEN}{}{CLOSE}", self.pastes.len()));
         } else {
-            self.text.push_str(&text);
+            self.insert(&text);
         }
     }
 
-    /// If the draft ends with a block holding exactly `text`, turn it into
+    /// If a block holding exactly `text` ends at the cursor, turn it into
     /// plain text. Its slot in the list is emptied, not removed, so the other
     /// labels keep their numbers.
     fn open_last(&mut self, text: &str) -> bool {
-        if !self.text.ends_with(CLOSE) {
+        let at = self.before(self.cursor);
+        if !self.is_label(at) {
             return false;
         }
-        let Some(at) = self.text.rfind(OPEN) else {
-            return false;
-        };
-        let number = &self.text[at + OPEN.len_utf8()..self.text.len() - CLOSE.len_utf8()];
+        let number = &self.text[at + OPEN.len_utf8()..self.cursor - CLOSE.len_utf8()];
         let Ok(n) = number.parse::<usize>() else {
             return false;
         };
@@ -119,15 +359,19 @@ impl Draft {
             return false;
         }
         self.pastes[n - 1].clear();
-        self.text.truncate(at);
-        self.text.push_str(text);
+        self.remove(at..self.cursor);
+        self.insert(text);
         true
     }
 
     /// The message to send: every label replaced by what was pasted.
     pub fn expanded(&self) -> String {
-        let mut out = String::with_capacity(self.text.len());
-        for piece in self.pieces() {
+        self.expand(&self.text)
+    }
+
+    fn expand(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        for (_, piece) in pieces(text) {
             match piece {
                 Piece::Text(t) => out.push_str(t),
                 Piece::Paste(n) => out.push_str(self.pastes.get(n - 1).map_or("", |p| p.as_str())),
@@ -140,29 +384,6 @@ impl Draft {
     pub fn size(&self) -> (usize, usize) {
         let all = self.expanded();
         (all.chars().count(), all.split('\n').count())
-    }
-
-    fn pieces(&self) -> Vec<Piece<'_>> {
-        let mut out = Vec::new();
-        let mut rest = self.text.as_str();
-        while let Some(open) = rest.find(OPEN) {
-            if open > 0 {
-                out.push(Piece::Text(&rest[..open]));
-            }
-            let after = &rest[open + OPEN.len_utf8()..];
-            let Some(close) = after.find(CLOSE) else {
-                rest = "";
-                break;
-            };
-            if let Ok(n) = after[..close].parse::<usize>() {
-                out.push(Piece::Paste(n));
-            }
-            rest = &after[close + CLOSE.len_utf8()..];
-        }
-        if !rest.is_empty() {
-            out.push(Piece::Text(rest));
-        }
-        out
     }
 
     /// `[Pasted text #1 +42 lines]`. The count is the lines added after the
@@ -179,41 +400,94 @@ impl Draft {
         }
     }
 
-    /// The cells to draw: each character, and whether it belongs to a label.
-    /// A line break ends a row.
-    fn cells(&self) -> Vec<(char, bool)> {
+    /// The characters to draw.
+    fn glyphs(&self) -> Vec<Glyph> {
         let mut out = Vec::new();
-        for piece in self.pieces() {
+        for (start, piece) in pieces(&self.text) {
             match piece {
-                Piece::Text(t) => out.extend(t.chars().map(|c| (c, false))),
-                Piece::Paste(n) => out.extend(self.label(n).chars().map(|c| (c, true))),
+                Piece::Text(t) => out.extend(t.char_indices().map(|(i, c)| Glyph {
+                    c,
+                    chip: false,
+                    at: start + i,
+                    width: cells(c),
+                })),
+                Piece::Paste(n) => out.extend(self.label(n).chars().map(|c| Glyph {
+                    c,
+                    chip: true,
+                    at: start,
+                    width: cells(c),
+                })),
             }
         }
         out
     }
 
-    /// The rows the draft takes at `width`, with a cell for the cursor at the
-    /// end. NAIVE: wrapped at the column, not at a word.
-    fn rows(&self, width: usize) -> Vec<Vec<(char, bool)>> {
+    /// The rows the draft takes at `width`, with room for the cursor where it
+    /// stands. NAIVE: wrapped at the column, not at a word.
+    fn rows(&self, width: usize) -> Vec<Row> {
         let width = width.max(1);
-        let mut rows: Vec<Vec<(char, bool)>> = vec![Vec::new()];
-        for (c, chip) in self.cells() {
-            if c == '\n' {
-                rows.push(Vec::new());
-            } else {
-                if rows.last().is_some_and(|r| r.len() >= width) {
-                    rows.push(Vec::new());
+        let mut rows = Vec::new();
+        let mut row = Row::default();
+        // A cursor at the end of a full row has no cell left there, so it gets
+        // a row of its own.
+        let close = |mut row: Row, end: usize, rows: &mut Vec<Row>| {
+            let full = row.width() >= width;
+            row.end = end;
+            rows.push(row);
+            if full && self.cursor == end {
+                rows.push(Row {
+                    end,
+                    ..Row::default()
+                });
+            }
+        };
+        for glyph in self.glyphs() {
+            if glyph.c == '\n' {
+                close(std::mem::take(&mut row), glyph.at, &mut rows);
+                continue;
+            }
+            if !row.glyphs.is_empty() && row.width() + glyph.width > width {
+                row.end = glyph.at;
+                row.wrapped = true;
+                rows.push(std::mem::take(&mut row));
+            }
+            row.glyphs.push(glyph);
+        }
+        close(row, self.text.len(), &mut rows);
+        rows
+    }
+
+    /// The row and column of the cursor.
+    fn find(&self, rows: &[Row]) -> (usize, usize) {
+        for (i, row) in rows.iter().enumerate() {
+            let mut column = 0;
+            for glyph in &row.glyphs {
+                if glyph.at == self.cursor {
+                    return (i, column);
                 }
-                if let Some(last) = rows.last_mut() {
-                    last.push((c, chip));
-                }
+                column += glyph.width;
             }
         }
-        // The cursor needs a cell of its own.
-        if rows.last().is_some_and(|r| r.len() >= width) {
-            rows.push(Vec::new());
+        // On no character: at the end of a row. The last such, because a full
+        // row is followed by the one made for the cursor.
+        let i = rows
+            .iter()
+            .rposition(|row| !row.wrapped && row.end == self.cursor)
+            .unwrap_or(rows.len() - 1);
+        (i, rows[i].width())
+    }
+
+    /// The width the text was last wrapped at; not drawn yet, no wrapping.
+    fn width(&self) -> usize {
+        match self.area.get().width {
+            0 => usize::MAX,
+            width => width as usize,
         }
-        rows
+    }
+
+    /// Where `lines` was drawn, without the prompt.
+    pub fn drawn_in(&self, area: Rect) {
+        self.area.set(area);
     }
 
     /// How many rows to give the box: what is typed, between 1 and `max`.
@@ -221,9 +495,11 @@ impl Draft {
         self.rows(width).len().clamp(1, max.max(1))
     }
 
-    /// The last `max` rows, styled: plain text through the same flag and code
-    /// colouring as everywhere, labels as a chip, and the block cursor on the
-    /// end. `first` goes before the first row (the prompt), as long as it is.
+    /// At most `max` rows, styled: plain text through the same flag and code
+    /// colouring as everywhere, labels as a chip, the selection reversed, and
+    /// the block cursor. The rows shown move only as far as they must to keep
+    /// the cursor in view. `first` goes before the first row (the prompt), as
+    /// long as it is.
     pub fn lines(
         &self,
         width: usize,
@@ -232,48 +508,131 @@ impl Draft {
         first: Span<'static>,
     ) -> Vec<Line<'static>> {
         let rows = self.rows(width);
-        let skip = rows.len().saturating_sub(max.max(1));
-        let last = rows.len() - 1;
+        let max = max.max(1);
+        let (cursor_row, cursor_column) = self.find(&rows);
+        let skip = self
+            .scroll
+            .get()
+            .clamp((cursor_row + 1).saturating_sub(max), cursor_row)
+            .min(rows.len().saturating_sub(max));
+        self.scroll.set(skip);
         let chip = Style::new()
             .fg(Color::Rgb(0x14, 0x11, 0x0f))
             .bg(Color::Rgb(0x7f, 0xb0, 0xd6))
             .add_modifier(Modifier::BOLD);
+        let cursor = Style::new()
+            .fg(Color::Rgb(0x14, 0x11, 0x0f))
+            .bg(Color::Rgb(0xe8, 0xe0, 0xd4));
+        let selected = self.selection().unwrap_or(0..0);
         let mut in_code = false;
         let mut out = Vec::new();
-        for (i, row) in rows.iter().enumerate().skip(skip) {
-            let mut spans = Vec::new();
-            // The prompt marks the first row shown, which is the last rows'
-            // first one when the start has scrolled out of the box.
-            if i == skip {
-                spans.push(first.clone());
-            } else {
-                spans.push(Span::styled(" ".repeat(first.width()), base));
+        for (i, row) in rows.iter().enumerate().take(skip + max) {
+            // Before the window too: a backtick up there opens code here.
+            let mut styles = row_styles(row, &mut in_code, base, chip);
+            if i < skip {
+                continue;
             }
-            let mut start = 0;
-            while start < row.len() {
-                let chipped = row[start].1;
-                let end = row[start..]
-                    .iter()
-                    .position(|(_, k)| *k != chipped)
-                    .map_or(row.len(), |n| start + n);
-                let piece: String = row[start..end].iter().map(|(c, _)| *c).collect();
-                if chipped {
-                    spans.push(Span::styled(piece, chip));
-                } else {
-                    spans.extend(inline_spans(&piece, &mut in_code, base).0);
+            // The prompt marks the first row shown, which is not the first
+            // row when the start has scrolled out of the box.
+            let mut spans = vec![if i == skip {
+                first.clone()
+            } else {
+                Span::styled(" ".repeat(first.width()), base)
+            }];
+            let mut column = 0;
+            for (glyph, style) in row.glyphs.iter().zip(&mut styles) {
+                if selected.contains(&glyph.at) {
+                    *style = style.add_modifier(Modifier::REVERSED);
                 }
+                if i == cursor_row && column == cursor_column {
+                    *style = cursor;
+                }
+                column += glyph.width;
+            }
+            // Neighbours that look the same become one span.
+            let mut start = 0;
+            for run in styles.chunk_by(|a, b| a == b) {
+                let end = start + run.len();
+                let piece: String = row.glyphs[start..end].iter().map(|g| g.c).collect();
+                spans.push(Span::styled(piece, run[0]));
                 start = end;
             }
-            if i == last {
-                spans.push(Span::styled(
-                    " ",
-                    Style::new().bg(Color::Rgb(0xe8, 0xe0, 0xd4)),
-                ));
+            if i == cursor_row && cursor_column >= column {
+                spans.push(Span::styled(" ", cursor));
             }
             out.push(Line::from(spans));
         }
         out
     }
+}
+
+/// The style of each character of a row, before the cursor and the selection.
+/// Backticks are kept, unlike in the transcript: what is being edited must
+/// show every character the cursor can stand on.
+fn row_styles(row: &Row, in_code: &mut bool, base: Style, chip: Style) -> Vec<Style> {
+    let mut styles = Vec::with_capacity(row.glyphs.len());
+    for run in row
+        .glyphs
+        .chunk_by(|a, b| (a.chip, a.c == '`') == (b.chip, b.c == '`'))
+    {
+        if run[0].chip {
+            styles.extend(run.iter().map(|_| chip));
+        } else if run[0].c == '`' {
+            styles.extend(run.iter().map(|_| base.fg(BLUE)));
+            *in_code ^= run.len() % 2 == 1;
+        } else {
+            let piece: String = run.iter().map(|g| g.c).collect();
+            for span in inline_spans(&piece, in_code, base).0 {
+                styles.extend(span.content.chars().map(|_| span.style));
+            }
+        }
+    }
+    styles
+}
+
+/// The offset nearest to `column` in a row: the character there, or the end.
+fn offset_in(row: &Row, column: usize) -> usize {
+    let mut right = 0;
+    for glyph in &row.glyphs {
+        right += glyph.width;
+        if column < right {
+            return glyph.at;
+        }
+    }
+    match row.glyphs.last() {
+        // The end of a wrapped row is the start of the next, which would put
+        // the cursor on the wrong row.
+        Some(last) if row.wrapped => last.at,
+        _ => row.end,
+    }
+}
+
+/// How many cells a character takes (a CJK one takes two).
+fn cells(c: char) -> usize {
+    Span::raw(c.encode_utf8(&mut [0; 4]).to_owned()).width()
+}
+
+/// The text split at its labels, each piece with the offset it starts at.
+fn pieces(text: &str) -> Vec<(usize, Piece<'_>)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(open) = text[at..].find(OPEN).map(|n| at + n) {
+        if open > at {
+            out.push((at, Piece::Text(&text[at..open])));
+        }
+        let number = open + OPEN.len_utf8();
+        let Some(close) = text[number..].find(CLOSE).map(|n| number + n) else {
+            return out;
+        };
+        if let Ok(n) = text[number..close].parse::<usize>() {
+            out.push((open, Piece::Paste(n)));
+        }
+        at = close + CLOSE.len_utf8();
+    }
+    if at < text.len() {
+        out.push((at, Piece::Text(&text[at..])));
+    }
+    out
 }
 
 enum Piece<'a> {
@@ -431,5 +790,184 @@ mod tests {
         d.push('b');
         let rows = text_of(&d.lines(20, 8, Style::new(), Span::raw("› ")));
         assert_eq!(rows, ["› a", "  b "]);
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn with(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, mods)
+    }
+
+    fn draft(text: &str) -> Draft {
+        let mut d = Draft::default();
+        d.set(text.into());
+        d
+    }
+
+    #[test]
+    fn arrows_move_the_cursor_and_typing_goes_where_it_stands() {
+        let mut d = draft("hllo wörld");
+        assert!(d.on_move(&key(KeyCode::Home)));
+        d.on_move(&key(KeyCode::Right));
+        d.push('e');
+        assert_eq!(d, "hello wörld");
+        // A letter of two bytes is one step, in both directions.
+        d.on_move(&key(KeyCode::End));
+        for _ in 0..3 {
+            d.on_move(&key(KeyCode::Left));
+        }
+        d.pop();
+        assert_eq!(d, "hello wrld");
+        d.delete();
+        assert_eq!(d, "hello wld");
+        // The ends are walls, not a reason to do something else.
+        d.on_move(&key(KeyCode::Home));
+        assert!(d.on_move(&key(KeyCode::Left)));
+        d.pop();
+        assert_eq!(d, "hello wld");
+        // An empty box leaves every key to the screen.
+        assert!(!draft("").on_move(&key(KeyCode::Home)));
+    }
+
+    #[test]
+    fn ctrl_arrows_go_by_word() {
+        let mut d = draft("cargo test --all");
+        let left = with(KeyCode::Left, KeyModifiers::CONTROL);
+        d.on_move(&left);
+        d.push('X');
+        assert_eq!(d, "cargo test --Xall");
+        d.on_move(&left);
+        d.on_move(&left);
+        d.push('Y');
+        assert_eq!(d, "cargo Ytest --Xall");
+        d.on_move(&with(KeyCode::Right, KeyModifiers::CONTROL));
+        d.push('Z');
+        assert_eq!(d, "cargo YtestZ --Xall");
+    }
+
+    #[test]
+    fn shift_selects_and_typing_pasting_or_deleting_replaces_what_is_selected() {
+        let word = with(KeyCode::Left, KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+        let mut d = draft("run the tests");
+        d.on_move(&word);
+        assert_eq!(d.selected().as_deref(), Some("tests"));
+        d.push('x');
+        assert_eq!(d, "run the x");
+        d.on_move(&with(KeyCode::Left, KeyModifiers::SHIFT));
+        d.paste("build");
+        assert_eq!(d, "run the build");
+        d.on_move(&word);
+        d.on_move(&word);
+        d.pop();
+        assert_eq!(d, "run ");
+        d.on_move(&with(KeyCode::Home, KeyModifiers::SHIFT));
+        d.delete();
+        assert!(d.is_empty());
+        // Without Shift an arrow drops the selection and goes to its edge.
+        let mut d = draft("one two");
+        d.on_move(&word);
+        d.on_move(&key(KeyCode::Left));
+        assert_eq!(d.selected(), None);
+        d.push('+');
+        assert_eq!(d, "one +two");
+    }
+
+    #[test]
+    fn a_label_is_one_step_and_one_selection_and_copies_as_what_was_pasted() {
+        let six = "1\n2\n3\n4\n5\n6";
+        let mut d = draft("a");
+        d.paste(six);
+        d.push('b');
+        d.on_move(&key(KeyCode::Left));
+        d.on_move(&with(KeyCode::Left, KeyModifiers::SHIFT));
+        assert_eq!(d.selected().as_deref(), Some(six));
+        d.on_move(&key(KeyCode::Left));
+        d.push('-');
+        assert_eq!(d.expanded(), format!("a-{six}b"));
+        d.delete();
+        assert_eq!(d, "a-b", "Delete takes it whole");
+    }
+
+    #[test]
+    fn up_and_down_keep_the_column_and_give_up_at_the_first_and_last_row() {
+        let mut d = draft("long line\nab\nanother one");
+        for _ in 0..4 {
+            d.on_move(&key(KeyCode::Left));
+        }
+        // Column 7, through a two-letter line, and back to column 7.
+        assert!(d.on_move(&key(KeyCode::Up)));
+        assert!(d.on_move(&key(KeyCode::Up)));
+        d.push('|');
+        assert_eq!(d, "long li|ne\nab\nanother one");
+        assert!(!d.on_move(&key(KeyCode::Up)), "history's turn");
+        // With Shift there is always something to select.
+        assert!(d.on_move(&with(KeyCode::Up, KeyModifiers::SHIFT)));
+        assert_eq!(d.selected().as_deref(), Some("long li|"));
+    }
+
+    #[test]
+    fn wrapped_rows_and_a_label_wider_than_the_box_do_not_trap_the_cursor() {
+        let mut d = draft("x");
+        d.paste("1\n2\n3\n4\n5\n6");
+        d.push('y');
+        d.drawn_in(Rect::new(0, 0, 6, 8));
+        d.on_move(&key(KeyCode::Home));
+        let mut presses = 0;
+        while d.on_move(&key(KeyCode::Down)) {
+            presses += 1;
+            assert!(presses < 10, "stuck");
+        }
+        d.on_move(&key(KeyCode::Up));
+        d.push('!');
+        assert!(d.expanded().starts_with('x') && d.expanded().contains('!'));
+        assert!(d.raw().contains("\u{E000}1\u{E001}"), "the label is whole");
+    }
+
+    #[test]
+    fn the_box_scrolls_to_the_cursor_and_the_cursor_is_drawn_where_it_stands() {
+        let mut d = draft("a\nb\nc\nd");
+        let show = |d: &Draft| text_of(&d.lines(10, 2, Style::new(), Span::raw("")));
+        assert_eq!(show(&d), ["c", "d "]);
+        d.on_move(&key(KeyCode::Up));
+        assert_eq!(show(&d), ["c ", "d"], "in view already, so nothing moves");
+        d.on_move(&key(KeyCode::Up));
+        assert_eq!(show(&d), ["b ", "c"]);
+        // On a letter, the letter is shown in the cursor's colours.
+        d.on_move(&key(KeyCode::Left));
+        let line = &d.lines(10, 2, Style::new(), Span::raw(""))[0];
+        let on = line.spans.iter().find(|s| s.style.bg.is_some()).unwrap();
+        assert_eq!(on.content, "b");
+    }
+
+    #[test]
+    fn a_cursor_at_the_end_of_a_full_row_is_still_visible() {
+        let mut d = draft("abcd\nx");
+        d.on_move(&key(KeyCode::Up));
+        d.on_move(&key(KeyCode::End));
+        let rows = text_of(&d.lines(4, 8, Style::new(), Span::raw("")));
+        assert_eq!(rows, ["abcd", " ", "x"]);
+    }
+
+    #[test]
+    fn a_backtick_being_edited_is_shown() {
+        let d = draft("run `ls` now");
+        let rows = text_of(&d.lines(40, 8, Style::new(), Span::raw("")));
+        assert_eq!(rows, ["run `ls` now "]);
+    }
+
+    #[test]
+    fn the_mouse_places_the_cursor_and_drags_a_selection() {
+        let mut d = draft("hello\n世界 ok");
+        d.drawn_in(Rect::new(2, 5, 20, 2));
+        assert!(!d.on_mouse(2, 4, false), "above the text");
+        assert!(d.on_mouse(3, 5, false));
+        assert!(d.on_mouse(6, 5, true));
+        assert_eq!(d.selected().as_deref(), Some("ell"));
+        // A wide character covers two cells, and a drag past the edge stops.
+        assert!(d.on_mouse(5, 6, false));
+        assert!(d.on_mouse(90, 90, true));
+        assert_eq!(d.selected().as_deref(), Some("界 ok"));
     }
 }

@@ -73,6 +73,7 @@ impl TypedTool for Bash {
         })
     }
 
+    /// What a command is until the dispatcher has judged its text.
     fn risk(&self) -> ToolRisk {
         ToolRisk::ExternalEffect
     }

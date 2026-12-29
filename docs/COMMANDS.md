@@ -15,7 +15,7 @@ Runs the agent. With a prompt it does that task and prints the events. With no p
 | Option | What it does |
 |---|---|
 | `--model <MODEL>` | Model to use (env `FORGE_MODEL`). |
-| `--mode <plan\|work\|auto>` | What forge may do without asking. `plan` read only; `work` (default) asks before changes; `auto` edits files and runs commands, and asks only before destructive commands and MCP tools (see [below](#what-auto-asks-about)). |
+| `--mode <plan\|work\|auto>` | What forge may do without asking. `plan` read only; `work` (default) asks before changes; `auto` edits files and runs commands, and asks before what cannot be undone, what leaves this machine, and MCP tools (see [below](#what-auto-asks-about)). |
 | `--dangerously-skip-permissions` | Asks nothing, destructive commands included. Disposable machine only. Your own `deny` and `ask` rules still count. Cannot be combined with `--mode`. |
 | `--context-window <N>` | The model's window in tokens. Turns on pruning of old tool results at 75%, or at 400k tokens if that is less. Without it, the window comes from the cached models.dev list when the model is in it. |
 | `--max-turns <N>` | Most model replies in one run (default 30). |
@@ -98,16 +98,20 @@ Both are read from your home folder only, never from a project, when a session s
 
 #### What `auto` asks about
 
-`work` asks about these every time too. The full list is in `src/security/destructive.rs`.
+`work` asks about these every time too. The full lists are in `src/security/command.rs` and `src/security/destructive.rs`.
 
 - Deleting: every `rm`, `unlink`, `shred`, `truncate`, `find -delete`.
 - Git: `clean`, `reset --hard`, `restore`, `checkout --`, `branch -D`, `stash drop`, and `push` that forces or deletes.
 - `dd`, `mkfs`, `terraform destroy`, `kubectl delete`, `docker volume rm`, and SQL with `DROP`, `TRUNCATE` or `DELETE FROM`.
 - Any command that names `.forge-agent`, where your rules are.
+- Administrator rights (`sudo`), stopping programs (`kill`), and `chmod -R`.
+- What leaves this machine: `git push`, a publish or deploy, an upload with `curl`, `ssh`, and `gh` commands that change something.
+- A command that names a secrets file such as `.env`, or writes to `.git`, `.forge-agent` or `.agents/skills`.
+- What cannot be read: an unclosed quote, `$TOOL --flag`, `curl ... | sh`.
 - MCP tools you have not marked read-only, because forge cannot see what they do. For browsers and desktop apps, see below.
 
-It reads the command's text, so it misses a delete inside `python -c` or a script, `> file` over an existing file, and
-PowerShell commands. It does not ask about `curl ... | sh`, which is risky but not on this list. `confine` limits all of these.
+It reads the command's text, so it misses a delete inside `python -c` or a script, and `> file` over an existing file.
+`confine` limits both. For the ones that are not destructive you can answer "always".
 
 `"confine"` in the same file makes the system limit every `bash` command (Linux, needs `bubblewrap`):
 
@@ -241,9 +245,12 @@ is read at start, so restart to apply. Only chords (a modifier or a function key
 | Key | What it does |
 |---|---|
 | Enter | Send; with a question open, allow. |
-| Up / Down | Earlier / later message in the input history. Down again picks the sub-agents button. |
-| PgUp / PgDn / Home / End | Scroll the transcript (with a diff open, PgUp/PgDn scroll the diff). |
-| Backspace and printable keys | Edit the message. |
+| Left / Right, Home / End | Move the cursor by a letter, or to the start or end of the line. |
+| Ctrl+Left / Ctrl+Right | Move the cursor by a word. |
+| Up / Down | Move the cursor between rows. On the first or last row: earlier / later message in the input history. Down again picks the sub-agents button. |
+| Shift with any of these, or a mouse drag | Select. Typing, pasting, Backspace or Delete replaces what is selected. A drag copies it on release; Ctrl+C copies it too (and only then goes back to meaning quit). |
+| PgUp / PgDn | Scroll the transcript (with a diff open, the diff). Home / End do too while the box is empty. |
+| Backspace, Delete and printable keys | Edit the message at the cursor. A pasted block counts as one letter. |
 | `//` | Start a message with a slash. |
 
 ### 3.4 Keys inside each screen

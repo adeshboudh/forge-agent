@@ -1,4 +1,5 @@
 pub mod allow;
+pub mod command;
 pub mod commands;
 pub mod confine;
 pub mod destructive;

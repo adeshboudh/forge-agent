@@ -79,6 +79,7 @@ replaced by writing beside them and renaming.
   exclude names matching `*KEY*`, `*SECRET*`, `*TOKEN*`, and runs commands inside an OS sandbox.
 
 We take the process group and spill file from pi and the name filter from Codex, with a 120 s default
-timeout. We have no sandbox, so approval is the only control. Removing variables is not enough on its
+timeout. We have no sandbox, so approval is the only control (in `auto` mode, asked only for
+what the command's text shows to be dangerous: `ARCHITECTURE.md` §10). Removing variables is not enough on its
 own: a child can read `/proc/<parent>/environ`, so `forge` marks itself non-dumpable.
 

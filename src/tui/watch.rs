@@ -821,6 +821,10 @@ impl Watch {
         self.draft.raw()
     }
 
+    pub(super) fn draft_mut(&mut self) -> &mut Draft {
+        &mut self.draft
+    }
+
     /// The command popup completes into the input, and clears it after a run.
     pub fn set_draft(&mut self, text: String) {
         self.draft.set(text);
@@ -1065,6 +1069,11 @@ impl Watch {
                 self.draft.pop();
                 Action::None
             }
+            KeyCode::Delete => {
+                self.edited();
+                self.draft.delete();
+                Action::None
+            }
             KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => {
                 self.edited();
                 self.draft.push(c);
@@ -1083,9 +1092,14 @@ impl Watch {
                 };
                 Action::None
             }
-            // Up and Down are for the box, as in a shell: history, and then
-            // the button under it. The transcript scrolls with the page keys,
-            // Home and End, and the wheel.
+            // The box has the cursor keys first. What it does not use (an empty
+            // box, or Up on its first row) falls through to the arms below.
+            // `on_move` changes the draft from inside a guard: Rust allows it
+            // because the `match` looks at `key`, not at `self`.
+            _ if self.draft.on_move(&key) => Action::None,
+            // Up and Down are then history, as in a shell, and then the button
+            // under the box. The transcript scrolls with the page keys, the
+            // wheel, and Home and End while the box is empty.
             KeyCode::Up if self.asking.is_empty() => {
                 self.history_back();
                 Action::None
@@ -2522,7 +2536,7 @@ fn mode_about(label: &str) -> &'static str {
     match label {
         "plan" => "reads only, changes nothing",
         "work" => "asks, unless you allowed it",
-        "auto" => "asks only before destructive actions",
+        "auto" => "asks before what cannot be undone",
         "bypass" => "asks nothing",
         _ => "",
     }
@@ -2563,6 +2577,15 @@ fn mode_line_with(label: &str, about: bool) -> Line<'static> {
     Line::from(spans)
 }
 
+/// The input box's text, right of its two-cell prompt.
+pub(super) fn text_area(inner: Rect) -> Rect {
+    Rect {
+        x: inner.x + 2,
+        width: inner.width.saturating_sub(2),
+        ..inner
+    }
+}
+
 fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch, tick: u64) {
     // The raised surface of the mock (#1c1815): the box is a filled block, not
     // only an outline.
@@ -2594,6 +2617,7 @@ fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch, tick: u64) {
             .spans
             .push(Span::styled(format!(" {hint}"), Style::new().fg(FAINT)));
     }
+    watch.draft.drawn_in(text_area(inner));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 

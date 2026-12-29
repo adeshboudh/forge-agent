@@ -12,6 +12,7 @@ use super::tool::{Invocation, ToolContext, ToolOutcome, ToolRisk, truncate};
 use crate::mcp::screen::Verdict;
 use crate::providers::provider::ModelToolCall;
 use crate::security::allow::Allowed;
+use crate::security::command;
 use crate::security::commands::CommandRules;
 use crate::security::confine::Confine;
 use crate::security::destructive;
@@ -64,9 +65,19 @@ pub fn check(
     if let Some(command) = invocation.command() {
         // `bash` has one risk for everything from `ls` to `mkfs`. The text says
         // more, so the mode decides again with what it says.
-        let destroys = destructive::reason(command);
-        if let Some(why) = &destroys {
-            risk = ToolRisk::Destructive;
+        // Two readers, and either can raise the risk: `command` knows what
+        // programs do, `destructive` is the short list that also holds every
+        // `rm`. A miss in one is often a hit in the other.
+        let judged = command::judge(command);
+        let why = destructive::reason(command).or(judged.why.map(str::to_owned));
+        let destroys =
+            judged.risk == ToolRisk::Destructive || destructive::reason(command).is_some();
+        if let Some(why) = &why {
+            risk = if destroys {
+                ToolRisk::Destructive
+            } else {
+                judged.risk
+            };
             decision = decide(mode, risk);
             if let PermissionDecision::Ask { reason } = &mut decision {
                 reason.clone_from(why);
@@ -74,15 +85,16 @@ pub fn check(
         }
         // Only a question can become a yes here, so `plan` still refuses. The
         // person's own rules come after, and can make it a question again.
-        if destroys.is_none() && matches!(decision, PermissionDecision::Ask { .. }) {
+        if !destroys && matches!(decision, PermissionDecision::Ask { .. }) {
             if allowed.is_some_and(|a| a.permits(command)) {
                 decision = PermissionDecision::Allow;
             } else if let Some(confine) = confine {
                 decision = if confine.unasked() {
                     PermissionDecision::Allow
                 } else {
+                    let confined = "confined to what your settings allow";
                     PermissionDecision::Ask {
-                        reason: "confined to what your settings allow".into(),
+                        reason: why.map_or(confined.into(), |why| format!("{why}; {confined}")),
                     }
                 };
             }
@@ -101,7 +113,7 @@ pub fn check(
         // Only for a question the mode alone asked. The others are there to be
         // asked every time.
         if allowed.is_some()
-            && destroys.is_none()
+            && !destroys
             && !unconfined
             && matches!(decision, PermissionDecision::Ask { .. })
             && decision == by_mode

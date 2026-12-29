@@ -155,7 +155,7 @@ Ctrl-C stops the current run; Ctrl-D leaves.
 |---|---|
 | `plan` | Read only |
 | `work` (default) | Ask before every change (confined commands can be [an exception](docs/COMMANDS.md)) |
-| `auto` | Ask only before destructive commands (`rm`, force push, `DROP TABLE` and others) and MCP tools |
+| `auto` | Edit files and run commands. Asks before what cannot be undone (`rm`, `git reset --hard`), what leaves your machine (`git push`, a publish) and MCP tools. It judges a command by its text, so it catches accidents, not a hostile script: use `plan` for code you do not trust |
 
 `--dangerously-skip-permissions`, in place of `--mode`, asks nothing. Only for a disposable machine or container.
 

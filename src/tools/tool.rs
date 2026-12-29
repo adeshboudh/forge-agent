@@ -29,7 +29,8 @@ pub enum ToolRisk {
     /// Runs on this machine and can reach anything from it. A command's text can
     /// still be read, which is how `Destructive` ones are found.
     ExternalEffect,
-    /// Runs somewhere else (an MCP server): nothing here can tell what it does.
+    /// Runs or sends something somewhere else, or nothing here can tell what it
+    /// does: an MCP server, `git push`, `curl ... | sh`.
     RemoteEffect,
     Destructive,
 }
