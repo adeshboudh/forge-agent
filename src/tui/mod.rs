@@ -3250,13 +3250,31 @@ mod tests {
         (root, app)
     }
 
+    /// Types `/undo`. Again if the session looks taken: a test that starts a
+    /// program copies, for a moment, every open file of this process, the lock
+    /// that was just given back included.
+    fn ask_undo(app: &mut App) {
+        for _ in 0..100 {
+            type_str(app, "/undo");
+            app.on_key(press(KeyCode::Enter), SCREEN);
+            let shown = render(app);
+            // The list first: an old notice stays on the screen behind it.
+            if app.overlay.is_some()
+                || (!shown.contains("is running") && !shown.contains("in use"))
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the session stayed taken: {}", render(app));
+    }
+
     #[test]
     fn undo_shows_the_list_and_only_y_does_it() {
         let rt = runtime();
         let (root, mut app) = changed_by_a_run(&rt);
         let read = |name: &str| std::fs::read_to_string(root.path().join("repo").join(name)).ok();
-        type_str(&mut app, "/undo");
-        app.on_key(press(KeyCode::Enter), SCREEN);
+        ask_undo(&mut app);
         let shown = render(&app);
         assert!(shown.contains("put back 1, delete 1"), "{shown}");
         assert!(shown.contains("put back keep") && shown.contains("delete   new"), "{shown}");
@@ -3267,8 +3285,7 @@ mod tests {
         app.on_key(press(KeyCode::Esc), SCREEN);
         assert!(app.overlay.is_none() && read("new").is_some());
 
-        type_str(&mut app, "/undo");
-        app.on_key(press(KeyCode::Enter), SCREEN);
+        ask_undo(&mut app);
         app.on_key(press(KeyCode::Char('y')), SCREEN);
         assert_eq!(read("keep").as_deref(), Some("mine"));
         assert!(read("new").is_none());
@@ -3276,8 +3293,7 @@ mod tests {
         assert!(render(&app).contains("undone: 1 put back, 1 deleted"), "{}", render(&app));
 
         // Closing it gave the session's lock back, and there is no more to undo.
-        type_str(&mut app, "/undo");
-        app.on_key(press(KeyCode::Enter), SCREEN);
+        ask_undo(&mut app);
         assert!(app.overlay.is_none());
         assert!(render(&app).contains("nothing to undo"), "{}", render(&app));
     }
@@ -3287,8 +3303,7 @@ mod tests {
         let rt = runtime();
         let (root, mut app) = changed_by_a_run(&rt);
         let keep = root.path().join("repo/keep");
-        type_str(&mut app, "/undo");
-        app.on_key(press(KeyCode::Enter), SCREEN);
+        ask_undo(&mut app);
         std::fs::write(&keep, "written meanwhile").unwrap();
         app.on_key(press(KeyCode::Char('y')), SCREEN);
         assert_eq!(std::fs::read_to_string(&keep).unwrap(), "written meanwhile");
@@ -3300,7 +3315,15 @@ mod tests {
         let rt = runtime();
         let (root, mut app) = changed_by_a_run(&rt);
         let sessions = root.path().join("home/.forge-agent/sessions");
-        let _worker = forge::session::store::JsonlSession::open(&sessions, "s1").unwrap();
+        let _worker = (0..100)
+            .find_map(|_| {
+                let log = forge::session::store::JsonlSession::open(&sessions, "s1").ok();
+                if log.is_none() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                log
+            })
+            .expect("the session is free");
         type_str(&mut app, "/undo");
         app.on_key(press(KeyCode::Enter), SCREEN);
         assert!(app.overlay.is_none());
