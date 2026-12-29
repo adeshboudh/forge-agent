@@ -27,6 +27,7 @@ fn approval() -> EventPayload {
         tool: "bash".into(),
         args: json!({}),
         reason: "writes".into(),
+        can_remember: false,
     }
 }
 

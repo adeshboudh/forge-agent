@@ -148,6 +148,8 @@ struct Question {
     /// For a file edit: the path and (added, removed). The diff itself is in
     /// `Changes`, drawn in the side panel, so the dialog only summarises it.
     change: Option<(String, usize, usize)>,
+    /// "Always" may be answered.
+    can_remember: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -158,6 +160,7 @@ pub enum Action {
     Answer {
         id: String,
         allow: bool,
+        always: bool,
     },
     /// Send this to the running session. The draft stays until `said`, so a
     /// refused send is not lost.
@@ -570,6 +573,7 @@ impl Watch {
                 tool,
                 args,
                 reason,
+                can_remember,
             } => {
                 self.asked += 1;
                 let change = self.changes.pending(id).map(|(path, hunk)| {
@@ -583,9 +587,17 @@ impl Watch {
                     body: wrap_all(&preview(args), DIALOG_TEXT),
                     shown: Instant::now(),
                     change,
+                    can_remember: *can_remember,
                 });
             }
-            EventPayload::ApprovalDecision { id, decision, .. } => {
+            EventPayload::ApprovalDecision {
+                id,
+                decision,
+                remembered,
+            } => {
+                if *remembered {
+                    self.push(Tone::Note, "always allowed in this folder from now on");
+                }
                 self.asking.retain(|q| &q.id != id);
                 if *decision == ApprovalChoice::Allow
                     && let Some(&i) = self.call_rows.get(id)
@@ -959,12 +971,32 @@ impl Watch {
                     Action::Answer {
                         id: question.id.clone(),
                         allow: false,
+                        always: false,
                     }
                 } else if self.diff_open {
                     self.diff_open = false;
                     Action::None
                 } else if self.live() {
                     Action::Cancel
+                } else {
+                    Action::None
+                }
+            }
+            // Not a plain letter: letters are the reason for a denial, so typing
+            // can never allow anything. Held to what Enter is held to: read in
+            // full, and not in the instant after it opened. With something typed
+            // it does nothing, since that text means to refuse.
+            _ if self.keys.is(Bind::Always, &key) => {
+                if self.draft.is_empty()
+                    && self.asking.first().is_some_and(|q| q.can_remember)
+                    && self.fits(screen)
+                    && self.can_allow_now()
+                {
+                    Action::Answer {
+                        id: self.asking[0].id.clone(),
+                        allow: true,
+                        always: true,
+                    }
                 } else {
                     Action::None
                 }
@@ -1009,6 +1041,7 @@ impl Watch {
                     Action::Answer {
                         id: self.asking[0].id.clone(),
                         allow: true,
+                        always: false,
                     }
                 } else {
                     Action::None
@@ -2459,15 +2492,15 @@ fn input_height(watch: &Watch, width: u16) -> u16 {
 
 /// Each mode has its own colour, so the state of the permission layer can be
 /// read from across the room: plan (looks only) is blue, work (asks first) is
-/// the brand amber, full (edits without asking) is red, because it is the one
-/// to notice, and sandbox (asks nothing) is violet. An unknown label gets the
-/// dim ink.
+/// the brand amber, auto (asks only before destroying something) is violet, and
+/// bypass (asks nothing) is red, because it is the one to notice. An unknown
+/// label, `full` in an old log say, gets the dim ink.
 pub(super) fn mode_color(label: &str) -> Color {
     match label {
         "plan" => BLUE,
         "work" => AMBER,
-        "full" => RED,
-        "sandbox" => Color::Rgb(0xb4, 0x8e, 0xd9),
+        "auto" => Color::Rgb(0xb4, 0x8e, 0xd9),
+        "bypass" => RED,
         _ => DIM,
     }
 }
@@ -2476,8 +2509,8 @@ fn mode_about(label: &str) -> &'static str {
     match label {
         "plan" => "reads only, changes nothing",
         "work" => "asks, unless you allowed it",
-        "full" => "edits files without asking",
-        "sandbox" => "edits and runs commands without asking",
+        "auto" => "asks only before destructive actions",
+        "bypass" => "asks nothing",
         _ => "",
     }
 }
@@ -2486,7 +2519,7 @@ fn mode_about(label: &str) -> &'static str {
 /// row does not change width (and the bar does not move) when the mode does.
 const ABOUT_WIDTH: usize = 38;
 
-/// The row under the input box: `▌ full  edits files without asking`, drawn at
+/// The row under the input box: `▌ plan  reads only, changes nothing`, drawn at
 /// the right end. The key that changes it is in `/keybindings`, not here.
 pub(super) fn mode_line(label: &str) -> Line<'static> {
     mode_line_with(label, true)
@@ -2676,6 +2709,11 @@ fn dialog_lines(screen: Size, watch: &Watch, question: &Question) -> Vec<Line<'s
     if fits {
         choices.push(Span::styled(" Enter ", key.fg(GREEN)));
         choices.push(Span::raw(" allow   "));
+        if question.can_remember {
+            let chord = watch.keys.label(Bind::Always);
+            choices.push(Span::styled(format!(" {chord} "), key.fg(GREEN)));
+            choices.push(Span::raw(" always here   "));
+        }
     }
     choices.push(Span::styled(" Esc ", key.fg(RED)));
     choices.push(Span::raw(" deny   "));
@@ -2791,6 +2829,7 @@ mod tests {
             tool: "bash".into(),
             args,
             reason: "can run anything".into(),
+            can_remember: false,
         });
     }
 
@@ -2834,16 +2873,54 @@ mod tests {
             w.on_key(press(KeyCode::Enter), BIG),
             Action::Answer {
                 id: "c1".into(),
-                allow: true
+                allow: true,
+                always: false
             }
         );
         assert_eq!(
             w.on_key(press(KeyCode::Esc), BIG),
             Action::Answer {
                 id: "c1".into(),
-                allow: false
+                allow: false,
+                always: false
             }
         );
+    }
+
+    #[test]
+    fn always_has_its_own_key_and_only_where_it_is_offered() {
+        let always = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        let ask = |can_remember| {
+            let mut w = watch();
+            w.apply(&EventPayload::ApprovalRequired {
+                id: "c1".into(),
+                tool: "bash".into(),
+                args: json!({"command": "make"}),
+                reason: "r".into(),
+                can_remember,
+            });
+            w
+        };
+        let mut w = ask(true);
+        assert_eq!(w.on_key(always, BIG), Action::None, "not in the first instant");
+        aged(&mut w);
+        assert!(screen(&w, 100, 30).contains("Ctrl+Y  always here"));
+        assert_eq!(
+            w.on_key(always, BIG),
+            Action::Answer {
+                id: "c1".into(),
+                allow: true,
+                always: true
+            }
+        );
+        // What is typed is a reason to refuse, so it cannot also be a yes.
+        w.on_key(press(KeyCode::Char('n')), BIG);
+        assert_eq!(w.on_key(always, BIG), Action::None);
+
+        let mut w = ask(false);
+        aged(&mut w);
+        assert!(!screen(&w, 100, 30).contains("always"));
+        assert_eq!(w.on_key(always, BIG), Action::None);
     }
 
     #[test]
@@ -2856,7 +2933,8 @@ mod tests {
             w.on_key(press(KeyCode::Esc), BIG),
             Action::Answer {
                 id: "c1".into(),
-                allow: false
+                allow: false,
+                always: false
             }
         );
     }
@@ -2881,7 +2959,8 @@ mod tests {
             w.on_key(press(KeyCode::Esc), BIG),
             Action::Answer {
                 id: "c1".into(),
-                allow: false
+                allow: false,
+                always: false
             }
         );
         let shown = screen(&w, 100, 30);
@@ -3007,6 +3086,7 @@ mod tests {
                     tool: "bash".into(),
                     args: json!({}),
                     reason: "r".into(),
+                    can_remember: false,
                 },
                 1,
             ),
@@ -3981,8 +4061,9 @@ mod tests {
         for (label, want) in [
             ("plan", BLUE),
             ("work", AMBER),
-            ("full", RED),
-            ("sandbox", Color::Rgb(0xb4, 0x8e, 0xd9)),
+            ("auto", Color::Rgb(0xb4, 0x8e, 0xd9)),
+            ("bypass", RED),
+            ("full", DIM),
         ] {
             w.mode = Some(label.into());
             let (row, _, colour, _) = colour_of(&w, &format!("▌ {label}"));
@@ -3991,7 +4072,7 @@ mod tests {
         }
         // Below the box, not above or beside it.
         let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
-        w.mode = Some("full".into());
+        w.mode = Some("auto".into());
         terminal
             .draw(|f| {
                 draw(
@@ -4010,7 +4091,7 @@ mod tests {
             .unwrap();
         let buffer = terminal.backend().buffer();
         let line = |y: u16| -> String { (0..120u16).map(|x| buffer[(x, y)].symbol()).collect() };
-        let mode = (0..24u16).find(|&y| line(y).contains("▌ full")).unwrap();
+        let mode = (0..24u16).find(|&y| line(y).contains("▌ auto")).unwrap();
         assert!(
             line(mode - 1).contains('└'),
             "the box's bottom edge is right above: {}",
@@ -4029,19 +4110,19 @@ mod tests {
         let shift_tab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
         assert!(matches!(
             w.on_key(shift_tab, size),
-            Action::SetMode { mode } if mode == "full"
+            Action::SetMode { mode } if mode == "auto"
         ));
         // A session whose log names no mode is read as work.
         w.mode = None;
         assert!(matches!(
             w.on_key(shift_tab, size),
-            Action::SetMode { mode } if mode == "full"
+            Action::SetMode { mode } if mode == "auto"
         ));
-        // Sandbox goes nowhere.
-        w.mode = Some("sandbox".into());
+        // Bypass goes nowhere.
+        w.mode = Some("bypass".into());
         assert!(matches!(
             w.on_key(shift_tab, size),
-            Action::SetMode { mode } if mode == "sandbox"
+            Action::SetMode { mode } if mode == "bypass"
         ));
         // The log's word is final: the sidebar shows it, and a note says so.
         w.apply(&EventPayload::ModeChange {

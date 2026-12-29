@@ -86,6 +86,7 @@ async fn a_remote_tool_goes_through_the_same_boundary_as_bash() {
         PermissionMode::Work,
         &CommandRules::default(),
         None,
+        None,
         &call("mcp__sh__echo", json!("hi")),
     );
     assert!(refused.is_err());
@@ -94,6 +95,7 @@ async fn a_remote_tool_goes_through_the_same_boundary_as_bash() {
         &registry,
         PermissionMode::Work,
         &CommandRules::default(),
+        None,
         None,
         &call("mcp__sh__echo", json!({"q": 5})),
     );
@@ -106,27 +108,30 @@ async fn a_remote_tool_goes_through_the_same_boundary_as_bash() {
             PermissionMode::Work,
             &CommandRules::default(),
             None,
+            None,
             &call("mcp__sh__nope", json!({}))
         )
         .is_err()
     );
 
-    // 3. A valid call is ExternalEffect: Work mode asks, Plan mode refuses.
+    // 3. A valid call is RemoteEffect: Work mode asks, Plan mode refuses.
     let checked = check(
         &registry,
         PermissionMode::Work,
         &CommandRules::default(),
         None,
+        None,
         &call("mcp__sh__echo", json!({"q": "ping"})),
     )
     .ok()
     .unwrap();
-    assert_eq!(checked.risk(), ToolRisk::ExternalEffect);
+    assert_eq!(checked.risk(), ToolRisk::RemoteEffect);
     assert!(matches!(checked.decision, PermissionDecision::Ask { .. }));
     let plan = check(
         &registry,
         PermissionMode::Plan,
         &CommandRules::default(),
+        None,
         None,
         &call("mcp__sh__echo", json!({"q": "ping"})),
     )
@@ -184,8 +189,9 @@ async fn a_tool_outside_the_allowlist_is_not_registered_so_it_cannot_be_called()
     let registry = ToolRegistry::default();
     let refused = check(
         &registry,
-        PermissionMode::Full,
+        PermissionMode::Auto,
         &CommandRules::default(),
+        None,
         None,
         &call("mcp__sh__echo", json!({})),
     );
@@ -258,6 +264,7 @@ async fn a_tool_the_person_calls_read_only_stops_asking_but_only_that_one() {
             mode,
             &CommandRules::default(),
             None,
+            None,
             &call("mcp__sh__echo", args.clone()),
         )
         .ok()
@@ -271,8 +278,8 @@ async fn a_tool_the_person_calls_read_only_stops_asking_but_only_that_one() {
 }
 
 #[tokio::test]
-async fn without_readonly_in_the_file_a_tool_stays_external_effect() {
-    // The default stays ExternalEffect: asking in work mode, refused in plan mode.
+async fn without_readonly_in_the_file_a_tool_stays_remote_effect() {
+    // The default stays RemoteEffect: asking in work and auto mode, refused in plan mode.
     let home = home_with_server();
     let started = servers::start(&config::load(home.path()).servers).await;
     let mut registry = ToolRegistry::default();
@@ -284,10 +291,11 @@ async fn without_readonly_in_the_file_a_tool_stays_external_effect() {
         PermissionMode::Plan,
         &CommandRules::default(),
         None,
+        None,
         &call("mcp__sh__echo", json!({"q": "x"})),
     )
     .ok()
     .unwrap();
-    assert_eq!(checked.risk(), ToolRisk::ExternalEffect);
+    assert_eq!(checked.risk(), ToolRisk::RemoteEffect);
     assert!(matches!(checked.decision, PermissionDecision::Deny { .. }));
 }

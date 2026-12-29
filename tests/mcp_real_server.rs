@@ -31,7 +31,7 @@ fn ctx() -> ToolContext {
         max_output_bytes: 4000,
         call_id: "smoke".into(),
         artifacts_dir: None,
-        mode: PermissionMode::Full,
+        mode: PermissionMode::Auto,
         write_lock: None,
         confine: None,
     }
@@ -107,8 +107,9 @@ async fn a_real_server_lists_validates_and_runs_a_tool() {
         let name = name.as_str();
         let checked = check(
             &registry,
-            PermissionMode::Full,
+            PermissionMode::Auto,
             &CommandRules::default(),
+            None,
             None,
             &call(name, args),
         )

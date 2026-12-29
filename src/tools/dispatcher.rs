@@ -10,8 +10,10 @@
 use super::registry::ToolRegistry;
 use super::tool::{Invocation, ToolContext, ToolOutcome, ToolRisk, truncate};
 use crate::providers::provider::ModelToolCall;
+use crate::security::allow::Allowed;
 use crate::security::commands::CommandRules;
 use crate::security::confine::Confine;
+use crate::security::destructive;
 use crate::security::permissions::{PermissionDecision, PermissionMode, decide};
 
 /// Room above the limit for a tool's own notice and continuation hint.
@@ -22,15 +24,19 @@ pub struct Checked {
     invocation: Box<dyn Invocation>,
     risk: ToolRisk,
     unconfined: bool,
+    /// Set when "always" may be offered: the command it would be for.
+    can_remember: Option<String>,
     pub decision: PermissionDecision,
 }
 
-/// `confine`: set when the person has commands confined.
+/// `confine`: set when the person has commands confined. `allowed`: what they
+/// always allow here; `None` means "always" is not offered.
 pub fn check(
     registry: &ToolRegistry,
     mode: PermissionMode,
     rules: &CommandRules,
     confine: Option<&Confine>,
+    allowed: Option<&Allowed>,
     call: &ModelToolCall,
 ) -> Result<Checked, ToolOutcome> {
     let Some(tool) = registry.get(&call.name) else {
@@ -40,27 +46,41 @@ pub fn check(
             registry.names().join(", ")
         )));
     };
-    let risk = tool.risk();
+    let mut risk = tool.risk();
     let invocation = tool.prepare(call.args.clone()).map_err(ToolOutcome::fail)?;
     let mut decision = decide(mode, risk);
     let mut unconfined = false;
+    let mut can_remember = None;
     if let Some(command) = invocation.command() {
+        // `bash` has one risk for everything from `ls` to `mkfs`. The text says
+        // more, so the mode decides again with what it says.
+        let destroys = destructive::reason(command);
+        if let Some(why) = &destroys {
+            risk = ToolRisk::Destructive;
+            decision = decide(mode, risk);
+            if let PermissionDecision::Ask { reason } = &mut decision {
+                reason.clone_from(why);
+            }
+        }
         // Only a question can become a yes here, so `plan` still refuses. The
         // person's own rules come after, and can make it a question again.
-        if let Some(confine) = confine
-            && matches!(decision, PermissionDecision::Ask { .. })
-        {
-            decision = if confine.runs_unasked(command) {
-                PermissionDecision::Allow
-            } else {
-                PermissionDecision::Ask {
-                    reason: "confined to what your settings allow".into(),
-                }
-            };
+        if destroys.is_none() && matches!(decision, PermissionDecision::Ask { .. }) {
+            if allowed.is_some_and(|a| a.permits(command)) {
+                decision = PermissionDecision::Allow;
+            } else if let Some(confine) = confine {
+                decision = if confine.unasked() {
+                    PermissionDecision::Allow
+                } else {
+                    PermissionDecision::Ask {
+                        reason: "confined to what your settings allow".into(),
+                    }
+                };
+            }
         }
+        let by_mode = decision.clone();
         decision = rules.tighten(decision, command);
         // Last, so nothing softens it: leaving is a question in every mode that
-        // does not refuse outright, `sandbox` included. Forge writes the
+        // does not refuse outright, `bypass` included. Forge writes the
         // warning; the model's own reason shows below it, with the arguments.
         unconfined = confine.is_some() && invocation.unconfined().is_some();
         if unconfined && !matches!(decision, PermissionDecision::Deny { .. }) {
@@ -68,11 +88,22 @@ pub fn check(
                 reason: "OUTSIDE CONFINEMENT, with all your access".into(),
             };
         }
+        // Only for a question the mode alone asked. The others are there to be
+        // asked every time.
+        if allowed.is_some()
+            && destroys.is_none()
+            && !unconfined
+            && matches!(decision, PermissionDecision::Ask { .. })
+            && decision == by_mode
+        {
+            can_remember = Some(command.to_owned());
+        }
     }
     Ok(Checked {
         invocation,
         risk,
         unconfined,
+        can_remember,
         decision,
     })
 }
@@ -80,6 +111,11 @@ pub fn check(
 impl Checked {
     pub fn risk(&self) -> ToolRisk {
         self.risk
+    }
+
+    /// The command an "always" would be for, when it may be offered.
+    pub fn can_remember(&self) -> Option<&str> {
+        self.can_remember.as_deref()
     }
 
     /// Only a person may allow this, never a worker on their behalf.

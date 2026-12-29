@@ -216,7 +216,7 @@ async fn the_logged_result_of_an_edit_says_where_it_landed() {
     let mut registry = ToolRegistry::default();
     registry.register(Arc::new(EditFile)).unwrap();
     let mut config = RunConfig::new("fake-1", dir.path().into());
-    config.mode = PermissionMode::Full;
+    config.mode = PermissionMode::Auto;
     let runtime = Runtime::new(provider, Arc::new(registry), config);
     let mut log = MemoryLog::default();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);

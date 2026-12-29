@@ -245,11 +245,15 @@ impl App {
     fn new(sessions: &Path, runtime: Handle, worker_args: Vec<String>) -> Self {
         let (keys, key_problems) = keymap::Keymap::load(sessions.parent().unwrap_or(sessions));
         // The mode forge was started with is in the arguments it passes on.
-        let mode = worker_args
-            .windows(2)
-            .find(|w| w[0] == "--mode")
-            .and_then(|w| PermissionMode::from_label(&w[1]))
-            .unwrap_or_default();
+        let mode = if worker_args.iter().any(|a| a == crate::SKIP) {
+            PermissionMode::Bypass
+        } else {
+            worker_args
+                .windows(2)
+                .find(|w| w[0] == "--mode")
+                .and_then(|w| PermissionMode::from_label(&w[1]))
+                .unwrap_or_default()
+        };
         Self {
             mode,
             graphics: None,
@@ -797,6 +801,10 @@ impl App {
         if !args.iter().any(|a| a == "--ask-user") {
             args.push("--ask-user".to_owned());
         }
+        // Started with the flag, it stays: `set_mode` never leaves it.
+        if mode == PermissionMode::Bypass {
+            return args;
+        }
         match args.iter().position(|a| a == "--mode") {
             Some(at) if at + 1 < args.len() => args[at + 1] = mode.label().to_owned(),
             _ => args.extend(["--mode".to_owned(), mode.label().to_owned()]),
@@ -805,11 +813,17 @@ impl App {
     }
 
     /// Switch mode: now for a session that is running, else for the next run.
-    /// Never to or from sandbox (see `PermissionMode::next`).
+    /// Never to or from bypass (see `PermissionMode::next`).
     fn set_mode(&mut self, label: &str) {
         let Some(mode) = PermissionMode::from_label(label) else {
             return;
         };
+        // The next mode after bypass is bypass. Taken at its word, that key in
+        // a bypass session somebody else started would put this screen, and the
+        // next session it starts, in bypass too.
+        if mode == PermissionMode::Bypass || self.mode == PermissionMode::Bypass {
+            return;
+        }
         match &mut self.screen {
             Screen::Start { .. } => self.mode = mode,
             Screen::Watch(watch) => {
@@ -1264,6 +1278,7 @@ impl App {
                     result = self.send(Request::Approve {
                         id: id.clone(),
                         allow: false,
+                        always: false,
                     });
                     if let (Ok(()), Screen::Watch(watch)) = (&result, &mut self.screen) {
                         watch.answered(&id);
@@ -1278,10 +1293,11 @@ impl App {
                 }
                 self.note(result.map(|()| String::new()));
             }
-            Action::Answer { id, allow } => {
+            Action::Answer { id, allow, always } => {
                 let result = self.send(Request::Approve {
                     id: id.clone(),
                     allow,
+                    always,
                 });
                 if let (Ok(()), Screen::Watch(watch)) = (&result, &mut self.screen) {
                     watch.answered(&id);
@@ -1933,6 +1949,7 @@ mod tests {
                     tool: "bash".into(),
                     args: json!({"command": "make"}),
                     reason: "runs a command".into(),
+                    can_remember: false,
                 },
             ),
         ]
@@ -2375,6 +2392,7 @@ mod tests {
                     tool: "bash".into(),
                     args: json!({"command": "make"}),
                     reason: "runs a command".into(),
+                    can_remember: false,
                 })
                 .await
         });
@@ -2431,6 +2449,7 @@ mod tests {
                     tool: "bash".into(),
                     args: json!({"command": "make"}),
                     reason: "runs a command".into(),
+                    can_remember: false,
                 })
                 .await
         });
@@ -2486,6 +2505,7 @@ mod tests {
                     tool: "bash".into(),
                     args: json!({}),
                     reason: "r".into(),
+                    can_remember: false,
                 })
                 .await
         });
@@ -2668,6 +2688,25 @@ mod tests {
     }
 
     #[test]
+    fn bypass_is_passed_on_and_no_key_enters_or_leaves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let shift_tab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
+        let start = |args: Vec<String>| App::new(dir.path(), rt.handle().clone(), args);
+
+        let mut app = start(vec![crate::SKIP.into()]);
+        app.on_key(shift_tab, SCREEN);
+        assert_eq!(app.mode, PermissionMode::Bypass);
+        assert_eq!(app.args_in(app.mode), [crate::SKIP, "--ask-user"]);
+
+        // The key in a bypass session somebody else started.
+        let mut app = start(vec!["--mode".into(), "work".into()]);
+        app.set_mode("bypass");
+        assert_eq!(app.mode, PermissionMode::Work);
+        assert!(!app.args_in(app.mode).iter().any(|a| a == crate::SKIP));
+    }
+
+    #[test]
     fn shift_tab_cycles_the_mode_on_the_start_screen_and_the_next_session_gets_it() {
         let dir = tempfile::tempdir().unwrap();
         let rt = runtime();
@@ -2683,13 +2722,13 @@ mod tests {
         let back_tab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
         assert!(render_at(&app, 160, 30).contains("▌ work"));
         app.on_key(back_tab, screen);
-        assert!(render_at(&app, 160, 30).contains("▌ full"));
+        assert!(render_at(&app, 160, 30).contains("▌ auto"));
         app.on_key(back_tab, screen);
         app.on_key(back_tab, screen);
         assert_eq!(
             app.mode,
             PermissionMode::Work,
-            "plan, full... round to work"
+            "auto, plan, round to work"
         );
         // Only the mode is replaced; the rest of what forge was started with
         // stays. `--ask-user` is added: this screen can show the agent's questions.
@@ -3250,13 +3289,31 @@ mod tests {
         (root, app)
     }
 
+    /// Types `/undo`. Again if the session looks taken: a test that starts a
+    /// program copies, for a moment, every open file of this process, the lock
+    /// that was just given back included.
+    fn ask_undo(app: &mut App) {
+        for _ in 0..100 {
+            type_str(app, "/undo");
+            app.on_key(press(KeyCode::Enter), SCREEN);
+            let shown = render(app);
+            // The list first: an old notice stays on the screen behind it.
+            if app.overlay.is_some()
+                || (!shown.contains("is running") && !shown.contains("in use"))
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the session stayed taken: {}", render(app));
+    }
+
     #[test]
     fn undo_shows_the_list_and_only_y_does_it() {
         let rt = runtime();
         let (root, mut app) = changed_by_a_run(&rt);
         let read = |name: &str| std::fs::read_to_string(root.path().join("repo").join(name)).ok();
-        type_str(&mut app, "/undo");
-        app.on_key(press(KeyCode::Enter), SCREEN);
+        ask_undo(&mut app);
         let shown = render(&app);
         assert!(shown.contains("put back 1, delete 1"), "{shown}");
         assert!(shown.contains("put back keep") && shown.contains("delete   new"), "{shown}");
@@ -3267,8 +3324,7 @@ mod tests {
         app.on_key(press(KeyCode::Esc), SCREEN);
         assert!(app.overlay.is_none() && read("new").is_some());
 
-        type_str(&mut app, "/undo");
-        app.on_key(press(KeyCode::Enter), SCREEN);
+        ask_undo(&mut app);
         app.on_key(press(KeyCode::Char('y')), SCREEN);
         assert_eq!(read("keep").as_deref(), Some("mine"));
         assert!(read("new").is_none());
@@ -3276,8 +3332,7 @@ mod tests {
         assert!(render(&app).contains("undone: 1 put back, 1 deleted"), "{}", render(&app));
 
         // Closing it gave the session's lock back, and there is no more to undo.
-        type_str(&mut app, "/undo");
-        app.on_key(press(KeyCode::Enter), SCREEN);
+        ask_undo(&mut app);
         assert!(app.overlay.is_none());
         assert!(render(&app).contains("nothing to undo"), "{}", render(&app));
     }
@@ -3287,8 +3342,7 @@ mod tests {
         let rt = runtime();
         let (root, mut app) = changed_by_a_run(&rt);
         let keep = root.path().join("repo/keep");
-        type_str(&mut app, "/undo");
-        app.on_key(press(KeyCode::Enter), SCREEN);
+        ask_undo(&mut app);
         std::fs::write(&keep, "written meanwhile").unwrap();
         app.on_key(press(KeyCode::Char('y')), SCREEN);
         assert_eq!(std::fs::read_to_string(&keep).unwrap(), "written meanwhile");
@@ -3300,7 +3354,15 @@ mod tests {
         let rt = runtime();
         let (root, mut app) = changed_by_a_run(&rt);
         let sessions = root.path().join("home/.forge-agent/sessions");
-        let _worker = forge::session::store::JsonlSession::open(&sessions, "s1").unwrap();
+        let _worker = (0..100)
+            .find_map(|_| {
+                let log = forge::session::store::JsonlSession::open(&sessions, "s1").ok();
+                if log.is_none() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                log
+            })
+            .expect("the session is free");
         type_str(&mut app, "/undo");
         app.on_key(press(KeyCode::Enter), SCREEN);
         assert!(app.overlay.is_none());

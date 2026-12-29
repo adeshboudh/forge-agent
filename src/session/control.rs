@@ -42,8 +42,15 @@ pub const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
-    /// Answer a pending `approval.required`, by the call's id.
-    Approve { id: String, allow: bool },
+    /// Answer a pending `approval.required`, by the call's id. `always` asks
+    /// for the command to be allowed from now on; the runtime decides whether
+    /// it may be.
+    Approve {
+        id: String,
+        allow: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        always: bool,
+    },
     /// Stop the session as Ctrl-C would. Messages still queued are dropped.
     Cancel,
     /// Tell the running session something. The loop reads it at the start of
@@ -53,8 +60,8 @@ pub enum Request {
     /// because the server handles each connection in its own task.
     Say { text: String },
     /// Change the permission mode of the running session (`plan`, `work` or
-    /// `full`). It takes effect at the next tool check, and is written to the
-    /// log as `mode.change`. Fire and forget: `sandbox`, and anything unknown,
+    /// `auto`). It takes effect at the next tool check, and is written to the
+    /// log as `mode.change`. Fire and forget: `bypass`, and anything unknown,
     /// are ignored, and never entered by a message.
     SetMode { mode: String },
 }
@@ -171,18 +178,18 @@ async fn handle(
     // Bad UTF-8 ends the connection; a line that is not a request is skipped.
     while let Ok(Some(line)) = lines.next_line().await {
         match serde_json::from_str::<Request>(&line) {
-            Ok(Request::Approve { id, allow }) => {
-                let choice = if allow {
-                    ApprovalChoice::Allow
-                } else {
-                    ApprovalChoice::Deny
+            Ok(Request::Approve { id, allow, always }) => {
+                let choice = match (allow, always) {
+                    (true, true) => ApprovalChoice::AllowAlways,
+                    (true, false) => ApprovalChoice::Allow,
+                    (false, _) => ApprovalChoice::Deny,
                 };
                 pending.answer(&id, choice);
             }
             Ok(Request::SetMode { mode: asked }) => {
-                // Plan, work and full only: see `PermissionMode::next`.
+                // Plan, work and auto only: see `PermissionMode::next`.
                 match PermissionMode::from_label(&asked) {
-                    Some(PermissionMode::Sandbox) | None => {
+                    Some(PermissionMode::Bypass) | None => {
                         tracing::debug!(%asked, "ignored a mode request");
                     }
                     Some(chosen) => mode.set(chosen),

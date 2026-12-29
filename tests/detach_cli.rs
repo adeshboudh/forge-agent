@@ -98,6 +98,7 @@ fn approve(allow: bool) -> Request {
     Request::Approve {
         id: "c1".into(),
         allow,
+        always: false,
     }
 }
 

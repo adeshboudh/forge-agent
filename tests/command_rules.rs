@@ -207,12 +207,12 @@ async fn touch(mode: PermissionMode, rules: CommandRules) -> (Vec<String>, Optio
 
 #[cfg(unix)]
 #[tokio::test]
-async fn sandbox_mode_runs_a_command_unasked_unless_an_ask_rule_names_it() {
-    let sandbox = PermissionMode::Sandbox;
-    let (asked, _, made) = touch(sandbox, CommandRules::default()).await;
+async fn bypass_runs_a_command_unasked_unless_an_ask_rule_names_it() {
+    let bypass = PermissionMode::Bypass;
+    let (asked, _, made) = touch(bypass, CommandRules::default()).await;
     assert!(asked.is_empty() && made);
 
-    let (asked, _, made) = touch(sandbox, rules(&[], &["touch"])).await;
+    let (asked, _, made) = touch(bypass, rules(&[], &["touch"])).await;
     assert_eq!(asked, ["matches your rule \"touch\""]);
     assert!(made);
 }
@@ -222,8 +222,8 @@ async fn sandbox_mode_runs_a_command_unasked_unless_an_ask_rule_names_it() {
 async fn a_denied_command_never_runs_and_nobody_is_asked_in_any_mode() {
     for mode in [
         PermissionMode::Work,
-        PermissionMode::Full,
-        PermissionMode::Sandbox,
+        PermissionMode::Auto,
+        PermissionMode::Bypass,
     ] {
         let (asked, error, made) = touch(mode, rules(&["touch"], &[])).await;
         assert!(asked.is_empty() && !made, "{mode:?}");

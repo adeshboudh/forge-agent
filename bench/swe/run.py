@@ -10,7 +10,7 @@ Per task:
   1. start the task's image (repo at /testbed, its Python environment built);
   2. mount the Linux forge binary, a private HOME for forge's session logs, and
      the prompt as a file (no shell quoting, no argv size limit);
-  3. run `forge --mode sandbox` with a time limit;
+  3. run `forge --dangerously-skip-permissions` with a time limit;
   4. take `git diff` of /testbed as the answer;
   5. read cost and stop reason from forge's own session log.
 
@@ -51,7 +51,7 @@ ENV_BIN = "/opt/miniconda3/envs/testbed/bin"
 
 IN_CONTAINER = r"""
 export PATH={env_bin}:$PATH
-timeout {timeout} forge --model {model} --mode sandbox --max-turns {turns} --max-tool-calls {calls} --time-limit {budget} "$(cat /run/prompt.txt)" > /root/.forge-agent/forge.out 2> /root/.forge-agent/forge.err
+timeout {timeout} forge --model {model} --dangerously-skip-permissions --max-turns {turns} --max-tool-calls {calls} --time-limit {budget} "$(cat /run/prompt.txt)" > /root/.forge-agent/forge.out 2> /root/.forge-agent/forge.err
 echo $? > /root/.forge-agent/exit
 cd /testbed && git add -A >/dev/null 2>&1 && git diff --cached > /root/.forge-agent/patch.diff
 # forge ran as root and keeps its session folder private to its user. This

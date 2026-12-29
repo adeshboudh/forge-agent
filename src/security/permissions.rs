@@ -1,9 +1,9 @@
 //! The permission decision (ARCHITECTURE.md sections 3.5 and 11). Enforced in
 //! code: a system prompt is not a security boundary.
 //!
-//! NAIVE: looks only at the mode and the tool's declared risk. Production also
-//! weighs the parsed arguments and the command line, and can remember an
-//! approval. Every write asks again here.
+//! This table looks only at the mode and the risk. The dispatcher adds what
+//! depends on the command itself: its risk (`destructive`), the person's rules
+//! (`commands`) and what they always allow (`allow`).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -21,15 +21,15 @@ pub enum PermissionMode {
     /// exception, if the person's settings say so (`security::confine`).
     #[default]
     Work,
-    /// Edit the workspace freely. Commands ask, with the same exception.
-    Full,
-    /// The sandbox: edit and run commands without asking. For a machine or
-    /// container that is thrown away (a benchmark run, CI), where there is
-    /// nobody to answer and nothing to protect. Never a default, and only
-    /// chosen by name. Destructive actions still ask, which unattended means
-    /// refused: the permission table is still what decides, only its answers
-    /// differ.
-    Sandbox,
+    /// Edit and run commands without asking, except what destroys something
+    /// (`security::destructive`) or reaches a server forge cannot see into.
+    /// With nobody to answer, those are refused.
+    Auto,
+    /// Ask nothing. For a machine or container that is thrown away (a benchmark
+    /// run, CI). Only `--dangerously-skip-permissions` gives it: no key and no
+    /// message to a running session does. The person's own `deny` and `ask`
+    /// rules and leaving confinement still count: they are applied after this.
+    Bypass,
 }
 
 impl PermissionMode {
@@ -39,31 +39,31 @@ impl PermissionMode {
         match self {
             Self::Plan => "plan",
             Self::Work => "work",
-            Self::Full => "full",
-            Self::Sandbox => "sandbox",
+            Self::Auto => "auto",
+            Self::Bypass => "bypass",
         }
     }
 }
 
 impl PermissionMode {
-    /// The mode named by a `label`, or `None`.
+    /// The mode named by a `label`, or `None`. Older logs say `full` or
+    /// `sandbox`. Those are not read as today's modes, which allow other things.
     pub fn from_label(label: &str) -> Option<Self> {
-        [Self::Plan, Self::Work, Self::Full, Self::Sandbox]
+        [Self::Plan, Self::Work, Self::Auto, Self::Bypass]
             .into_iter()
             .find(|m| m.label() == label)
     }
 
-    /// The next mode when a person cycles with a key: plan, work, full, and
-    /// round again. Sandbox is not in the ring, in either direction. It is
-    /// "only chosen by name" (see above), so a key that is easy to hit by
-    /// accident can neither enter it nor, from it, wander into a mode that
-    /// asks questions nobody is there to answer.
+    /// The next mode when a person cycles with a key: plan, work, auto, and
+    /// round again. Bypass is not in the ring, in either direction: a key that
+    /// is easy to hit by accident can neither enter it nor, from it, wander
+    /// into a mode that asks questions nobody is there to answer.
     pub fn next(self) -> Self {
         match self {
             Self::Plan => Self::Work,
-            Self::Work => Self::Full,
-            Self::Full => Self::Plan,
-            Self::Sandbox => Self::Sandbox,
+            Self::Work => Self::Auto,
+            Self::Auto => Self::Plan,
+            Self::Bypass => Self::Bypass,
         }
     }
 }
@@ -102,8 +102,8 @@ pub enum PermissionDecision {
 }
 
 pub fn decide(mode: PermissionMode, risk: ToolRisk) -> PermissionDecision {
-    use PermissionMode::{Full, Plan, Sandbox, Work};
-    use ToolRisk::{Destructive, ExternalEffect, ReadOnly, WorkspaceWrite};
+    use PermissionMode::{Auto, Bypass, Plan, Work};
+    use ToolRisk::{Destructive, ExternalEffect, ReadOnly, RemoteEffect, WorkspaceWrite};
 
     let ask = |reason: &str| PermissionDecision::Ask {
         reason: reason.into(),
@@ -113,14 +113,18 @@ pub fn decide(mode: PermissionMode, risk: ToolRisk) -> PermissionDecision {
     };
     // Every pair is written out, so a new mode or risk cannot slip through.
     match (mode, risk) {
-        (_, ReadOnly) | (Full | Sandbox, WorkspaceWrite) | (Sandbox, ExternalEffect) => {
+        (_, ReadOnly)
+        | (Auto, WorkspaceWrite | ExternalEffect)
+        | (Bypass, WorkspaceWrite | ExternalEffect | RemoteEffect | Destructive) => {
             PermissionDecision::Allow
         }
-        (Plan, WorkspaceWrite | ExternalEffect | Destructive) => deny("plan mode is read-only"),
+        (Plan, WorkspaceWrite | ExternalEffect | RemoteEffect | Destructive) => {
+            deny("plan mode is read-only")
+        }
         (Work, WorkspaceWrite) => ask("changes files in the workspace"),
-        (Work | Full, ExternalEffect) => ask("can do anything you can, including use the network"),
-        (Work, Destructive) => deny("destructive actions need full mode"),
-        (Full | Sandbox, Destructive) => ask("destructive"),
+        (Work, ExternalEffect) => ask("can do anything you can, including use the network"),
+        (Work | Auto, RemoteEffect) => ask("runs on a server, where forge cannot see what it does"),
+        (Work | Auto, Destructive) => ask("destructive"),
     }
 }
 
@@ -130,6 +134,8 @@ pub struct ApprovalRequest {
     pub tool: String,
     pub args: Value,
     pub reason: String,
+    /// The answer may be `AllowAlways`.
+    pub can_remember: bool,
 }
 
 pub type ApprovalFuture<'a> = Pin<Box<dyn Future<Output = ApprovalChoice> + Send + 'a>>;

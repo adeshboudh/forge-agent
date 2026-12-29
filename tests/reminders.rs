@@ -136,7 +136,7 @@ async fn the_skill_manifest_joins_the_prefix_before_the_instructions() {
 
 // The finish gate (docs/notes/goals-and-checks.md, part 1).
 
-/// A run in a real temp folder, in sandbox mode so that shell commands are not
+/// A run in a real temp folder, in bypass mode so that shell commands are not
 /// asked about, with the tools the gate reads.
 async fn work(
     script: Vec<FakeTurn>,
@@ -146,7 +146,7 @@ async fn work(
     use forge::tools::write_file::WriteFile;
     let dir = tempfile::tempdir().unwrap();
     let mut config = RunConfig::new("fake-1", dir.path().into());
-    config.mode = PermissionMode::Sandbox;
+    config.mode = PermissionMode::Bypass;
     tweak(&mut config);
     let provider = Arc::new(FakeProvider::new(script));
     let mut registry = ToolRegistry::default();

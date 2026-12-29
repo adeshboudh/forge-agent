@@ -54,6 +54,7 @@ fn required() -> EventPayload {
         tool: "bash".into(),
         args: json!({"command": "make"}),
         reason: "runs a command".into(),
+        can_remember: false,
     }
 }
 

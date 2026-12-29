@@ -133,7 +133,7 @@ impl<R, W> RemoteTool<R, W> {
             risk: if read_only {
                 ToolRisk::ReadOnly
             } else {
-                ToolRisk::ExternalEffect
+                ToolRisk::RemoteEffect
             },
             // Said in the description too, so the model knows where a tool lives.
             description: format!(
@@ -161,7 +161,7 @@ where
         &self.description
     }
 
-    /// `ExternalEffect` unless the person listed the tool under `readOnly` in
+    /// `RemoteEffect` unless the person listed the tool under `readOnly` in
     /// `mcp.json`. Never `ReadOnly` because the *server* says so: the spec says
     /// annotations are untrusted unless the server is.
     fn risk(&self) -> ToolRisk {

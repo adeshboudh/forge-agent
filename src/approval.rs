@@ -10,8 +10,8 @@ use forge::security::permissions::{ApprovalFuture, ApprovalRequest, Approver};
 pub struct Terminal;
 
 impl Approver for Terminal {
-    fn ask(&self, _: ApprovalRequest) -> ApprovalFuture<'_> {
-        Box::pin(async {
+    fn ask(&self, request: ApprovalRequest) -> ApprovalFuture<'_> {
+        Box::pin(async move {
             // Piped input is not a person consenting.
             if !stdin().is_terminal() {
                 eprintln!("  refused: no terminal to ask on");
@@ -21,6 +21,11 @@ impl Approver for Terminal {
             // cancelled, the next line typed is still there for the prompt.
             match crate::input::stdin().next_line().await {
                 Some(line) if matches!(line.trim(), "y" | "Y" | "yes") => ApprovalChoice::Allow,
+                Some(line)
+                    if request.can_remember && matches!(line.trim(), "a" | "A" | "always") =>
+                {
+                    ApprovalChoice::AllowAlways
+                }
                 _ => ApprovalChoice::Deny,
             }
         })

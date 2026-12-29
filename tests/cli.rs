@@ -116,8 +116,12 @@ async fn a_failed_run_exits_nonzero_and_says_why() {
 /// One run where the model asks to run a command that leaves a file behind,
 /// with nobody at a terminal. Returns whether the command ran.
 async fn command_ran_unattended(extra: &[&str]) -> bool {
+    ran_unattended(extra, "echo ran> marker.txt").await
+}
+
+async fn ran_unattended(extra: &[&str], command: &str) -> bool {
     let home = tempfile::tempdir().unwrap();
-    let args = json!({ "command": "echo ran> marker.txt" }).to_string();
+    let args = json!({ "command": command }).to_string();
     let call = json!({"choices": [{"finish_reason": "tool_calls", "message": {
         "role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function",
         "function": {"name": "bash", "arguments": args}}]}}]});
@@ -133,19 +137,36 @@ async fn command_ran_unattended(extra: &[&str]) -> bool {
 }
 
 #[tokio::test]
-async fn a_command_needs_approval_unless_the_run_is_in_sandbox_mode() {
-    assert!(
-        !command_ran_unattended(&[]).await,
-        "by default nobody to ask means no"
-    );
-    assert!(
-        !command_ran_unattended(&["--mode", "full"]).await,
-        "full mode still asks about commands"
-    );
-    assert!(
-        command_ran_unattended(&["--mode", "sandbox"]).await,
-        "sandbox mode runs it"
-    );
+async fn with_nobody_to_ask_each_mode_runs_what_it_does_not_ask_about() {
+    const SKIP: &str = "--dangerously-skip-permissions";
+    let deletes = "touch marker.txt; rm -f other";
+    for (mode, echo, delete) in [
+        (&[][..], false, false),
+        (&["--mode", "auto"], true, false),
+        (&[SKIP], true, true),
+    ] {
+        assert_eq!(command_ran_unattended(mode).await, echo, "{mode:?} echo");
+        assert_eq!(ran_unattended(mode, deletes).await, delete, "{mode:?} rm");
+    }
+}
+
+#[tokio::test]
+async fn the_old_modes_and_the_flag_misused_are_errors_that_say_what_to_do() {
+    let home = tempfile::tempdir().unwrap();
+    for (args, says) in [
+        (&["--mode", "full"][..], "`auto`"),
+        (&["--mode", "sandbox"], "--dangerously-skip-permissions"),
+        (&["--mode", "bypass"], "--dangerously-skip-permissions"),
+        (&["--mode", "nope"], "plan|work|auto"),
+        (&["--mode", "plan", "--dangerously-skip-permissions"], "cannot be used with"),
+        (&["tui", "--mode", "full"], "`auto`"),
+    ] {
+        let mut command = forge(home.path(), "http://127.0.0.1:1", Some("k"));
+        command.args(args);
+        let out = output(command).await;
+        let text = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success() && text.contains(says), "{args:?}: {text}");
+    }
 }
 
 #[tokio::test]

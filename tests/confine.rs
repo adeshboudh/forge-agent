@@ -282,8 +282,8 @@ async fn leaving_is_a_question_in_every_mode_and_only_yes_opens_the_way() {
     let why = Some("needs the home folder");
     for m in [
         PermissionMode::Work,
-        PermissionMode::Full,
-        PermissionMode::Sandbox,
+        PermissionMode::Auto,
+        PermissionMode::Bypass,
     ] {
         let (events, asked, made) = write_outside(on(), &f, why, mode(m), Allow).await;
         assert_eq!(asked, [OUTSIDE], "{m:?}");
@@ -344,9 +344,9 @@ async fn a_deny_rule_and_a_worker_both_refuse_to_leave() {
 #[tokio::test]
 async fn without_confinement_the_request_changes_nothing() {
     let Some(f) = Fixture::new(on()) else { return };
-    let sandbox = mode(PermissionMode::Sandbox);
+    let bypass = mode(PermissionMode::Bypass);
     let (_, asked, made) =
-        write_outside(None, &f, Some("because"), sandbox, ApprovalChoice::Deny).await;
+        write_outside(None, &f, Some("because"), bypass, ApprovalChoice::Deny).await;
     assert!(
         asked.is_empty() && made,
         "an unattended run must not stop here"
@@ -387,7 +387,7 @@ async fn a_confined_command_runs_unasked_when_the_person_chose_that() {
     let Some(f) = Fixture::new(unasked()) else {
         return;
     };
-    for m in [PermissionMode::Work, PermissionMode::Full] {
+    for m in [PermissionMode::Work, PermissionMode::Auto] {
         let _ = fs::remove_file(f.path("repo/built"));
         assert!(asked_for(&f, "touch built", mode(m)).await.is_empty());
         assert!(f.path("repo/built").exists(), "{m:?}: it ran");

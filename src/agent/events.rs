@@ -68,6 +68,9 @@ pub enum ErrorCategory {
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalChoice {
     Allow,
+    /// An answer only, never in the log: there it is `Allow` with `remembered`,
+    /// which says whether it could really be saved.
+    AllowAlways,
     Deny,
 }
 
@@ -225,6 +228,9 @@ pub enum EventPayload {
         tool: String,
         args: Value,
         reason: String,
+        /// The answer may be "always". Left out when it may not.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        can_remember: bool,
     },
     #[serde(rename = "approval.decision")]
     ApprovalDecision {

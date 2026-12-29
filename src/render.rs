@@ -219,8 +219,15 @@ fn show(payload: &EventPayload) {
     for line in describe(payload) {
         eprintln!("{line}");
     }
-    if matches!(payload, EventPayload::ApprovalRequired { .. }) {
-        eprint!("Allow? [y/N] ");
+    if let EventPayload::ApprovalRequired { can_remember, .. } = payload {
+        eprint!(
+            "Allow? {} ",
+            if *can_remember {
+                "[y] once  [a] always, this command in this folder  [N] no:"
+            } else {
+                "[y/N]"
+            }
+        );
     }
 }
 
