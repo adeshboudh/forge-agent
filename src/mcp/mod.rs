@@ -5,10 +5,12 @@
 //! - `config`: which servers to start (`~/.forge-agent/mcp.json`, user only).
 //! - `tool`: a remote tool as a `Tool`, so it goes through the same
 //!   permission boundary as every other tool.
+//! - `screen`: for a browser or desktop driver, what a call would touch.
 //! - `servers`: start each configured server and collect its tools.
 
 pub mod client;
 pub mod config;
+pub mod screen;
 pub mod servers;
 pub mod tool;
 

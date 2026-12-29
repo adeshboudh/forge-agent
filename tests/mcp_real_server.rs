@@ -42,6 +42,7 @@ fn ctx() -> ToolContext {
 async fn a_real_server_lists_validates_and_runs_a_tool() {
     let spec: Value = serde_json::from_str(&std::env::var("FORGE_MCP_SMOKE").unwrap()).unwrap();
     let server = ServerConfig {
+        screen: None,
         name: "smoke".into(),
         command: spec["command"].as_str().unwrap().into(),
         args: spec["args"]

@@ -150,6 +150,8 @@ struct Question {
     change: Option<(String, usize, usize)>,
     /// "Always" may be answered.
     can_remember: bool,
+    /// What "always" covers, when it is a website or an app.
+    covers: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -574,6 +576,7 @@ impl Watch {
                 args,
                 reason,
                 can_remember,
+                covers,
             } => {
                 self.asked += 1;
                 let change = self.changes.pending(id).map(|(path, hunk)| {
@@ -588,6 +591,7 @@ impl Watch {
                     shown: Instant::now(),
                     change,
                     can_remember: *can_remember,
+                    covers: covers.as_deref().map(|c| one_line(c, 160)),
                 });
             }
             EventPayload::ApprovalDecision {
@@ -596,7 +600,16 @@ impl Watch {
                 remembered,
             } => {
                 if *remembered {
-                    self.push(Tone::Note, "always allowed in this folder from now on");
+                    let covers = self
+                        .asking
+                        .iter()
+                        .find(|q| &q.id == id)
+                        .and_then(|q| q.covers.clone());
+                    let note = match covers {
+                        Some(place) => format!("allowed for this session: {place}"),
+                        None => "always allowed in this folder from now on".to_owned(),
+                    };
+                    self.push(Tone::Note, &note);
                 }
                 self.asking.retain(|q| &q.id != id);
                 if *decision == ApprovalChoice::Allow
@@ -806,6 +819,10 @@ impl Watch {
 
     pub fn draft_text(&self) -> &str {
         self.draft.raw()
+    }
+
+    pub(super) fn draft_mut(&mut self) -> &mut Draft {
+        &mut self.draft
     }
 
     /// The command popup completes into the input, and clears it after a run.
@@ -1052,6 +1069,11 @@ impl Watch {
                 self.draft.pop();
                 Action::None
             }
+            KeyCode::Delete => {
+                self.edited();
+                self.draft.delete();
+                Action::None
+            }
             KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => {
                 self.edited();
                 self.draft.push(c);
@@ -1070,9 +1092,14 @@ impl Watch {
                 };
                 Action::None
             }
-            // Up and Down are for the box, as in a shell: history, and then
-            // the button under it. The transcript scrolls with the page keys,
-            // Home and End, and the wheel.
+            // The box has the cursor keys first. What it does not use (an empty
+            // box, or Up on its first row) falls through to the arms below.
+            // `on_move` changes the draft from inside a guard: Rust allows it
+            // because the `match` looks at `key`, not at `self`.
+            _ if self.draft.on_move(&key) => Action::None,
+            // Up and Down are then history, as in a shell, and then the button
+            // under the box. The transcript scrolls with the page keys, the
+            // wheel, and Home and End while the box is empty.
             KeyCode::Up if self.asking.is_empty() => {
                 self.history_back();
                 Action::None
@@ -2509,7 +2536,7 @@ fn mode_about(label: &str) -> &'static str {
     match label {
         "plan" => "reads only, changes nothing",
         "work" => "asks, unless you allowed it",
-        "auto" => "asks only before destructive actions",
+        "auto" => "asks before what cannot be undone",
         "bypass" => "asks nothing",
         _ => "",
     }
@@ -2550,6 +2577,15 @@ fn mode_line_with(label: &str, about: bool) -> Line<'static> {
     Line::from(spans)
 }
 
+/// The input box's text, right of its two-cell prompt.
+pub(super) fn text_area(inner: Rect) -> Rect {
+    Rect {
+        x: inner.x + 2,
+        width: inner.width.saturating_sub(2),
+        ..inner
+    }
+}
+
 fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch, tick: u64) {
     // The raised surface of the mock (#1c1815): the box is a filled block, not
     // only an outline.
@@ -2581,6 +2617,7 @@ fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch, tick: u64) {
             .spans
             .push(Span::styled(format!(" {hint}"), Style::new().fg(FAINT)));
     }
+    watch.draft.drawn_in(text_area(inner));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
@@ -2705,6 +2742,12 @@ fn dialog_lines(screen: Size, watch: &Watch, question: &Question) -> Vec<Line<'s
         Span::raw(question.reason.clone()),
     ])];
     lines.extend(body);
+    if fits && let Some(place) = &question.covers {
+        lines.push(Line::styled(
+            format!("Always would cover: {place}"),
+            Style::new().fg(DIM),
+        ));
+    }
     let mut choices = Vec::new();
     if fits {
         choices.push(Span::styled(" Enter ", key.fg(GREEN)));
@@ -2712,7 +2755,11 @@ fn dialog_lines(screen: Size, watch: &Watch, question: &Question) -> Vec<Line<'s
         if question.can_remember {
             let chord = watch.keys.label(Bind::Always);
             choices.push(Span::styled(format!(" {chord} "), key.fg(GREEN)));
-            choices.push(Span::raw(" always here   "));
+            choices.push(Span::raw(if question.covers.is_some() {
+                " always this session   "
+            } else {
+                " always here   "
+            }));
         }
     }
     choices.push(Span::styled(" Esc ", key.fg(RED)));
@@ -2830,6 +2877,7 @@ mod tests {
             args,
             reason: "can run anything".into(),
             can_remember: false,
+            covers: None,
         });
     }
 
@@ -2898,6 +2946,7 @@ mod tests {
                 args: json!({"command": "make"}),
                 reason: "r".into(),
                 can_remember,
+                covers: None,
             });
             w
         };
@@ -3087,6 +3136,7 @@ mod tests {
                     args: json!({}),
                     reason: "r".into(),
                     can_remember: false,
+                    covers: None,
                 },
                 1,
             ),

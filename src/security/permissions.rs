@@ -2,7 +2,7 @@
 //! code: a system prompt is not a security boundary.
 //!
 //! This table looks only at the mode and the risk. The dispatcher adds what
-//! depends on the command itself: its risk (`destructive`), the person's rules
+//! depends on the command itself: its risk (`command`, `destructive`), the person's rules
 //! (`commands`) and what they always allow (`allow`).
 
 use std::future::Future;
@@ -21,8 +21,9 @@ pub enum PermissionMode {
     /// exception, if the person's settings say so (`security::confine`).
     #[default]
     Work,
-    /// Edit and run commands without asking, except what destroys something
-    /// (`security::destructive`) or reaches a server forge cannot see into.
+    /// Edit and run commands without asking, except what destroys something,
+    /// reaches outside this machine or cannot be read (`security::command`,
+    /// `security::destructive`), and MCP tools forge cannot see into.
     /// With nobody to answer, those are refused.
     Auto,
     /// Ask nothing. For a machine or container that is thrown away (a benchmark
@@ -136,6 +137,8 @@ pub struct ApprovalRequest {
     pub reason: String,
     /// The answer may be `AllowAlways`.
     pub can_remember: bool,
+    /// See `EventPayload::ApprovalRequired`.
+    pub covers: Option<String>,
 }
 
 pub type ApprovalFuture<'a> = Pin<Box<dyn Future<Output = ApprovalChoice> + Send + 'a>>;

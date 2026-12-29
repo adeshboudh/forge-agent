@@ -94,6 +94,7 @@ async fn show(
             args,
             reason,
             can_remember,
+            covers,
         } if !decided.contains(id) => {
             // Only a person at a terminal can consent. A script that attached
             // must not answer, and `Terminal` would answer no on its behalf.
@@ -112,6 +113,7 @@ async fn show(
                     args: args.clone(),
                     reason: reason.clone(),
                     can_remember: *can_remember,
+                    covers: covers.clone(),
                 })
                 .await;
             let answer = Request::Approve {

@@ -169,6 +169,8 @@ struct App {
     /// Text being selected with the mouse on the chat screen, and what the
     /// last frame found under it (read from the cells, so it is set in `draw`).
     select: select::Select,
+    /// The mouse went down in the input box, so a drag selects there.
+    in_box: bool,
     picked: std::cell::RefCell<String>,
     /// The last text copied, so a test can see it. The clipboard itself is
     /// not touched under test.
@@ -281,6 +283,7 @@ impl App {
             side_delta: 0,
             subs: None,
             select: select::Select::default(),
+            in_box: false,
             picked: std::cell::RefCell::new(String::new()),
             copied: None,
             cwd_path: std::env::current_dir()
@@ -314,6 +317,13 @@ impl App {
         match &self.screen {
             Screen::Start { draft, .. } => draft.raw(),
             Screen::Watch(watch) => watch.draft_text(),
+        }
+    }
+
+    fn draft_mut(&mut self) -> &mut Draft {
+        match &mut self.screen {
+            Screen::Start { draft, .. } => draft,
+            Screen::Watch(watch) => watch.draft_mut(),
         }
     }
 
@@ -618,6 +628,7 @@ impl App {
                     .bg(watch::RAISED),
             ));
         }
+        draft.drawn_in(watch::text_area(inner));
         frame.render_widget(Paragraph::new(rows).block(block), area);
     }
 
@@ -859,6 +870,20 @@ impl App {
         // Typing, or any key, ends a selection: it is only for the mouse.
         self.select.clear();
         let in_form = matches!(self.overlay, Some(Overlay::Account(_) | Overlay::Ask(_)));
+        // With text selected in the box, Ctrl+C copies it, as everywhere else.
+        // It also drops the selection, so the next Ctrl+C is about leaving:
+        // a selection can never keep someone from quitting.
+        if self.overlay.is_none()
+            && self.subs.is_none()
+            && key.code == KeyCode::Char('c')
+            && key.modifiers == KeyModifiers::CONTROL
+            && let Some(text) = self.draft_mut().selected()
+        {
+            self.disarm();
+            self.draft_mut().deselect();
+            self.copy(text);
+            return Flow::Continue;
+        }
         let chord = |armed: &mut Option<Instant>| {
             let again = armed.is_some_and(|at| at.elapsed() < CHORD_WINDOW);
             *armed = (!again).then(Instant::now);
@@ -1150,6 +1175,10 @@ impl App {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.select.clear();
+                self.in_box = self.subs.is_none() && self.draft_mut().on_mouse(column, row, false);
+                if self.in_box {
+                    return;
+                }
                 if let Some(area) = area
                     && select::contains(area, (column, row))
                 {
@@ -1168,6 +1197,17 @@ impl App {
                     && row < r.y + r.height
                 {
                     self.subs = Some(subagents::Subs::open(&self.sessions, watch));
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.in_box => {
+                self.draft_mut().on_mouse(column, row, true);
+            }
+            // Copied on release, like a selection in the transcript, and left
+            // selected, so it can be typed over.
+            MouseEventKind::Up(MouseButton::Left) if self.in_box => {
+                self.in_box = false;
+                if let Some(text) = self.draft_mut().selected() {
+                    self.copy(text);
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -1204,10 +1244,9 @@ impl App {
             select::to_clipboard(&text, &mut io::stdout()).to_owned()
         };
         let note = format!("copied {} characters to {note}", text.chars().count());
-        match (&mut self.subs, &mut self.screen) {
-            (Some(subs), _) => subs.say(note),
-            (None, Screen::Watch(watch)) => watch.notice = Some(note),
-            _ => {}
+        match &mut self.subs {
+            Some(subs) => subs.say(note),
+            None => self.notify_with(note, Level::Info),
         }
         self.copied = Some(text);
     }
@@ -1349,7 +1388,18 @@ impl App {
                         "↑ ↓",
                         "earlier / later message; ↓ again picks the sub-agents button",
                     ),
-                    ("PgUp PgDn Home End", "scroll the transcript"),
+                    (
+                        "← → · Home End · Ctrl+← →",
+                        "move in the message: letter · line · word",
+                    ),
+                    (
+                        "Shift + a move, or drag",
+                        "select; type to replace it, Ctrl+C copies it",
+                    ),
+                    (
+                        "PgUp PgDn",
+                        "scroll the transcript; Home End too when the box is empty",
+                    ),
                     ("//", "start a message with a slash"),
                     ("↑ ↓ · Esc", "on /subagents: pick a worker · back"),
                     (
@@ -1602,6 +1652,8 @@ impl App {
             KeyCode::Backspace => {
                 draft.pop();
             }
+            KeyCode::Delete => draft.delete(),
+            _ if draft.on_move(&key) => {}
             KeyCode::Enter if !draft.expanded().trim().is_empty() => {
                 // The pasted blocks go in whole; their labels are only the
                 // box's way of showing them.
@@ -1749,26 +1801,28 @@ fn draw_overlay(frame: &mut Frame, area: Rect, overlay: &Overlay, accounts: &acc
                 .max()
                 .unwrap_or(0)
                 + 2;
-            let mut lines: Vec<Line> = rows
+            // Problems come first: this page does not scroll, so on a short
+            // screen its end is cut off.
+            let mut lines: Vec<Line> = problems
                 .iter()
-                .map(|(k, what)| {
-                    Line::from(vec![
-                        Span::styled(format!("{k:<width$}"), Style::new().fg(amber)),
-                        Span::styled(what.clone(), dim),
-                    ])
+                .map(|problem| {
+                    Line::styled(
+                        crate::render::one_line(problem, 200),
+                        Style::new().fg(Color::Rgb(0xe0, 0x6c, 0x5a)),
+                    )
                 })
                 .collect();
+            lines.extend(rows.iter().map(|(k, what)| {
+                Line::from(vec![
+                    Span::styled(format!("{k:<width$}"), Style::new().fg(amber)),
+                    Span::styled(what.clone(), dim),
+                ])
+            }));
             lines.push(Line::raw(""));
             lines.push(Line::styled(
                 format!("Change them in {file} (read at start; restart to apply)"),
                 dim,
             ));
-            for problem in problems {
-                lines.push(Line::styled(
-                    crate::render::one_line(problem, 200),
-                    Style::new().fg(Color::Rgb(0xe0, 0x6c, 0x5a)),
-                ));
-            }
             (" keybindings · any key closes ".to_owned(), lines, None)
         }
         Overlay::Sessions { items, sel } => (
@@ -1950,6 +2004,7 @@ mod tests {
                     args: json!({"command": "make"}),
                     reason: "runs a command".into(),
                     can_remember: false,
+                    covers: None,
                 },
             ),
         ]
@@ -2393,6 +2448,7 @@ mod tests {
                     args: json!({"command": "make"}),
                     reason: "runs a command".into(),
                     can_remember: false,
+                    covers: None,
                 })
                 .await
         });
@@ -2450,6 +2506,7 @@ mod tests {
                     args: json!({"command": "make"}),
                     reason: "runs a command".into(),
                     can_remember: false,
+                    covers: None,
                 })
                 .await
         });
@@ -2506,6 +2563,7 @@ mod tests {
                     args: json!({}),
                     reason: "r".into(),
                     can_remember: false,
+                    covers: None,
                 })
                 .await
         });
@@ -2847,6 +2905,55 @@ mod tests {
         app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), Size::default());
         let buf = frame(&app);
         assert!(!buf[(col, row)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn text_in_the_input_box_is_selected_by_mouse_or_keys_and_ctrl_c_copies_before_it_quits() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let mut app = fresh_with_model(dir.path(), &rt, Some("m"));
+        app.set_draft("find the needle here".into());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let (row, column) = (0..30u16)
+            .find_map(|y| {
+                let line: String = (0..100u16)
+                    .map(|x| buf[(x, y)].symbol().to_owned())
+                    .collect();
+                let at = line.find("needle")?;
+                Some((y, line[..at].chars().count() as u16))
+            })
+            .expect("the draft is on screen");
+        let mouse = |app: &mut App, kind, column| {
+            app.on_mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), column);
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            column + 6,
+        );
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), column + 6);
+        assert_eq!(app.copied.as_deref(), Some("needle"));
+        // Still selected, so typing replaces it.
+        let size = Size::new(100, 30);
+        app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), size);
+        assert_eq!(app.draft(), "find the x here");
+        // By keys: Ctrl+C copies, and does not count as a press to leave.
+        app.on_key(KeyEvent::new(KeyCode::Home, KeyModifiers::SHIFT), size);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(matches!(app.on_key(ctrl_c, size), Flow::Continue));
+        assert_eq!(app.copied.as_deref(), Some("find the x"));
+        assert!(app.quit_armed.is_none());
+        assert!(matches!(app.on_key(ctrl_c, size), Flow::Continue));
+        assert!(app.quit_armed.is_some());
+        assert!(matches!(app.on_key(ctrl_c, size), Flow::Quit));
     }
 
     #[test]

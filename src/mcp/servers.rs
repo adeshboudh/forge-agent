@@ -16,6 +16,7 @@ use tokio::sync::Mutex;
 
 use super::client::{McpClient, McpTool};
 use super::config::ServerConfig;
+use super::screen::Screen;
 use super::tool::RemoteTool;
 use crate::tools::tool::Tool;
 
@@ -137,10 +138,17 @@ async fn connect(server: &ServerConfig) -> Result<(Vec<Arc<dyn Tool>>, Vec<Strin
         ));
     }
     let shared = Arc::new(Mutex::new(client));
+    let screen = server.screen.map(|driver| Arc::new(Screen::new(driver)));
+    if screen.is_some() && !server.read_only.is_empty() {
+        notes.push(format!(
+            "mcp server \"{}\": readOnly is ignored, because \"screen\" judges each call",
+            server.name
+        ));
+    }
     let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
     for tool in listed.into_iter().take(MAX_TOOLS_PER_SERVER) {
-        let read_only = server.read_only.contains(&tool.name);
-        match RemoteTool::new(&server.name, tool, shared.clone(), read_only) {
+        let read_only = screen.is_none() && server.read_only.contains(&tool.name);
+        match RemoteTool::new(&server.name, tool, shared.clone(), read_only, screen.clone()) {
             Ok(tool) => tools.push(Arc::new(tool)),
             Err(note) => notes.push(format!("mcp server \"{}\": {note}", server.name)),
         }

@@ -155,11 +155,12 @@ Ctrl-C stops the current run; Ctrl-D leaves.
 |---|---|
 | `plan` | Read only |
 | `work` (default) | Ask before every change (confined commands can be [an exception](docs/COMMANDS.md)) |
-| `auto` | Ask only before destructive commands (`rm`, force push, `DROP TABLE` and others) and MCP tools |
+| `auto` | Edit files and run commands. Asks before what cannot be undone (`rm`, `git reset --hard`), what leaves your machine (`git push`, a publish) and MCP tools. It judges a command by its text, so it catches accidents, not a hostile script: use `plan` for code you do not trust |
 
 `--dangerously-skip-permissions`, in place of `--mode`, asks nothing. Only for a disposable machine or container.
 
-In `work`, answer `a` (Ctrl+Y on the screen) to always allow that exact command in that folder.
+In `work`, answer `a` (Ctrl+Y on the screen) to always allow that exact command in that folder. For a
+[browser or desktop app](docs/COMMANDS.md#browsers-and-desktop-apps), `a` allows that website or app for the session.
 
 Other flags: `--model` (or `FORGE_MODEL`), `--max-turns`, `--max-tool-calls`, `--context-window`
 (prunes old tool results at 75% of the window, at most 400k tokens), `--detach`. `FORGE_BASE_URL` points forge at a

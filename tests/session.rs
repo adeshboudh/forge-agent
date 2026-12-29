@@ -28,6 +28,7 @@ fn approval() -> EventPayload {
         args: json!({}),
         reason: "writes".into(),
         can_remember: false,
+        covers: None,
     }
 }
 

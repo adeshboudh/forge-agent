@@ -29,6 +29,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex;
 
 use super::client::{McpClient, McpError, McpTool};
+use super::screen::{Reach, Screen};
 use crate::tools::tool::{
     BoxFuture, Invocation, Tool, ToolContext, ToolOutcome, ToolRisk, truncate,
 };
@@ -100,6 +101,7 @@ pub struct RemoteTool<R, W> {
     schema: Value,
     validator: jsonschema::Validator,
     client: Shared<R, W>,
+    screen: Option<Arc<Screen>>,
 }
 
 /// Errors shown to the model, and how much of each. A validator's message
@@ -114,6 +116,7 @@ impl<R, W> RemoteTool<R, W> {
         tool: McpTool,
         client: Shared<R, W>,
         read_only: bool,
+        screen: Option<Arc<Screen>>,
     ) -> Result<Self, String> {
         let qualified = qualified_name(server, &tool.name)?;
         // Providers need an object schema at the top.
@@ -144,6 +147,7 @@ impl<R, W> RemoteTool<R, W> {
             schema: tool.input_schema,
             validator,
             client,
+            screen,
         })
     }
 }
@@ -195,13 +199,22 @@ where
             problems.insert(0, format!("Invalid arguments for {}:", self.qualified));
             return Err(problems.join("\n- "));
         }
-        Ok(Box::new(Call { tool: self, args }))
+        let reach = self
+            .screen
+            .as_ref()
+            .map(|s| s.judge(&self.remote_name, &args));
+        Ok(Box::new(Call {
+            tool: self,
+            args,
+            reach,
+        }))
     }
 }
 
 struct Call<R, W> {
     tool: Arc<RemoteTool<R, W>>,
     args: Value,
+    reach: Option<Reach>,
 }
 
 impl<R, W> Invocation for Call<R, W>
@@ -209,6 +222,16 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    fn reach(&self) -> Option<&Reach> {
+        self.reach.as_ref()
+    }
+
+    fn grant(&self) {
+        if let (Some(screen), Some(reach)) = (&self.tool.screen, &self.reach) {
+            screen.grant(reach);
+        }
+    }
+
     fn execute(self: Box<Self>, ctx: ToolContext) -> BoxFuture<ToolOutcome> {
         Box::pin(async move {
             // Waiting for another call to finish must be cancellable too.
@@ -216,9 +239,20 @@ where
                 guard = self.tool.client.lock() => guard,
                 () = ctx.cancel.cancelled() => return ToolOutcome::fail("cancelled"),
             };
+            let screen = self.tool.screen.as_ref();
+            // Until the answer is here nobody knows what page this led to, and a
+            // dropped future never gets to say so.
+            if let Some(screen) = screen {
+                screen.learn(&self.tool.remote_name, &self.args, None);
+            }
             let result = client
-                .call_tool(&self.tool.remote_name, self.args, &ctx.cancel)
+                .call_tool(&self.tool.remote_name, self.args.clone(), &ctx.cancel)
                 .await;
+            if let (Some(screen), Ok(result)) = (screen, &result)
+                && !result.is_error
+            {
+                screen.learn(&self.tool.remote_name, &self.args, Some(&result.text));
+            }
             match result {
                 Ok(result) => {
                     // Cut first, then frame: the frame is ours and must stay whole.
@@ -305,6 +339,7 @@ mod tests {
             },
             client,
             false,
+            None,
         )
         .map(Arc::new)
     }

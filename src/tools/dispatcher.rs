@@ -9,8 +9,10 @@
 
 use super::registry::ToolRegistry;
 use super::tool::{Invocation, ToolContext, ToolOutcome, ToolRisk, truncate};
+use crate::mcp::screen::Verdict;
 use crate::providers::provider::ModelToolCall;
 use crate::security::allow::Allowed;
+use crate::security::command;
 use crate::security::commands::CommandRules;
 use crate::security::confine::Confine;
 use crate::security::destructive;
@@ -25,8 +27,17 @@ pub struct Checked {
     risk: ToolRisk,
     unconfined: bool,
     /// Set when "always" may be offered: the command it would be for.
-    can_remember: Option<String>,
+    can_remember: Option<Remember>,
     pub decision: PermissionDecision,
+}
+
+/// What an "always" would save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Remember {
+    /// This command in this folder, in the person's settings.
+    Command(String),
+    /// A website or an app, until this forge process ends. In words.
+    Place(String),
 }
 
 /// `confine`: set when the person has commands confined. `allowed`: what they
@@ -54,9 +65,19 @@ pub fn check(
     if let Some(command) = invocation.command() {
         // `bash` has one risk for everything from `ls` to `mkfs`. The text says
         // more, so the mode decides again with what it says.
-        let destroys = destructive::reason(command);
-        if let Some(why) = &destroys {
-            risk = ToolRisk::Destructive;
+        // Two readers, and either can raise the risk: `command` knows what
+        // programs do, `destructive` is the short list that also holds every
+        // `rm`. A miss in one is often a hit in the other.
+        let judged = command::judge(command);
+        let why = destructive::reason(command).or(judged.why.map(str::to_owned));
+        let destroys =
+            judged.risk == ToolRisk::Destructive || destructive::reason(command).is_some();
+        if let Some(why) = &why {
+            risk = if destroys {
+                ToolRisk::Destructive
+            } else {
+                judged.risk
+            };
             decision = decide(mode, risk);
             if let PermissionDecision::Ask { reason } = &mut decision {
                 reason.clone_from(why);
@@ -64,15 +85,16 @@ pub fn check(
         }
         // Only a question can become a yes here, so `plan` still refuses. The
         // person's own rules come after, and can make it a question again.
-        if destroys.is_none() && matches!(decision, PermissionDecision::Ask { .. }) {
+        if !destroys && matches!(decision, PermissionDecision::Ask { .. }) {
             if allowed.is_some_and(|a| a.permits(command)) {
                 decision = PermissionDecision::Allow;
             } else if let Some(confine) = confine {
                 decision = if confine.unasked() {
                     PermissionDecision::Allow
                 } else {
+                    let confined = "confined to what your settings allow";
                     PermissionDecision::Ask {
-                        reason: "confined to what your settings allow".into(),
+                        reason: why.map_or(confined.into(), |why| format!("{why}; {confined}")),
                     }
                 };
             }
@@ -91,12 +113,40 @@ pub fn check(
         // Only for a question the mode alone asked. The others are there to be
         // asked every time.
         if allowed.is_some()
-            && destroys.is_none()
+            && !destroys
             && !unconfined
             && matches!(decision, PermissionDecision::Ask { .. })
             && decision == by_mode
         {
-            can_remember = Some(command.to_owned());
+            can_remember = Some(Remember::Command(command.to_owned()));
+        }
+    }
+    if let Some(reach) = invocation.reach() {
+        // `RemoteEffect` stands for "forge cannot see what it does". Here it can.
+        match &reach.verdict {
+            Verdict::Reads => {
+                risk = ToolRisk::ReadOnly;
+                decision = decide(mode, risk);
+            }
+            // Not in `bypass`, which is for a machine that is thrown away.
+            Verdict::Refused(why) if mode != PermissionMode::Bypass => {
+                decision = PermissionDecision::Deny {
+                    reason: why.clone(),
+                };
+            }
+            Verdict::Granted | Verdict::Asks | Verdict::Refused(_) => {
+                risk = ToolRisk::RemoteEffect;
+                decision = decide(mode, risk);
+                // Only a question can become a yes, so `plan` still refuses.
+                if let PermissionDecision::Ask { reason } = &mut decision {
+                    if reach.verdict == Verdict::Granted {
+                        decision = PermissionDecision::Allow;
+                    } else {
+                        reason.clone_from(&reach.what);
+                        can_remember = reach.covers.clone().map(Remember::Place);
+                    }
+                }
+            }
         }
     }
     Ok(Checked {
@@ -113,14 +163,19 @@ impl Checked {
         self.risk
     }
 
-    /// The command an "always" would be for, when it may be offered.
-    pub fn can_remember(&self) -> Option<&str> {
-        self.can_remember.as_deref()
+    /// What an "always" would be for, when it may be offered.
+    pub fn can_remember(&self) -> Option<&Remember> {
+        self.can_remember.as_ref()
+    }
+
+    /// See `Invocation::grant`.
+    pub fn grant(&self) {
+        self.invocation.grant();
     }
 
     /// Only a person may allow this, never a worker on their behalf.
     pub fn needs_a_person(&self) -> bool {
-        self.risk == ToolRisk::Destructive || self.unconfined
+        self.risk == ToolRisk::Destructive || self.unconfined || self.invocation.reach().is_some()
     }
 
     /// See `Invocation::announce`.

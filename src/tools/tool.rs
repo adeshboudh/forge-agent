@@ -15,6 +15,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::events::EventPayload;
+use crate::mcp::screen::Reach;
 
 /// A boxed, sendable future. Needed wherever a trait object returns async work.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -28,7 +29,8 @@ pub enum ToolRisk {
     /// Runs on this machine and can reach anything from it. A command's text can
     /// still be read, which is how `Destructive` ones are found.
     ExternalEffect,
-    /// Runs somewhere else (an MCP server): nothing here can tell what it does.
+    /// Runs or sends something somewhere else, or nothing here can tell what it
+    /// does: an MCP server, `git push`, `curl ... | sh`.
     RemoteEffect,
     Destructive,
 }
@@ -159,6 +161,15 @@ pub trait Invocation: Send {
     fn unconfined(&self) -> Option<&str> {
         None
     }
+
+    /// What a call to a browser or desktop driver would touch (`mcp::screen`).
+    /// The dispatcher uses it in place of the tool's fixed risk.
+    fn reach(&self) -> Option<&Reach> {
+        None
+    }
+
+    /// The person said "always" to what `reach` covers.
+    fn grant(&self) {}
 }
 
 /// What a tool author writes. Every `TypedTool` is automatically a `Tool`.

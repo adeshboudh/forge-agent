@@ -299,3 +299,102 @@ async fn without_readonly_in_the_file_a_tool_stays_remote_effect() {
     assert_eq!(checked.risk(), ToolRisk::RemoteEffect);
     assert!(matches!(checked.decision, PermissionDecision::Deny { .. }));
 }
+
+/// Answers like Playwright MCP: ids 1 and 2 as above, then one snapshot.
+const BROWSER: &str = r####"
+read line
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"sh","version":"0"}}}'
+read line
+read line
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"browser_snapshot","inputSchema":{"type":"object"}},{"name":"browser_click","inputSchema":{"type":"object"}}]}}'
+read line
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"### Page\n- Page URL: http://localhost:8080/a\n### Snapshot r1\n```yaml\n- button \"Save\" [ref=e5]\n```"}]}}'
+read line
+"####;
+
+#[tokio::test]
+async fn a_browser_is_judged_by_what_a_call_touches() {
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(home.path().join(".forge-agent")).unwrap();
+    // `readOnly` on the same server must not win over the table.
+    let file = json!({"mcpServers": {"b": {
+        "command": "sh", "args": ["-c", BROWSER],
+        "screen": "playwright", "readOnly": ["browser_snapshot"],
+    }}});
+    fs::write(home.path().join(config::FILE), file.to_string()).unwrap();
+    let started = servers::start(&config::load(home.path()).servers).await;
+    assert!(
+        started
+            .warnings
+            .iter()
+            .any(|w| w.contains("readOnly is ignored")),
+        "{:?}",
+        started.warnings
+    );
+    let mut registry = ToolRegistry::default();
+    for tool in started.tools {
+        registry.register(tool).unwrap();
+    }
+    let rules = CommandRules::default();
+    let judge = |mode, name: &str, args| {
+        let Ok(checked) = check(&registry, mode, &rules, None, None, &call(name, args)) else {
+            panic!("{name} was refused as invalid");
+        };
+        checked
+    };
+    use PermissionMode::{Auto, Bypass, Plan, Work};
+
+    // Looking is free in every mode. Writing a file through the same tool is not.
+    for mode in [Plan, Work, Auto, Bypass] {
+        let look = judge(mode, "mcp__b__browser_snapshot", json!({}));
+        assert_eq!(look.decision, PermissionDecision::Allow, "{mode:?}");
+        assert_eq!(look.risk(), ToolRisk::ReadOnly);
+    }
+    let save = judge(
+        Auto,
+        "mcp__b__browser_snapshot",
+        json!({"filename": "a.md"}),
+    );
+    assert!(matches!(save.decision, PermissionDecision::Ask { .. }));
+    assert!(save.can_remember().is_none());
+
+    let look = judge(Work, "mcp__b__browser_snapshot", json!({}));
+    assert!(execute(look, ctx()).await.ok);
+
+    let click = |mode| judge(mode, "mcp__b__browser_click", json!({"target": "e5"}));
+    for mode in [Work, Auto] {
+        assert_eq!(
+            click(mode).decision,
+            PermissionDecision::Ask {
+                reason: "click button \"Save\" on http://localhost:8080".into()
+            }
+        );
+    }
+    assert!(click(Work).needs_a_person(), "never a sub-agent's to allow");
+    assert_eq!(click(Bypass).decision, PermissionDecision::Allow);
+
+    // "Always" reaches the next call, but never past `plan`.
+    let asked = click(Work);
+    assert!(asked.can_remember().is_some());
+    asked.grant();
+    assert_eq!(click(Work).decision, PermissionDecision::Allow);
+    assert!(matches!(
+        click(Plan).decision,
+        PermissionDecision::Deny { .. }
+    ));
+}
+
+#[test]
+fn an_unknown_driver_name_skips_the_server_and_says_so() {
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(home.path().join(".forge-agent")).unwrap();
+    let file = json!({"mcpServers": {"b": {"command": "sh", "screen": "selenium"}}});
+    fs::write(home.path().join(config::FILE), file.to_string()).unwrap();
+    let loaded = config::load(home.path());
+    assert!(loaded.servers.is_empty());
+    assert!(
+        loaded.warnings[0].contains("selenium"),
+        "{:?}",
+        loaded.warnings
+    );
+}
