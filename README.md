@@ -2,7 +2,7 @@
 <h1 align="center">forge</h1>
 
 <p align="center"><b>A coding agent for your terminal, written in Rust.</b><br>
-It explores your code, edits it, runs commands and tests, and asks before anything that changes your machine.</p>
+It explores your code, edits it, runs commands and tests, and asks before anything that cannot be undone.</p>
 
 <p align="center">
 <a href="https://github.com/adeshboudh/forge-agent/releases/latest">Releases</a> ·
@@ -26,8 +26,9 @@ Every run is a log you can read, resume and replay.
 - **Bring your own model.** Meta Model API, OpenAI, OpenRouter, DeepSeek, Groq, or a local model
   through Ollama. Any OpenAI-compatible server works. forge checks that a model can drive the agent
   before it saves it.
-- **Permissions in code, not in the prompt.** Changes and commands ask first. `plan` mode is read
-  only. A system prompt is not a security boundary, so the check is not in the prompt.
+- **Permissions in code, not in the prompt.** What cannot be undone or leaves your machine asks
+  first; with `--mode work`, every change does. `plan` mode is read only. A system prompt is not a
+  security boundary, so the check is not in the prompt.
 - **Runs you can leave.** `--detach` runs a session in the background. `forge tui` shows every
   session, lets you watch one, answer its approvals and steer it. Closing the screen never stops it.
 - **Sessions are event logs.** One JSON event per line, so a run can be resumed, replayed, costed
@@ -154,8 +155,8 @@ Ctrl-C stops the current run; Ctrl-D leaves.
 | `--mode` | What forge may do without asking |
 |---|---|
 | `plan` | Read only |
-| `work` (default) | Ask before every change (confined commands can be [an exception](docs/COMMANDS.md)) |
-| `auto` | Edit files and run commands. Asks before what cannot be undone (`rm`, `git reset --hard`), what leaves your machine (`git push`, a publish) and MCP tools. It judges a command by its text, so it catches accidents, not a hostile script: use `plan` for code you do not trust |
+| `work` | Ask before every change (confined commands can be [an exception](docs/COMMANDS.md)) |
+| `auto` (default) | Edit files and run commands. Asks before what cannot be undone (`rm`, `git reset --hard`), what leaves your machine (`git push`, a publish) and MCP tools. It judges a command by its text, so it catches accidents, not a hostile script: use `plan` for code you do not trust |
 
 `--dangerously-skip-permissions`, in place of `--mode`, asks nothing. Only for a disposable machine or container.
 

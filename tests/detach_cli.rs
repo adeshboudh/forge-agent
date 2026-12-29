@@ -81,7 +81,8 @@ async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
 /// Start a detached session and return its id.
 async fn detach(home: &Path, url: &str, prompt: &str) -> String {
     let mut command = forge(home, url, true);
-    command.args(["--detach", prompt]);
+    // `work` asks about every command, which is what these tests wait for.
+    command.args(["--mode", "work", "--detach", prompt]);
     let done = output(command).await;
     assert!(done.status.success(), "{}", text(&done.stderr));
     text(&done.stdout).trim().to_owned()

@@ -141,8 +141,10 @@ async fn with_nobody_to_ask_each_mode_runs_what_it_does_not_ask_about() {
     const SKIP: &str = "--dangerously-skip-permissions";
     let deletes = "touch marker.txt; rm -f other";
     for (mode, echo, delete) in [
-        (&[][..], false, false),
+        // No `--mode` is `auto`.
+        (&[][..], true, false),
         (&["--mode", "auto"], true, false),
+        (&["--mode", "work"], false, false),
         (&[SKIP], true, true),
     ] {
         assert_eq!(command_ran_unattended(mode).await, echo, "{mode:?} echo");

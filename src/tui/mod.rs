@@ -3956,7 +3956,7 @@ mod tests {
         let at = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap();
         let input_bottom = rows.iter().rposition(|r| r.contains('└')).unwrap();
         assert!(input_bottom < at("Size"), "{shown}");
-        assert!(at("Size") < at("How big?") && at("How big?") < at("▌ work"), "{shown}");
+        assert!(at("Size") < at("How big?") && at("How big?") < at("▌ auto"), "{shown}");
         // No keys on the screen: they are behind /keybindings.
         assert!(!shown.contains("Esc") && !shown.contains("Space"), "{shown}");
         assert!(!shown.contains("questions ·"), "no title bar: {shown}");
