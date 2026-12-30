@@ -1177,10 +1177,31 @@ impl App {
     /// A click on a button, or the wheel over the transcript. Only the left
     /// button, and only while nothing is covering the screen.
     fn on_mouse(&mut self, mouse: MouseEvent) {
+        let (column, row) = (mouse.column, mouse.row);
+        // The agent's questions leave the transcript in sight, and it may hold
+        // what the answer depends on: it still scrolls. Every other overlay
+        // covers it.
+        if self.subs.is_none()
+            && matches!(self.overlay, None | Some(Overlay::Ask(_)))
+            && let Screen::Watch(watch) = &mut self.screen
+        {
+            let wheel = matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown);
+            let jump = mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && watch.jump.get().is_some_and(|r| select::contains(r, (column, row)));
+            if wheel || jump {
+                // The rows move, and the selection is of cells: drop it.
+                self.select.clear();
+                if jump {
+                    watch.jump_to_latest();
+                } else {
+                    watch.scroll_wheel(mouse.kind == MouseEventKind::ScrollUp);
+                }
+                return;
+            }
+        }
         if self.overlay.is_some() {
             return;
         }
-        let (column, row) = (mouse.column, mouse.row);
         let area = match (&self.screen, &self.subs) {
             (_, Some(subs)) => subs.transcript(),
             (Screen::Watch(watch), None) => watch.transcript.get(),
@@ -1234,13 +1255,6 @@ impl App {
                 if self.select.finish() {
                     let text = self.picked.borrow().clone();
                     self.copy(text);
-                }
-            }
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if self.subs.is_none() => {
-                // The rows move, and the selection is of cells: drop it.
-                self.select.clear();
-                if let Screen::Watch(watch) = &mut self.screen {
-                    let _ = watch.scroll_wheel(mouse.kind == MouseEventKind::ScrollUp);
                 }
             }
             _ => {}
@@ -1411,7 +1425,7 @@ impl App {
                         "select; type to replace it, Ctrl+C copies it",
                     ),
                     (
-                        "PgUp PgDn",
+                        "PgUp PgDn · wheel",
                         "scroll the transcript; Home End too when the box is empty",
                     ),
                     ("//", "start a message with a slash"),
@@ -1555,6 +1569,13 @@ impl App {
             return Flow::Continue;
         }
         if let Some(Overlay::Ask(form)) = &mut self.overlay {
+            // The button is on screen beside the questions, so its key works.
+            if let Screen::Watch(watch) = &mut self.screen
+                && watch.keys.is(keymap::Bind::Latest, &key)
+            {
+                watch.jump_to_latest();
+                return Flow::Continue;
+            }
             let next = form.on_key(key);
             if let Some(notice) = form.take_notice() {
                 self.notify(notice);
@@ -1832,7 +1853,7 @@ fn draw_overlay(frame: &mut Frame, area: Rect, overlay: &Overlay, accounts: &acc
                     Span::styled(what.clone(), dim),
                 ])
             }));
-            lines.push(Line::raw(""));
+            // No blank line before it: the rows fill a 30-row screen exactly.
             lines.push(Line::styled(
                 format!("Change them in {file} (read at start; restart to apply)"),
                 dim,
@@ -3084,6 +3105,65 @@ mod tests {
         app.on_key(ctrl_v, Size::default());
         let Screen::Start { draft, .. } = &app.screen else { panic!() };
         assert_eq!(draft.raw(), "a\nb");
+    }
+
+    #[test]
+    fn the_wheel_scrolls_and_a_click_on_jump_to_latest_goes_back_to_the_end() {
+        use forge::session::EventLog;
+        use forge::agent::events::EventPayload;
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let mut app = fresh_with_model(dir.path(), &rt, Some("m"));
+        let sessions = dir.path().join("sessions");
+        {
+            let mut log = forge::session::store::JsonlSession::create(&sessions, "p1").unwrap();
+            for i in 0..60 {
+                let text = format!("message {i:02}");
+                log.append(0, EventPayload::UserMessage { text }).unwrap();
+            }
+        }
+        app.open("p1").unwrap();
+        app.tick();
+        let mouse = |app: &mut App, kind, (column, row)| {
+            app.on_mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
+        };
+        let button = |shown: &str| {
+            shown.lines().enumerate().find_map(|(y, l)| {
+                let at = l.find("Jump to latest")?;
+                Some((l[..at].chars().count() as u16, y as u16))
+            })
+        };
+        // The questions do not cover the transcript, so with them open the
+        // wheel, the button and its key all still work.
+        for asking in [false, true] {
+            if asking {
+                let question = serde_json::from_value(serde_json::json!({
+                    "question": "Which?", "header": "Pick",
+                    "options": [{"label": "a", "description": ""}, {"label": "b", "description": ""}]
+                }))
+                .unwrap();
+                app.overlay = Some(Overlay::Ask(Box::new(ask::Form::new(vec![question]))));
+            }
+            let end = render_at(&app, 120, 30);
+            assert!(end.contains("message 59") && button(&end).is_none(), "{end}");
+            mouse(&mut app, MouseEventKind::ScrollUp, (10, 10));
+            let up = render_at(&app, 120, 30);
+            assert!(!up.contains("message 59") && up.contains("message 55"), "{up}");
+            // A click beside the button is not a click on it.
+            let at = button(&up).expect("the button is up");
+            mouse(&mut app, MouseEventKind::Down(MouseButton::Left), (2, at.1));
+            mouse(&mut app, MouseEventKind::Up(MouseButton::Left), (2, at.1));
+            assert_eq!(render_at(&app, 120, 30), up);
+            mouse(&mut app, MouseEventKind::Down(MouseButton::Left), at);
+            assert_eq!(render_at(&app, 120, 30), end);
+            mouse(&mut app, MouseEventKind::ScrollUp, (10, 10));
+            app.on_key(
+                KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL),
+                Size::new(120, 30),
+            );
+            assert_eq!(render_at(&app, 120, 30), end);
+        }
+        assert!(matches!(app.overlay, Some(Overlay::Ask(_))), "still open");
     }
 
     #[test]

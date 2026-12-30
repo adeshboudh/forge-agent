@@ -239,6 +239,7 @@ is read at start, so restart to apply. Only chords (a modifier or a function key
 | `file_next` | Ctrl+Down, Alt+Down | Pick the next changed file. |
 | `hunk_prev` | Alt+[ | Previous hunk of the open diff. |
 | `hunk_next` | Alt+] | Next hunk of the open diff. |
+| `jump_to_latest` | Ctrl+End | Back to the newest line of the transcript, and follow it again. |
 
 ### 3.3 Fixed keys in the chat screen
 
@@ -249,7 +250,8 @@ is read at start, so restart to apply. Only chords (a modifier or a function key
 | Ctrl+Left / Ctrl+Right | Move the cursor by a word. |
 | Up / Down | Move the cursor between rows. On the first or last row: earlier / later message in the input history. Down again picks the sub-agents button. |
 | Shift with any of these, or a mouse drag | Select. Typing, pasting, Backspace or Delete replaces what is selected. A drag copies it on release; Ctrl+C copies it too (and only then goes back to meaning quit). |
-| PgUp / PgDn | Scroll the transcript (with a diff open, the diff). Home / End do too while the box is empty. |
+| PgUp / PgDn | Scroll the transcript (with a diff open, the diff). Home / End go to its two ends while the box is empty. |
+| Mouse wheel | Scroll the transcript, three lines a notch. While it is scrolled back a "Jump to latest" button shows under it: click it, or press Ctrl+End. |
 | Backspace, Delete and printable keys | Edit the message at the cursor. A pasted block counts as one letter. |
 | `//` | Start a message with a slash. |
 

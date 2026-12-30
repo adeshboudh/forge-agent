@@ -41,6 +41,7 @@ pub enum Bind {
     FileNext,
     HunkPrev,
     HunkNext,
+    Latest,
 }
 
 struct Info {
@@ -147,6 +148,12 @@ const ALL: &[Info] = &[
         name: "hunk_next",
         what: "next hunk of the open diff",
         defaults: &["Alt+]"],
+    },
+    Info {
+        bind: Bind::Latest,
+        name: "jump_to_latest",
+        what: "back to the newest line of the transcript",
+        defaults: &["Ctrl+End"],
     },
 ];
 
