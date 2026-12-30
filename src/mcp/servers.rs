@@ -12,12 +12,11 @@
 use std::sync::Arc;
 
 use tokio::process::{ChildStdin, ChildStdout};
-use tokio::sync::Mutex;
 
 use super::client::{McpClient, McpTool};
 use super::config::ServerConfig;
 use super::screen::Screen;
-use super::tool::RemoteTool;
+use super::tool::{Connection, RemoteTool};
 use crate::tools::tool::Tool;
 
 /// A server with hundreds of tools would flood every request. Past this, the
@@ -52,7 +51,7 @@ pub async fn start(servers: &[ServerConfig]) -> Started {
 
 /// The error, plus what the server said on stderr, on one line. A server's
 /// text is capped here as well as when it was read.
-fn explain(error: String, stderr: Vec<String>) -> String {
+pub(super) fn explain(error: String, stderr: Vec<String>) -> String {
     if stderr.is_empty() {
         return error;
     }
@@ -101,7 +100,7 @@ fn select_tools(
 
 async fn connect(server: &ServerConfig) -> Result<(Vec<Arc<dyn Tool>>, Vec<String>), String> {
     let mut client: McpClient<ChildStdout, ChildStdin> =
-        McpClient::spawn(&server.command, &server.args, &server.env, &server.pass_env)
+        McpClient::spawn(&server.command, &server.args, &server.env, &server.pass_env, None)
             .map_err(|e| format!("cannot start \"{}\": {e}", server.command))?;
     let listed = match async {
         client.initialize().await?;
@@ -137,7 +136,7 @@ async fn connect(server: &ServerConfig) -> Result<(Vec<Arc<dyn Tool>>, Vec<Strin
             listed.len()
         ));
     }
-    let shared = Arc::new(Mutex::new(client));
+    let shared = Connection::open(client);
     let screen = server.screen.map(|driver| Arc::new(Screen::new(driver)));
     if screen.is_some() && !server.read_only.is_empty() {
         notes.push(format!(

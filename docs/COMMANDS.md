@@ -135,9 +135,26 @@ It reads the command's text, so it misses a delete inside `python -c` or a scrip
 `~/.forge-agent/mcp.json`: a server gets only basic variables (`PATH`, `HOME`, `LANG` and the like), not your keys. To
 hand one on, name it: `"passEnv": ["GITHUB_TOKEN"]`. `"env": {"NAME": "value"}` sets one directly.
 
+#### The browser
+
+The agent has a browser as one of its tools, with nothing to set up: it can open a page (the app it is building on
+`localhost`, or a website), read it, click, type, press keys, and read the console and the list of requests.
+
+- It needs Node.js and an installed Chrome, Edge, Brave, Chromium or Vivaldi, looked for in that order. Without them the
+  agent does not have the tools. Firefox and Safari cannot be used.
+- The window has its own pointer, so your mouse does not move, and an empty profile, so it is signed in nowhere. The
+  profile is gone when the session ends.
+- Nothing starts until the agent first uses it. The first time ever, `npx` downloads the driver
+  ([Playwright MCP](https://github.com/microsoft/playwright-mcp), a fixed version) from npm.
+- `auto` does not ask about pages on `localhost`, `127.x.x.x` or `[::1]`, as it does not about `curl localhost`. `work` asks. Any other
+  website is asked about in both, once if you answer "always"; a key press or a dialog there is asked about every time.
+- The agent reads the page as text. It cannot see colors, layout or pictures yet.
+- `FORGE_BROWSER=off` takes the tools away; `FORGE_BROWSER=/path/to/program` picks another Chromium browser. A Playwright
+  server of your own in `mcp.json` (below) replaces this one.
+
 #### Browsers and desktop apps
 
-Add `"screen": "playwright"` ([Playwright MCP](https://github.com/microsoft/playwright-mcp)) or `"screen": "cua"`
+For other options of the browser driver, or for desktop apps, add `"screen": "playwright"` ([Playwright MCP](https://github.com/microsoft/playwright-mcp)) or `"screen": "cua"`
 ([Cua Driver](https://github.com/trycua/cua), started with `--text-only`) to a server in `mcp.json`. Forge then asks about
 what a call touches, such as `click button "Save" on https://example.com`, and not only about a tool's name.
 

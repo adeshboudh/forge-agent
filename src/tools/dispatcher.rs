@@ -138,8 +138,12 @@ pub fn check(
                     reason: why.clone(),
                 };
             }
-            Verdict::Granted | Verdict::Asks | Verdict::Refused(_) => {
-                risk = ToolRisk::RemoteEffect;
+            Verdict::Granted | Verdict::Local | Verdict::Asks | Verdict::Refused(_) => {
+                risk = if reach.verdict == Verdict::Local {
+                    ToolRisk::ExternalEffect
+                } else {
+                    ToolRisk::RemoteEffect
+                };
                 decision = decide(mode, risk);
                 // Only a question can become a yes, so `plan` still refuses.
                 if let PermissionDecision::Ask { reason } = &mut decision {

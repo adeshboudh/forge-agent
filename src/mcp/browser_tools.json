@@ -1,0 +1,280 @@
+[
+ {
+  "name": "browser_navigate",
+  "description": "Open an address in a real browser window on the user's computer. Use it to see and test a web page: one you are building (start its server first, then open http://localhost:PORT) or any website. The window has its own empty profile, signed in nowhere, and its own pointer: the user's mouse does not move. file: addresses are blocked; serve the folder over http instead. Then call browser_snapshot to see the page.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "url": {
+     "type": "string",
+     "description": "The URL to navigate to"
+    }
+   },
+   "required": [
+    "url"
+   ],
+   "additionalProperties": false
+  }
+ },
+ {
+  "name": "browser_snapshot",
+  "description": "Read the current page as a tree of its texts, buttons, links and fields. Each has a ref such as e5, which is the `target` for browser_click, browser_type and the others. Take a new one after the page changes. This is text: colors, layout and images are not in it.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "target": {
+     "description": "Exact target element reference from the page snapshot, or a unique element selector",
+     "type": "string"
+    },
+    "depth": {
+     "description": "Limit the depth of the snapshot tree",
+     "type": "number"
+    },
+    "boxes": {
+     "description": "Include each element's bounding box as [box=x,y,width,height] in the snapshot. Coordinates are viewport-relative, in CSS pixels (Element.getBoundingClientRect)",
+     "type": "boolean"
+    }
+   },
+   "additionalProperties": false
+  }
+ },
+ {
+  "name": "browser_click",
+  "description": "Click an element of the page",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "target": {
+     "type": "string",
+     "description": "Exact target element reference from the page snapshot, or a unique element selector"
+    },
+    "doubleClick": {
+     "description": "Whether to perform a double click instead of a single click",
+     "type": "boolean"
+    },
+    "button": {
+     "description": "Button to click, defaults to left",
+     "type": "string",
+     "enum": [
+      "left",
+      "right",
+      "middle"
+     ]
+    },
+    "modifiers": {
+     "description": "Modifier keys to press",
+     "type": "array",
+     "items": {
+      "type": "string",
+      "enum": [
+       "Alt",
+       "Control",
+       "ControlOrMeta",
+       "Meta",
+       "Shift"
+      ]
+     }
+    }
+   },
+   "required": [
+    "target"
+   ],
+   "additionalProperties": false
+  }
+ },
+ {
+  "name": "browser_type",
+  "description": "Type text into a field of the page",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "target": {
+     "type": "string",
+     "description": "Exact target element reference from the page snapshot, or a unique element selector"
+    },
+    "text": {
+     "type": "string",
+     "description": "Text to type into the element"
+    },
+    "submit": {
+     "description": "Whether to submit entered text (press Enter after)",
+     "type": "boolean"
+    },
+    "slowly": {
+     "description": "Whether to type one character at a time. Useful for triggering key handlers in the page. By default entire text is filled in at once.",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "target",
+    "text"
+   ],
+   "additionalProperties": false
+  }
+ },
+ {
+  "name": "browser_select_option",
+  "description": "Select an option in a dropdown",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "target": {
+     "type": "string",
+     "description": "Exact target element reference from the page snapshot, or a unique element selector"
+    },
+    "values": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "Array of values to select in the dropdown. This can be a single value or multiple values."
+    }
+   },
+   "required": [
+    "target",
+    "values"
+   ],
+   "additionalProperties": false
+  }
+ },
+ {
+  "name": "browser_hover",
+  "description": "Point at an element of the page without clicking",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "target": {
+     "type": "string",
+     "description": "Exact target element reference from the page snapshot, or a unique element selector"
+    }
+   },
+   "required": [
+    "target"
+   ],
+   "additionalProperties": false
+  }
+ },
+ {
+  "name": "browser_press_key",
+  "description": "Press a key, in whatever has the focus on the page. To send a form, prefer browser_type with submit",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "key": {
+     "type": "string",
+     "description": "Name of the key to press or a character to generate, such as `ArrowLeft` or `a`"
+    }
+   },
+   "required": [
+    "key"
+   ],
+   "additionalProperties": false
+  }
+ },
+ {
+  "name": "browser_wait_for",
+  "description": "Wait for a text to appear or disappear, or for a time to pass",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "time": {
+     "description": "The time to wait in seconds, at most 30. When combined with text or textGone, serves as a timeout for them instead of the default action timeout",
+     "type": "number"
+    },
+    "text": {
+     "description": "The text to wait for",
+     "type": "string"
+    },
+    "textGone": {
+     "description": "The text to wait for to disappear",
+     "type": "string"
+    }
+   },
+   "additionalProperties": false
+  }
+ },
+ {
+  "name": "browser_console_messages",
+  "description": "Read what the page wrote to the browser console, such as JavaScript errors",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "level": {
+     "default": "info",
+     "description": "Level of the console messages to return. Each level includes the messages of more severe levels. Defaults to \"info\".",
+     "type": "string",
+     "enum": [
+      "error",
+      "warning",
+      "info",
+      "debug"
+     ]
+    },
+    "all": {
+     "description": "Return all console messages since the beginning of the session, not just since the last navigation. Defaults to false.",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "level"
+   ],
+   "additionalProperties": false
+  }
+ },
+ {
+  "name": "browser_network_requests",
+  "description": "List the requests the page made and their status, to find one that failed",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "static": {
+     "default": false,
+     "description": "Whether to include successful static resources like images, fonts, scripts, etc. Defaults to false.",
+     "type": "boolean"
+    },
+    "filter": {
+     "description": "Only return requests whose URL matches this regexp (e.g. \"/api/.*user\").",
+     "type": "string"
+    },
+    "all": {
+     "description": "Include retained network requests from earlier navigations, not just since the last navigation. Defaults to false.",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "static"
+   ],
+   "additionalProperties": false
+  }
+ },
+ {
+  "name": "browser_handle_dialog",
+  "description": "Answer an alert, confirm or prompt dialog. Nothing else works on the page while one is open",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "accept": {
+     "type": "boolean",
+     "description": "Whether to accept the dialog."
+    },
+    "promptText": {
+     "description": "The text of the prompt in case of a prompt dialog.",
+     "type": "string"
+    }
+   },
+   "required": [
+    "accept"
+   ],
+   "additionalProperties": false
+  }
+ },
+ {
+  "name": "browser_close",
+  "description": "Close the browser when you are done with it",
+  "inputSchema": {
+   "type": "object",
+   "properties": {},
+   "additionalProperties": false
+  }
+ }
+]

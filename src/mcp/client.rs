@@ -21,6 +21,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -242,11 +243,13 @@ const INHERITED: &[&str] = &[
 impl McpClient<ChildStdout, ChildStdin> {
     /// Starts `program` and talks to it over its stdin and stdout. It gets the
     /// `INHERITED` variables, those named in `pass_env`, and `env` on top.
+    /// `cwd` is where it runs; `None` is where forge does.
     pub fn spawn(
         program: &str,
         args: &[String],
         env: &[(String, String)],
         pass_env: &[String],
+        cwd: Option<&Path>,
     ) -> Result<Self, McpError> {
         let inherited = INHERITED
             .iter()
@@ -263,6 +266,9 @@ impl McpClient<ChildStdout, ChildStdin> {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
         let mut child = command.spawn()?;
         let stdin = child.stdin.take().ok_or(McpError::Closed)?;
         let stdout = child.stdout.take().ok_or(McpError::Closed)?;
@@ -819,7 +825,7 @@ mod tests {
             printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo"}]}}'
         "#;
         let mut client =
-            McpClient::spawn("sh", &["-c".to_owned(), script.to_owned()], &[], &[]).unwrap();
+            McpClient::spawn("sh", &["-c".to_owned(), script.to_owned()], &[], &[], None).unwrap();
         client.initialize().await.unwrap();
         let tools = client.list_tools().await.unwrap();
         assert_eq!(tools.len(), 1);
@@ -842,6 +848,7 @@ mod tests {
             ],
             &[("SET_BY_USER".to_owned(), "yes".to_owned())],
             &["CARGO_PKG_NAME".to_owned()],
+            None,
         )
         .unwrap();
         for _ in 0..200 {

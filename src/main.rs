@@ -1113,6 +1113,12 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
             }
         }
     }
+    // Known to the model from the start, started by its first call.
+    for tool in forge::mcp::browser::tools(&home, &mcp.servers) {
+        if let Err(note) = registry.register(tool) {
+            mcp_notes.push(note);
+        }
+    }
     if !worker {
         for note in &mcp_notes {
             eprintln!("forge: {note}");
