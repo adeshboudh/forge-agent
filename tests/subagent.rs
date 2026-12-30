@@ -667,3 +667,43 @@ async fn the_workspace_is_stored_before_a_worker_starts() {
         .collect();
     assert_eq!(order, ["stored", "worker", "stored again"]);
 }
+
+#[tokio::test]
+async fn a_worker_follows_the_projects_rules_and_still_not_the_parents_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(FakeProvider::new(vec![
+        spawn("explorer"),
+        says("found"),
+        says("done"),
+    ]));
+    let rules = forge::agent::instructions::Instructions {
+        paths: vec!["AGENTS.md".into()],
+        text: "RULE: never touch the lexer".into(),
+    };
+    let tool = Subagent::new(
+        provider.clone(),
+        dir.path().join("sessions"),
+        "p1".into(),
+        profiles(dir.path(), &[("explorer", EXPLORER)]),
+        dir.path().to_owned(),
+    )
+    .unwrap()
+    .with_instructions(Some(rules));
+    let mut registry = ToolRegistry::default();
+    registry.register(Arc::new(tool)).unwrap();
+    let (sender, _) = tokio::sync::mpsc::channel(1);
+    // The parent itself is given none, so the text can only come from the tool.
+    let config = RunConfig::new("fake-1", dir.path().to_owned());
+    Runtime::new(provider.clone(), Arc::new(registry), config)
+        .run("PARENT-TASK", &mut MemoryLog::default(), sender, CancellationToken::new())
+        .await
+        .unwrap();
+
+    let requests = provider.requests();
+    let forge::providers::provider::ModelMessage::System { content } = &requests[1].messages[0]
+    else {
+        panic!("the system prompt comes first");
+    };
+    assert!(content.contains("never touch the lexer"), "{content}");
+    assert!(!format!("{:?}", requests[1].messages).contains("PARENT-TASK"));
+}

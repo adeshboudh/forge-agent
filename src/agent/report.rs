@@ -13,6 +13,42 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::events::{Event, EventPayload};
 
+/// The first line of the record. What follows the last one is forge's: a worker
+/// can write this line too, but only before it.
+const MARKER: &str = "--- forge's record of this worker, from its log and not its words ---";
+const CHANGED: &str = "files changed: ";
+
+/// A `subagent` result as (the worker's words, forge's record of it). The
+/// record is empty when there is none.
+pub fn split(result: &str) -> (&str, &str) {
+    result.split_at(result.rfind(MARKER).unwrap_or(result.len()))
+}
+
+/// The paths in a record's `files changed` line.
+///
+/// Read back from the text `facts` wrote, so that the log needs no second copy
+/// of the list and older logs work too. NAIVE: a file whose own name contains
+/// ` (1 edit), ` would be read as two.
+pub fn changed_files(record: &str) -> Vec<&str> {
+    let Some(mut rest) = record.lines().find_map(|l| l.strip_prefix(CHANGED)) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    while !rest.is_empty() {
+        let (entry, next) = [" edit), ", " edits), "]
+            .iter()
+            .filter_map(|end| rest.find(end).map(|at| (at, at + end.len())))
+            .min()
+            .map_or((rest, ""), |(at, after)| (&rest[..at], &rest[after..]));
+        // "none" has no count, so it is not a path.
+        if let Some((path, _)) = entry.rsplit_once(" (") {
+            paths.push(path);
+        }
+        rest = next;
+    }
+    paths
+}
+
 /// A short block of facts for the manager, to follow the worker's report.
 pub fn facts(history: &[Event]) -> String {
     let mut calls: HashMap<&str, (&str, &serde_json::Value)> = HashMap::new();
@@ -52,8 +88,7 @@ pub fn facts(history: &[Event]) -> String {
             .join(", ")
     };
     let mut text = format!(
-        "--- forge's record of this worker, from its log and not its words ---\n\
-         files changed: {files}\nfiles read: {read}\ntool calls: {total}, {failed} failed"
+        "{MARKER}\n{CHANGED}{files}\nfiles read: {read}\ntool calls: {total}, {failed} failed"
     );
     if refused_edits > 0 {
         text.push_str(&format!("\nedits that did not go through: {refused_edits}"));
