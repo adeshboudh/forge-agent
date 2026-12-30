@@ -34,7 +34,7 @@ use tokio::process::Command;
 
 use crate::agent::events::{Event, EventPayload};
 use crate::agent::hooks::find_program;
-use crate::platform::create_private_dir;
+use crate::platform::{create_private_dir, plain};
 use crate::session::state::is_held;
 use crate::session::store::{JsonlSession, check_id};
 use crate::session::{EventLog, last_cwd};
@@ -63,6 +63,9 @@ impl Snapshots {
     pub fn new(home: &Path, workspace: &Path, session: &str) -> Result<Self, String> {
         let real = |p: &Path| {
             p.canonicalize()
+                // Git is given these paths, and names from git (`src/a.txt`)
+                // are joined to them. On Windows neither works with `\\?\`.
+                .map(|p| plain(&p))
                 .map_err(|e| format!("{}: {e}", p.display()))
         };
         let (home, workspace) = (real(home)?, real(workspace)?);
