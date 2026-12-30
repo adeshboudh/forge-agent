@@ -175,9 +175,26 @@ fn managed_elsewhere(exe: &Path) -> Option<&'static str> {
         )
     } else if has("target") {
         Some("this is a development build. Rebuild it with cargo instead.")
+    } else if in_scoop(exe) {
+        Some("this forge was installed with Scoop. Update it with: scoop update forge-agent")
     } else {
         None
     }
+}
+
+/// Scoop keeps each version in `<root>/apps/<app>/<version>/`, and `current`
+/// there is a link that canonicalize follows. The root can be any folder
+/// (`$env:SCOOP`), so this looks at the shape and not for the word "scoop". The
+/// version is part of the shape so that a person's own `apps/forge-agent/bin`
+/// still updates.
+fn in_scoop(exe: &Path) -> bool {
+    let mut above = exe
+        .ancestors()
+        .skip(1)
+        .map(|dir| dir.file_name().and_then(|name| name.to_str()).unwrap_or(""));
+    above.next().is_some_and(|name| parse(name).is_some())
+        && above.next() == Some("forge-agent")
+        && above.next() == Some("apps")
 }
 
 /// The newest release's tag. `FORGE_UPDATE_URL` replaces the address so tests
@@ -335,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn cargo_and_development_builds_are_left_alone() {
+    fn package_managers_and_development_builds_are_left_alone() {
         let note = |p: &str| managed_elsewhere(Path::new(p));
         assert!(
             note("/home/a/.cargo/bin/forge")
@@ -354,6 +371,18 @@ mod tests {
         ] {
             assert!(note(npm).unwrap().contains("npm install -g forge-agent"), "{npm}");
         }
+        // The second is a root the person chose, with no "scoop" in it.
+        for scoop in [
+            "C:/Users/a/scoop/apps/forge-agent/0.3.0/forge.exe",
+            "D:/tools/apps/forge-agent/0.3.0-rc.1/forge.exe",
+        ] {
+            assert!(
+                note(scoop).unwrap().contains("scoop update forge-agent"),
+                "{scoop}"
+            );
+        }
+        assert_eq!(note("/home/a/apps/forge-agent/bin/forge"), None);
+        assert_eq!(note("D:/apps/other/0.3.0/forge.exe"), None);
         assert_eq!(note("/home/a/.local/bin/forge"), None);
         assert_eq!(note("/usr/local/bin/forge"), None);
     }

@@ -79,8 +79,8 @@ bun add -g forge-agent
 Or build it: `cargo install --git https://github.com/adeshboudh/forge-agent` (Rust 1.91 or newer).
 
 Read a script before piping it to a shell. The checksum catches a corrupted download, not a
-compromised release. To update later, run `forge update`. It leaves a cargo-installed, npm- or bun-installed, or
-development build alone and says which command to use instead.
+compromised release. To update later, run `forge update`. It leaves a forge from cargo,
+npm, bun, Homebrew or Scoop, or a development build, alone and says which command to use instead.
 
 The terminal interface says when there is a newer release, on the start screen and after you quit. It asks GitHub at most
 once a day and installs nothing by itself. `FORGE_UPDATE_URL=off` turns the check off.
