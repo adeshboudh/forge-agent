@@ -356,3 +356,24 @@ async fn tty_waits_for_the_start_screen(tty: &mut Tty) {
     tty.wait_for("forge").await;
     tokio::time::sleep(Duration::from_millis(400)).await;
 }
+
+/// The check runs in the background, so the notice appears on a screen that is
+/// already up; and again after quitting, where the command can be typed.
+#[tokio::test]
+async fn a_newer_release_is_said_on_the_start_screen_and_after_quitting() {
+    let home = tempfile::tempdir().unwrap();
+    let reply = json!({"tag_name": "v99.1.2"}).to_string();
+    let mock = support::serve(vec![(200, reply)]).await;
+    let env = [("FORGE_UPDATE_URL", mock.url.as_str())];
+    // The second start is within a day, and the mock has one answer only: what
+    // it shows comes from the file.
+    for _ in 0..2 {
+        let mut tty = Tty::forge(home.path(), &env, &["tui"]);
+        tty.wait_for("99.1.2").await;
+        let before = tty.screen().len();
+        tty.send(b"/exit\r");
+        assert_eq!(tty.exit_code().await, 0);
+        tty.wait_after(before, "Update with: forge update").await;
+    }
+    assert_eq!(mock.seen.lock().unwrap().len(), 1, "asked once");
+}

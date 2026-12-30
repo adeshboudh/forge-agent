@@ -82,6 +82,9 @@ Read a script before piping it to a shell. The checksum catches a corrupted down
 compromised release. To update later, run `forge update`. It leaves a cargo-installed, npm- or bun-installed, or
 development build alone and says which command to use instead.
 
+The terminal interface says when there is a newer release, on the start screen and after you quit. It asks GitHub at most
+once a day and installs nothing by itself. `FORGE_UPDATE_URL=off` turns the check off.
+
 ## Quick start
 
 ```bash

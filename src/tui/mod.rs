@@ -190,6 +190,8 @@ struct App {
     /// Branch and directory for the start screen's header, read on the
     /// refresh timer. `None` when turned off in /config.
     start_place: Option<workspace::Place>,
+    /// A newer forge than this one, as `1.2.3`.
+    newer: Option<String>,
     /// What the start screen says is in use: the chosen model, read from the
     /// selection file when the readings refresh, not on every frame.
     start_model: Option<String>,
@@ -277,6 +279,7 @@ impl App {
             reading: Reading::default(),
             cpu_history: Vec::new(),
             start_place: None,
+            newer: None,
             start_esc: None,
             quit_armed: None,
             kill_armed: None,
@@ -429,6 +432,8 @@ impl App {
             self.cpu_history.push(cpu);
         }
         self.start_model = chosen_model(&self.accounts.dir);
+        // The check runs in the background, so its answer may come any second.
+        self.newer = crate::update::available(&self.accounts.dir);
         // Read again every second, not once: the agent can switch branches,
         // and a toggle in /config (or an edit of settings.json) applies live.
         let show =
@@ -752,6 +757,15 @@ impl App {
                         Span::raw(self.start_model().to_owned()),
                     ]),
                     Line::from(Span::styled(self.cwd_path.clone(), dim)),
+                    // A line and not a pop-up: it must not stand between a
+                    // person and the box they came to type in. "Quit", because
+                    // typed here the command would go to the model.
+                    Line::from(Span::styled(
+                        self.newer.as_ref().map_or_else(String::new, |v| {
+                            format!("v{v} is out · quit and run: forge update")
+                        }),
+                        Style::new().fg(Color::Rgb(0x8f, 0xbf, 0x7f)),
+                    )),
                 ]),
                 text,
             );
@@ -2360,6 +2374,24 @@ mod tests {
         app.next_refresh = Instant::now();
         app.tick();
         assert!(app.start_place.is_none());
+    }
+
+    #[test]
+    fn a_newer_release_is_said_under_the_version_and_typing_does_not_clear_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let mut app = fresh_with_model(dir.path(), &rt, Some("m"));
+        assert!(!render_at(&app, 100, 30).contains("is out"));
+        app.newer = Some("9.8.7".into());
+        app.on_key(press(KeyCode::Char('x')), SCREEN);
+        for width in [60, 80, 100, 120] {
+            let shown = render_at(&app, width, 30);
+            assert!(
+                shown.contains("v9.8.7 is out · quit and run: forge update"),
+                "{shown}"
+            );
+        }
+        println!("{}", render_at(&app, 100, 16));
     }
 
     #[test]

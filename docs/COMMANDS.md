@@ -45,7 +45,7 @@ prompt-file flag); they are not for typing.
 | Command | What it does |
 |---|---|
 | `forge agents` | List the other agent programs installed here (Claude Code, Codex, OpenCode). Nothing is run to find them. |
-| `forge update` | Replace this forge with the latest release. |
+| `forge update` | Replace this forge with the latest release. `forge tui` checks for one at most once a day and says so; `FORGE_UPDATE_URL=off` stops that check. |
 
 ### Plugins (`~/.forge-agent/plugins/<name>/`)
 
