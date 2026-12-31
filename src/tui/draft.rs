@@ -138,6 +138,33 @@ impl Draft {
         self.remove(range);
     }
 
+    /// Backspace and Delete, and with Ctrl a whole word. False when the key is
+    /// neither. Ctrl+H counts as Ctrl+Backspace: it is what most Unix terminals
+    /// send for it.
+    pub fn on_erase(&mut self, key: &KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let word = ctrl && self.selection().is_none();
+        match key.code {
+            KeyCode::Char('h') if key.modifiers == KeyModifiers::CONTROL => {}
+            KeyCode::Backspace => {}
+            KeyCode::Delete if word => {
+                self.remove(self.cursor..self.word_right());
+                return true;
+            }
+            KeyCode::Delete => {
+                self.delete();
+                return true;
+            }
+            _ => return false,
+        }
+        if word {
+            self.remove(self.word_left()..self.cursor);
+        } else {
+            self.pop();
+        }
+        true
+    }
+
     fn remove(&mut self, range: Range<usize>) {
         let start = range.start;
         self.text.replace_range(range, "");
@@ -845,6 +872,41 @@ mod tests {
         d.on_move(&with(KeyCode::Right, KeyModifiers::CONTROL));
         d.push('Z');
         assert_eq!(d, "cargo YtestZ --Xall");
+    }
+
+    #[test]
+    fn ctrl_with_backspace_or_delete_removes_a_word() {
+        let back = with(KeyCode::Backspace, KeyModifiers::CONTROL);
+        let delete = with(KeyCode::Delete, KeyModifiers::CONTROL);
+        let mut d = draft("cargo test --all");
+        assert!(d.on_erase(&back));
+        assert_eq!(d, "cargo test --");
+        // As most Unix terminals send it.
+        d.on_erase(&with(KeyCode::Char('h'), KeyModifiers::CONTROL));
+        assert_eq!(d, "cargo ");
+        d.on_move(&key(KeyCode::Home));
+        d.on_erase(&back);
+        assert_eq!(d, "cargo ", "nothing before the cursor");
+        let mut d = draft("one two three");
+        d.on_move(&key(KeyCode::Home));
+        d.on_erase(&delete);
+        assert_eq!(d, " two three");
+        d.on_erase(&delete);
+        assert_eq!(d, " three");
+        // A selection is what goes, not the word beside it.
+        d.on_move(&with(KeyCode::Right, KeyModifiers::SHIFT));
+        d.on_erase(&delete);
+        assert_eq!(d, "three");
+        // Without Ctrl, Shift or not, it is one letter.
+        d.on_erase(&with(KeyCode::Delete, KeyModifiers::SHIFT));
+        assert_eq!(d, "hree");
+        // A pasted block is one word. Other keys are not ours.
+        let mut d = draft("see ");
+        d.paste("1\n2\n3\n4\n5\n6");
+        d.on_erase(&back);
+        assert_eq!(d, "see ");
+        assert!(!d.on_erase(&key(KeyCode::Char('h'))));
+        assert_eq!(d, "see ");
     }
 
     #[test]

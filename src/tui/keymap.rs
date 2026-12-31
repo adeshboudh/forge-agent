@@ -68,13 +68,13 @@ const ALL: &[Info] = &[
     Info {
         bind: Bind::Interrupt,
         name: "interrupt",
-        what: "deny, close the diff, or interrupt; twice clears typing",
+        what: "close, deny or stop the agent; twice: clear typing, or undo",
         defaults: &["Esc"],
     },
     Info {
         bind: Bind::Cancel,
         name: "cancel",
-        what: "cancel the run (same as interrupt)",
+        what: "stop the agent, whatever is typed",
         defaults: &["F4"],
     },
     Info {
