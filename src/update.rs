@@ -13,6 +13,7 @@
 //! download, not a compromised release. Production updaters verify a signature
 //! (minisign, cosign) against a key shipped inside the binary. Not done yet.
 
+use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
 #[cfg(unix)]
@@ -125,6 +126,11 @@ pub async fn update() -> ExitCode {
         .ok()
         .filter(|url| url != "off")
         .unwrap_or_else(|| LATEST.into());
+    // Usually a blink, but it may take 30 s. Only for a person: a script that
+    // keeps stderr has no use for it.
+    if std::io::stderr().is_terminal() {
+        eprintln!("checking for a newer forge...");
+    }
     let tag = match latest_tag(&url).await {
         Ok(tag) => tag,
         Err(error) => {

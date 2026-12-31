@@ -66,7 +66,9 @@ trap 'rm -rf "$tmp"' EXIT INT TERM
 
 name="forge-$target.tar.gz"
 printf 'downloading %s\n' "$base/$name"
-curl -fsSL "$base/$name"        -o "$tmp/$name"        || fail "download failed (is there a release for $target?)"
+# A bar for a person to watch; quiet in a pipe or a log.
+if [ -t 2 ]; then show=--progress-bar; else show=-sS; fi
+curl -fL "$show" "$base/$name"  -o "$tmp/$name"        || fail "download failed (is there a release for $target?)"
 curl -fsSL "$base/$name.sha256" -o "$tmp/$name.sha256" || fail "checksum download failed"
 
 want="$(cut -d' ' -f1 "$tmp/$name.sha256")"

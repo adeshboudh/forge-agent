@@ -65,9 +65,12 @@ const SIDEBAR_MIN_SCREEN: u16 = 100;
 /// distinct key press, which the design traded away for one-key answers.
 const ALLOW_GUARD: Duration = Duration::from_millis(500);
 
-/// Two Esc presses this close together are one double-Esc: the second clears
-/// what is typed. NAIVE: a fixed window, as with `ALLOW_GUARD`.
-pub(super) const DOUBLE_ESC: Duration = Duration::from_millis(500);
+/// Two Esc presses this close together, with no other key between them, are one
+/// double-Esc. Long enough to read what the first one says the second will do.
+pub(super) const DOUBLE_ESC: Duration = Duration::from_millis(1500);
+/// After an Esc that closed or cleared something, another one this soon is the
+/// same burst of presses, not a wish to stop the agent.
+const ESC_BURST: Duration = Duration::from_millis(500);
 
 pub(super) const AMBER: Color = Color::Rgb(0xf0, 0xa0, 0x4b);
 /// The logo's spark colour (docs/brand/BRAND.md).
@@ -181,6 +184,8 @@ pub enum Action {
     },
     /// Open the sub-agents screen (Enter on the selected button).
     OpenSubagents,
+    /// Ask about undoing the last run, as `/undo` does.
+    Undo,
 }
 
 /// The last `n` characters of `text`, found from the end: the box shows where
@@ -279,8 +284,10 @@ pub struct Watch {
     model: Option<String>,
     /// The permission mode the latest run started in, for the header.
     mode: Option<String>,
-    /// When Esc was last pressed, for telling a double-Esc from two single ones.
+    /// When an Esc was pressed that is the first half of a double-Esc.
     last_esc: Option<Instant>,
+    /// When an Esc last did something else (closed, cleared, denied, stopped).
+    esc_used: Option<Instant>,
     /// Which key does what (`keybindings.json`).
     pub(super) keys: Keymap,
     /// The sub-agents this session has started, oldest first.
@@ -363,6 +370,7 @@ impl Watch {
             model: None,
             mode: None,
             last_esc: None,
+            esc_used: None,
             keys: Keymap::default(),
             subagents: Vec::new(),
             history: Vec::new(),
@@ -1008,7 +1016,98 @@ impl Watch {
         self.diff_scroll = starts.get(next).copied().unwrap_or(0);
     }
 
+    #[cfg(test)]
+    pub(super) fn run_again_for_test(&mut self) {
+        self.ended = None;
+        self.state = Some(SessionState::Running);
+    }
+
+    /// The app closed something of its own (a pop-up, another screen) with Esc.
+    pub(super) fn esc_was_used(&mut self) {
+        self.last_esc = None;
+        self.esc_used = Some(Instant::now());
+    }
+
+    /// Esc does one thing, the innermost that applies:
+    ///
+    /// 1. an open diff closes;
+    /// 2. with text in the box it belongs to the text: twice clears it, and
+    ///    neither press reaches the agent or its question;
+    /// 3. an open question is denied (the safe answer, so never delayed);
+    /// 4. a live run is interrupted;
+    /// 5. a finished one offers undo, on the second press.
+    ///
+    /// Until 0.3.1 a single Esc interrupted even with text in the box, so
+    /// clearing a half-typed message also stopped the agent. The price of the
+    /// change: with text typed, stopping takes the `cancel` key (F4), which the
+    /// hint names. Leaving never stops the session: that is Ctrl-C.
+    fn on_esc(&mut self) -> Action {
+        let within = |at: Option<Instant>, window| at.is_some_and(|at| at.elapsed() < window);
+        let second = within(self.last_esc.take(), DOUBLE_ESC);
+        if self.diff_open {
+            self.diff_open = false;
+            self.esc_was_used();
+            return Action::None;
+        }
+        if !self.draft.is_empty() {
+            if second {
+                self.edited();
+                self.draft.clear();
+                self.esc_was_used();
+                return Action::None;
+            }
+            self.last_esc = Some(Instant::now());
+            return Action::None;
+        }
+        if let Some(question) = self.asking.first() {
+            let id = question.id.clone();
+            self.esc_was_used();
+            return Action::Answer {
+                id,
+                allow: false,
+                always: false,
+            };
+        }
+        if within(self.esc_used, ESC_BURST) {
+            // Counted again, so a key held down never gets past this.
+            self.esc_was_used();
+            return Action::None;
+        }
+        if self.live() {
+            self.esc_was_used();
+            return Action::Cancel;
+        }
+        if self.over() || self.state == Some(SessionState::Interrupted) {
+            if second {
+                self.esc_was_used();
+                return Action::Undo;
+            }
+            self.last_esc = Some(Instant::now());
+        }
+        Action::None
+    }
+
+    /// After the first of two Escs, for as long as a second one counts: what
+    /// that one will do. Shown on the box, because the header cuts a notice
+    /// short and the eyes are here.
+    fn esc_hint(&self) -> Option<String> {
+        self.last_esc.filter(|at| at.elapsed() < DOUBLE_ESC)?;
+        let key = self.keys.label(Bind::Interrupt);
+        Some(if self.draft.is_empty() {
+            format!(" {key} again: undo the last run ")
+        } else if self.live() {
+            let stop = self.keys.label(Bind::Cancel);
+            format!(" {key} again: clear · {stop}: stop the agent ")
+        } else {
+            format!(" {key} again: clear ")
+        })
+    }
+
     pub fn on_key(&mut self, key: KeyEvent, screen: Size) -> Action {
+        // Esc, some typing, Esc: two single ones.
+        if !self.keys.is(Bind::Interrupt, &key) {
+            self.last_esc = None;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
@@ -1057,44 +1156,7 @@ impl Watch {
                 self.step_hunk(1);
                 Action::None
             }
-            // Esc stops things; Ctrl-C leaves (above). From the innermost
-            // thing out: an open question is denied (the safe answer, and
-            // never delayed), an open diff closes, and otherwise a live run is
-            // interrupted. Leaving never stops the session: it keeps running
-            // without this screen. Pressed twice quickly, the second Esc
-            // clears what is typed instead, so discarding a half-typed
-            // message does not cost a second interrupt.
-            //
-            // The trade-off, said plainly: mid-run, the first Esc of a
-            // double-Esc has already interrupted. Clearing the message while
-            // the agent works therefore also stops it. (Claude Code behaves
-            // the same way, from its docs, not its source.)
-            _ if self.keys.is(Bind::Interrupt, &key) => {
-                let now = Instant::now();
-                let double = self
-                    .last_esc
-                    .is_some_and(|before| now.duration_since(before) < DOUBLE_ESC);
-                self.last_esc = Some(now);
-                if double && !self.draft.is_empty() {
-                    self.draft.clear();
-                    // Used up: a third Esc is the first of the next pair.
-                    self.last_esc = None;
-                    Action::None
-                } else if let Some(question) = self.asking.first() {
-                    Action::Answer {
-                        id: question.id.clone(),
-                        allow: false,
-                        always: false,
-                    }
-                } else if self.diff_open {
-                    self.diff_open = false;
-                    Action::None
-                } else if self.live() {
-                    Action::Cancel
-                } else {
-                    Action::None
-                }
-            }
+            _ if self.keys.is(Bind::Interrupt, &key) => self.on_esc(),
             // Not a plain letter: letters are the reason for a denial, so typing
             // can never allow anything. Held to what Enter is held to: read in
             // full, and not in the instant after it opened. With something typed
@@ -1160,14 +1222,8 @@ impl Watch {
                     Action::None
                 }
             }
-            KeyCode::Backspace => {
+            _ if self.draft.on_erase(&key) => {
                 self.edited();
-                self.draft.pop();
-                Action::None
-            }
-            KeyCode::Delete => {
-                self.edited();
-                self.draft.delete();
                 Action::None
             }
             KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => {
@@ -2087,7 +2143,7 @@ pub fn draw(
         Constraint::Length(1),
     ])
     .areas(left);
-    draw_input(frame, input, watch, look.tick);
+    draw_input(frame, input, watch);
     if let Some(form) = ask {
         let inner = Rect {
             x: ask_area.x + 1,
@@ -2612,31 +2668,19 @@ fn draw_diff(frame: &mut Frame, area: Rect, watch: &Watch, view: &View) {
     );
 }
 
-/// What the session is doing, as one short line: `● forging · 04:12 · turn 3`.
-/// It sits on the top edge of the input box, next to where you answer it.
-fn status_line(watch: &Watch, tick: u64) -> Line<'static> {
+/// How the session stands, as one short line: `● done · 04:12 · turn 3`. It
+/// sits on the top edge of the input box, next to where you answer it. While the
+/// agent works it is only `04:12 · turn 3`: the transcript has the moving cue.
+fn status_line(watch: &Watch) -> Line<'static> {
     let dim = Style::new().fg(DIM);
-    let (state, color) = status(watch);
-    let word = if watch.working() {
-        "forging".to_owned()
-    } else {
-        state
-    };
-    let mut spans = vec![
-        Span::raw(" "),
-        // The dot spins while the agent works, so the box shows life too.
-        Span::styled(
-            if watch.working() {
-                format!("{} ", spinner(tick))
-            } else {
-                "● ".to_owned()
-            },
-            Style::new().fg(color),
-        ),
-    ];
-    if !word.is_empty() {
-        spans.push(Span::raw(word));
-        spans.push(Span::styled(" · ", dim));
+    let mut spans = vec![Span::raw(" ")];
+    if !watch.working() {
+        let (state, color) = status(watch);
+        spans.push(Span::styled("● ", Style::new().fg(color)));
+        if !state.is_empty() {
+            spans.push(Span::raw(state));
+            spans.push(Span::styled(" · ", dim));
+        }
     }
     spans.push(Span::raw(elapsed(watch).unwrap_or_else(|| "--:--".into())));
     spans.push(Span::styled(" · turn ", dim));
@@ -2723,7 +2767,7 @@ pub(super) fn text_area(inner: Rect) -> Rect {
     }
 }
 
-fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch, tick: u64) {
+fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch) {
     // The raised surface of the mock (#1c1815): the box is a filled block, not
     // only an outline.
     let surface = Style::new().bg(RAISED);
@@ -2739,7 +2783,10 @@ fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch, tick: u64) {
         "message the agent while it works"
     };
     // Status sits on the top edge at the right, clear of the typing.
-    let block = block(status_line(watch, tick).right_aligned());
+    let mut block = block(status_line(watch).right_aligned());
+    if let Some(hint) = watch.esc_hint() {
+        block = block.title_bottom(Line::styled(hint, Style::new().fg(AMBER)));
+    }
     let inner = block.inner(area);
     let mut lines = watch.draft.lines(
         (inner.width as usize).saturating_sub(2),
@@ -2886,6 +2933,16 @@ fn dialog_lines(screen: Size, watch: &Watch, question: &Question) -> Vec<Line<'s
         ));
     }
     let mut choices = Vec::new();
+    // With text in the box Enter refuses and Esc belongs to the text.
+    if !watch.draft.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled(" Enter ", key.fg(RED)),
+            Span::raw(" deny, with what you typed   "),
+            Span::styled(" Esc Esc ", key),
+            Span::raw(" clear it"),
+        ]));
+        return lines;
+    }
     if fits {
         choices.push(Span::styled(" Enter ", key.fg(GREEN)));
         choices.push(Span::raw(" allow   "));
@@ -2974,6 +3031,7 @@ mod tests {
             model: None,
             mode: None,
             last_esc: None,
+            esc_used: None,
             keys: Keymap::default(),
             subagents: Vec::new(),
             history: Vec::new(),
@@ -3205,30 +3263,87 @@ mod tests {
         ));
         w.answered("c1");
         w.diff_open = true;
-        w.last_esc = None;
         assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::None);
         assert!(!w.diff_open, "closed, and the run was not stopped by it");
-        w.last_esc = None;
+        // The next one right behind it is the same burst; later it interrupts.
+        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::None);
+        w.esc_used = None;
         assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::Cancel);
     }
 
     #[test]
-    fn a_double_esc_clears_the_message_and_does_not_interrupt_twice() {
+    fn with_text_in_the_box_esc_is_about_the_text_and_never_the_agent() {
         let mut w = watch();
         w.state = Some(SessionState::Running);
         type_text(&mut w, "steer left");
-        // The first Esc interrupts (it cannot know a second is coming) and
-        // keeps the text.
-        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::Cancel);
+        // The first press only says what a second does, and what does stop it.
+        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::None);
+        let shown = screen(&w, 100, 30);
+        assert!(shown.contains("Esc again: clear · F4: stop the agent"), "{shown}");
         assert_eq!(w.draft, "steer left");
-        // The second, right after, clears it and sends nothing.
         assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::None);
         assert!(w.draft.is_empty());
-        // Two Escs far apart are two single ones: the text stays.
-        type_text(&mut w, "again");
-        w.last_esc = Instant::now().checked_sub(Duration::from_secs(2));
+        // One press too many, or the key held down, is not a wish to stop.
+        for _ in 0..3 {
+            assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::None);
+        }
+        // A moment later, with the box empty, it is.
+        w.esc_used = None;
         assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::Cancel);
-        assert_eq!(w.draft, "again");
+        // Two Escs far apart, or with typing between them, are two first ones.
+        type_text(&mut w, "again");
+        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::None);
+        w.last_esc = Instant::now().checked_sub(DOUBLE_ESC * 2);
+        assert!(!screen(&w, 100, 30).contains("Esc again"));
+        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::None);
+        type_text(&mut w, "!");
+        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::None);
+        assert_eq!(w.draft, "again!");
+        // F4 stops it all the same, and the text stays.
+        assert_eq!(w.on_key(press(KeyCode::F(4)), SCREEN), Action::Cancel);
+        assert_eq!(w.draft, "again!");
+    }
+
+    #[test]
+    fn with_a_reason_half_typed_esc_does_not_deny_and_the_dialog_says_so() {
+        let mut w = watch();
+        w.state = Some(SessionState::WaitingApproval);
+        require(&mut w, "c1", json!({"command": "make"}));
+        aged(&mut w);
+        assert!(screen(&w, 100, 30).contains(" Esc  deny"));
+        type_text(&mut w, "use just");
+        let shown = screen(&w, 100, 30);
+        assert!(shown.contains("deny, with what you typed"), "{shown}");
+        assert!(!shown.contains(" allow "), "Enter would not allow it: {shown}");
+        assert_eq!(w.on_key(press(KeyCode::Esc), BIG), Action::None);
+        assert_eq!(w.draft, "use just");
+        assert_eq!(w.on_key(press(KeyCode::Esc), BIG), Action::None);
+        assert!(w.draft.is_empty() && w.has_question());
+        // Empty again: denying is never delayed.
+        assert!(matches!(
+            w.on_key(press(KeyCode::Esc), BIG),
+            Action::Answer { allow: false, .. }
+        ));
+    }
+
+    #[test]
+    fn a_double_esc_offers_undo_only_when_the_run_is_over_and_the_box_is_empty() {
+        let mut w = watch();
+        w.state = Some(SessionState::Running);
+        // Stopping the agent is not the first half of an undo.
+        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::Cancel);
+        w.state = Some(SessionState::Cancelled);
+        w.ended = Some(StopReason::Cancelled);
+        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::None);
+        w.esc_used = None;
+        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::None);
+        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::Undo);
+        // With text, the same two presses clear it.
+        w.esc_used = None;
+        type_text(&mut w, "next task");
+        w.on_key(press(KeyCode::Esc), SCREEN);
+        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::None);
+        assert!(w.draft.is_empty());
     }
 
     #[test]
@@ -4957,7 +5072,7 @@ mod tests {
     }
 
     #[test]
-    fn the_input_box_carries_the_status_and_it_moves_while_working() {
+    fn the_input_box_carries_the_status_and_is_still_while_working() {
         let mut w = watch();
         w.state = Some(SessionState::Running);
         w.turn = 3;
@@ -4968,12 +5083,10 @@ mod tests {
             let at = shown.lines().position(|l| l.contains("› ")).unwrap();
             shown.lines().nth(at - 1).unwrap().to_owned()
         };
-        assert!(edge(&a).contains("forging · "), "{}", edge(&a));
         assert!(edge(&a).contains("· turn 3"), "{}", edge(&a));
-        assert_ne!(edge(&a), edge(&b), "the dot spins");
-        // Said once: not in the header, not in the sidebar.
-        assert!(!a.lines().next().unwrap().contains("forging"), "{a}");
-        assert_eq!(a.matches("forging").count(), 1, "{a}");
+        assert!(!edge(&a).contains('●'), "{}", edge(&a));
+        assert_eq!(edge(&a), edge(&b), "nothing spins there");
+        assert!(!a.contains("forging"), "{a}");
         // Waiting on a person, and finished.
         w.state = Some(SessionState::WaitingApproval);
         assert!(edge(&wide(&w, 0)).contains("waiting for you"));

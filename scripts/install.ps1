@@ -46,16 +46,31 @@ try {
     $zip = Join-Path $tmp $name
     $sum = "$zip.sha256"
     Write-Host "downloading $base/$name"
-    # Invoke-WebRequest cannot read file:// or plain paths, which the tests use.
-    function Get-Release($from, $to) {
-        if ($from -match '^https?://') { Invoke-WebRequest -UseBasicParsing -Uri $from -OutFile $to }
-        else { Copy-Item -LiteralPath ($from -replace '^file:///?', '') -Destination $to }
+    # curl.exe, part of Windows 10 since 1803, before Invoke-WebRequest. GitHub's
+    # download host has four addresses. When the first does not answer, .NET waits
+    # out the TCP timeout (21 s) before it tries the next; curl does not. And curl
+    # draws a bar. If it is missing or fails (a proxy it was not told about, say),
+    # Invoke-WebRequest has a go and reports the error.
+    # Neither reads plain paths, which the tests use.
+    $curl = Get-Command curl.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    function Get-Release($from, $to, [switch]$Bar) {
+        if ($from -notmatch '^https?://') {
+            Copy-Item -LiteralPath ($from -replace '^file:///?', '') -Destination $to
+            return
+        }
+        if ($curl) {
+            # A bar for a person to watch; quiet in a pipe or a log.
+            $show = if ($Bar -and -not [Console]::IsErrorRedirected) { '--progress-bar' } else { '-s' }
+            & $curl.Source -fL $show -o $to $from
+            if ($LASTEXITCODE -eq 0) { return }
+        }
+        Invoke-WebRequest -UseBasicParsing -Uri $from -OutFile $to
     }
     try {
-        Get-Release "$base/$name" $zip
+        Get-Release "$base/$name" $zip -Bar
         Get-Release "$base/$name.sha256" $sum
     } catch {
-        Fail "download failed (is there a release for $target?): $($_.Exception.Message)"
+        Fail "download failed (is there a release for ${target}?): $($_.Exception.Message)"
     }
 
     $want = ((Get-Content -Raw $sum).Trim() -split '\s+')[0].ToLower()

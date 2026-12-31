@@ -242,8 +242,8 @@ is read at start, so restart to apply. Only chords (a modifier or a function key
 |---|---|---|
 | `quit` | Ctrl+C | Quit, pressed twice (the agent keeps running). |
 | `kill` | Ctrl+K | Stop the agent and quit, pressed twice. |
-| `interrupt` | Esc | Deny, close the diff, or interrupt; twice clears typing. |
-| `cancel` | F4 | Cancel the run (same as interrupt). |
+| `interrupt` | Esc | Does the first that applies: close what is open; with text in the box, clear it (press twice), leaving the agent alone; deny an open question; stop a working agent; after a finished run, open `/undo` (press twice). |
+| `cancel` | F4 | Stop the agent, whatever is typed. |
 | `palette` | Ctrl+P | Open the command list. |
 | `mode` | Shift+Tab | Next permission mode: plan, work, auto. |
 | `always_allow` | Ctrl+Y | Allow the asked command, now and from here on in this folder. Only where the question offers it. |
@@ -269,6 +269,7 @@ is read at start, so restart to apply. Only chords (a modifier or a function key
 | Shift with any of these, or a mouse drag | Select. Typing, pasting, Backspace or Delete replaces what is selected. A drag copies it on release; Ctrl+C copies it too (and only then goes back to meaning quit). |
 | PgUp / PgDn | Scroll the transcript (with a diff open, the diff). Home / End go to its two ends while the box is empty. |
 | Mouse wheel | Scroll the transcript, three lines a notch. While it is scrolled back a "Jump to latest" button shows under it: click it, or press Ctrl+End. |
+| Ctrl+Backspace / Ctrl+Delete | Delete the word before / after the cursor. |
 | Backspace, Delete and printable keys | Edit the message at the cursor. A pasted block counts as one letter. |
 | `//` | Start a message with a slash. |
 

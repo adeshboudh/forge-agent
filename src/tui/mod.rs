@@ -968,6 +968,14 @@ impl App {
             }
             return Flow::Continue;
         }
+        // An Esc that closes one of these must not be the first half of a
+        // double-Esc, or be followed by one that stops the agent.
+        if (key.code == KeyCode::Esc || self.keys.is(keymap::Bind::Interrupt, &key))
+            && (self.overlay.is_some() || self.subs.is_some() || self.popup().is_some())
+            && let Screen::Watch(watch) = &mut self.screen
+        {
+            watch.esc_was_used();
+        }
         if self.overlay.is_some() {
             return self.on_overlay_key(key);
         }
@@ -1322,6 +1330,7 @@ impl App {
         match action {
             Action::None => {}
             Action::SetMode { mode } => self.set_mode(&mode),
+            Action::Undo => self.ask_undo(),
             Action::OpenSubagents => {
                 if let Screen::Watch(watch) = &self.screen {
                     self.subs = Some(subagents::Subs::open(&self.sessions, watch));
@@ -1418,7 +1427,7 @@ impl App {
                     ),
                     (
                         "← → · Home End · Ctrl+← →",
-                        "move in the message: letter · line · word",
+                        "move: letter · line · word. Ctrl+Backspace/Delete: a word",
                     ),
                     (
                         "Shift + a move, or drag",
@@ -1643,9 +1652,7 @@ impl App {
             && self
                 .start_esc
                 .is_some_and(|before| before.elapsed() < watch::DOUBLE_ESC);
-        if interrupt {
-            self.start_esc = Some(Instant::now());
-        }
+        self.start_esc = interrupt.then(Instant::now);
         for (bind, columns) in [
             (keymap::Bind::Wider, watch::SIDEBAR_STEP),
             (keymap::Bind::Narrower, -watch::SIDEBAR_STEP),
@@ -1673,6 +1680,7 @@ impl App {
             }
             _ if interrupt => {}
             _ if clear => draft.clear(),
+            _ if draft.on_erase(&key) => {}
             // A line break in the message, not a send (see `Watch::on_key`).
             _ if newline => {
                 draft.newline();
@@ -1684,10 +1692,6 @@ impl App {
                     .modifiers
                     .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) => {}
             KeyCode::Char(c) => draft.push(c),
-            KeyCode::Backspace => {
-                draft.pop();
-            }
-            KeyCode::Delete => draft.delete(),
             _ if draft.on_move(&key) => {}
             KeyCode::Enter if !draft.expanded().trim().is_empty() => {
                 // The pasted blocks go in whole; their labels are only the
@@ -3554,6 +3558,47 @@ mod tests {
         ask_undo(&mut app);
         assert!(app.overlay.is_none());
         assert!(render(&app).contains("nothing to undo"), "{}", render(&app));
+    }
+
+    #[test]
+    fn a_double_esc_after_the_run_asks_about_undo_and_an_esc_closes_it() {
+        let rt = runtime();
+        let (_root, mut app) = changed_by_a_run(&rt);
+        app.on_key(press(KeyCode::Esc), SCREEN);
+        assert!(app.overlay.is_none());
+        assert!(render(&app).contains("Esc again: undo the last run"), "{}", render(&app));
+        // Another key takes the offer back, and its words with it.
+        app.on_key(press(KeyCode::Up), SCREEN);
+        assert!(!render(&app).contains("Esc again"), "{}", render(&app));
+        // Tried again if the session looks taken, as in `ask_undo`.
+        for _ in 0..100 {
+            app.on_key(press(KeyCode::Esc), SCREEN);
+            app.on_key(press(KeyCode::Esc), SCREEN);
+            if app.overlay.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(600));
+        }
+        assert!(matches!(app.overlay, Some(Overlay::Undo { .. })), "{}", render(&app));
+        // Closing it is not the first half of the next one.
+        app.on_key(press(KeyCode::Esc), SCREEN);
+        app.on_key(press(KeyCode::Esc), SCREEN);
+        app.on_key(press(KeyCode::Esc), SCREEN);
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn closing_the_command_list_with_two_escs_does_not_stop_the_agent() {
+        let rt = runtime();
+        let (_root, mut app) = changed_by_a_run(&rt);
+        if let Screen::Watch(w) = &mut app.screen {
+            w.run_again_for_test();
+        }
+        type_str(&mut app, "/he");
+        app.on_key(press(KeyCode::Esc), SCREEN);
+        assert_eq!(app.draft(), "");
+        app.on_key(press(KeyCode::Esc), SCREEN);
+        assert!(!render(&app).contains("cancel"), "{}", render(&app));
     }
 
     #[test]
