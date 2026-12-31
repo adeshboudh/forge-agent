@@ -243,7 +243,7 @@ async fn install(tag: &str, dir: &Path) -> std::io::Result<bool> {
     };
     command
         .env("FORGE_VERSION", tag)
-        .env("FORGE_INSTALL_DIR", plain(dir));
+        .env("FORGE_INSTALL_DIR", forge::platform::plain(dir));
     // Unix reads the script from stdin; Windows has it on the command line.
     #[cfg(unix)]
     let mut child = command.stdin(Stdio::piped()).spawn()?;
@@ -276,16 +276,6 @@ fn encoded_command(script: &str) -> String {
         }
     }
     out
-}
-
-/// `canonicalize` on Windows gives `\\?\C:\...`, which scripts and some Windows
-/// tools do not accept. Drop the prefix; the rest is the same path.
-fn plain(path: &Path) -> std::path::PathBuf {
-    let text = path.to_string_lossy();
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) if !rest.starts_with("UNC") => std::path::PathBuf::from(rest),
-        _ => path.to_path_buf(),
-    }
 }
 
 /// `x.y.z`, with an optional leading `v` and a `-suffix` ignored.

@@ -1197,6 +1197,7 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
         profiles.profiles,
         workspace.clone(),
     ) {
+        let spawn = spawn.with_instructions(config.instructions.clone());
         registry.register(Arc::new(spawn))?;
     }
     let mut runtime =

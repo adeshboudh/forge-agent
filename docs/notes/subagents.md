@@ -152,3 +152,15 @@ without it, it is native. Reads and checks files only; starts nothing.
 - **A file that is not a profile is reported, not hidden**, and does not hide the good ones.
 - **Not checked here, on purpose:** whether `tools` names exist or are read-only (it depends on the parent's tools at the
   moment of use), and whether the provider has a stored key.
+
+## What a worker knows, and what its manager keeps (2026-12-30)
+
+- **In:** the project's rules (`AGENTS.md`, the parent's loaded copy), the profile's instructions and the brief. Not the
+  conversation, and not the skills. Until now the rules were missing, so a worker could break conventions its manager
+  follows. They cost up to 32 KiB of each worker's context.
+- **Out:** the report, at most 8,000 bytes, then forge's own record of the worker's log (`agent/report.rs`).
+- **When the manager's history is summarized:** a report is cut to 2,000 characters like any tool output, but the record
+  is kept apart from the cut, and the worker's changed files join "Files touched". The list is read back from the
+  record's text, so no event changed and older logs work.
+- **Not built:** compaction inside a worker, resuming one that has finished, naming its session in a finished report,
+  and anything shared between workers.
