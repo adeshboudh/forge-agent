@@ -41,7 +41,7 @@ test("each platform package holds one executable and says which machine it is fo
   for (const p of UNIX) {
     const dir = join(o, `forge-agent-${p.suffix}`);
     const pkg = json(join(dir, "package.json"));
-    assert.equal(pkg.name, `forge-agent-${p.suffix}`);
+    assert.equal(pkg.name, `@adeshboudh/forge-agent-${p.suffix}`);
     assert.equal(pkg.version, "0.4.0");
     assert.deepEqual([pkg.os, pkg.cpu], [[p.os], [p.cpu]]);
     assert.ok(statSync(join(dir, "bin", "forge")).mode & 0o111, "executable");
@@ -52,8 +52,9 @@ test("the launcher package pins every platform package to the same version", () 
   const o = out();
   build("0.4.0", archives(), o, only);
   const main = json(join(o, "forge-agent", "package.json"));
+  assert.equal(main.name, "@adeshboudh/forge-agent");
   assert.equal(main.version, "0.4.0");
-  assert.deepEqual(Object.keys(main.optionalDependencies).sort(), UNIX.map((p) => `forge-agent-${p.suffix}`).sort());
+  assert.deepEqual(Object.keys(main.optionalDependencies).sort(), UNIX.map((p) => `@adeshboudh/forge-agent-${p.suffix}`).sort());
   for (const v of Object.values(main.optionalDependencies)) assert.equal(v, "0.4.0");
   assert.ok(existsSync(join(o, "forge-agent", "bin", "forge.js")));
 });
@@ -89,7 +90,7 @@ test("the launcher runs the platform binary, passes arguments and the exit code 
   const me = PLATFORMS.find((p) => p.os === process.platform && p.cpu === process.arch);
   if (!me) return;
   // npm lays packages out flat in node_modules; do the same by hand.
-  const nm = join(o, "node_modules");
+  const nm = join(o, "node_modules", "@adeshboudh");
   mkdirSync(nm, { recursive: true });
   execFileSync("cp", ["-r", join(o, "forge-agent"), join(nm, "forge-agent")]);
   execFileSync("cp", ["-r", join(o, `forge-agent-${me.suffix}`), join(nm, `forge-agent-${me.suffix}`)]);

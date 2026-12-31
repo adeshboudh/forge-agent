@@ -9,6 +9,10 @@
 // and "cpu" make npm skip it elsewhere) and <out-dir>/forge-agent/ (the
 // launcher, with every optionalDependencies version set to <version>).
 //
+// The packages are named @adeshboudh/forge-agent...: npm refused
+// forge-agent-win32-arm64 as spam (2026-12-31), and names inside a person's own
+// scope cannot be mistaken for somebody else's. The folders keep the short names.
+//
 // NAIVE: the archives' .sha256 files are checked, which catches a corrupt
 // download, not a compromised release (same limit as scripts/install.sh).
 import { execFileSync } from "node:child_process";
@@ -31,6 +35,7 @@ export const PLATFORMS = [
   { suffix: "win32-arm64", os: "win32", cpu: "arm64", archive: "forge-aarch64-pc-windows-msvc.zip" },
 ];
 
+const SCOPE = "@adeshboudh";
 const here = dirname(fileURLToPath(import.meta.url));
 
 export function validVersion(v) {
@@ -78,9 +83,9 @@ export function build(version, archives, out, only) {
       join(dir, "package.json"),
       JSON.stringify(
         {
-          name: `forge-agent-${p.suffix}`,
+          name: `${SCOPE}/forge-agent-${p.suffix}`,
           version,
-          description: `The forge binary for ${p.os} ${p.cpu}. Install forge-agent, not this.`,
+          description: `The forge binary for ${p.os} ${p.cpu}. Install ${SCOPE}/forge-agent, not this.`,
           license: "MIT",
           repository: { type: "git", url: "git+https://github.com/adeshboudh/forge-agent.git" },
           os: [p.os],
@@ -98,7 +103,7 @@ export function build(version, archives, out, only) {
   const manifest = JSON.parse(readFileSync(join(main, "package.json"), "utf8"));
   manifest.version = version;
   manifest.optionalDependencies = Object.fromEntries(
-    platforms.map((p) => [`forge-agent-${p.suffix}`, version]),
+    platforms.map((p) => [`${SCOPE}/forge-agent-${p.suffix}`, version]),
   );
   writeFileSync(join(main, "package.json"), JSON.stringify(manifest, null, 2) + "\n");
   chmodSync(join(main, "bin", "forge.js"), 0o755);

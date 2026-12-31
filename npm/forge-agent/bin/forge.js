@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Launcher for the `forge` binary. This package holds no program of its own:
-// npm installed exactly one `forge-agent-<os>-<cpu>` package beside it (the
+// npm installed exactly one `@adeshboudh/forge-agent-<os>-<cpu>` package beside it (the
 // others were skipped because their package.json says "os"/"cpu" differently),
 // and that package holds the binary. This file finds it and runs it.
 //
@@ -33,7 +33,7 @@ if (!suffix) {
   process.exit(1);
 }
 
-const pkg = `forge-agent-${suffix}`;
+const pkg = `@adeshboudh/forge-agent-${suffix}`;
 const exe = process.platform === "win32" ? "forge.exe" : "forge";
 let binary;
 try {
@@ -44,7 +44,7 @@ try {
   );
 } catch {
   console.error(
-    `forge: the package ${pkg} is missing. It is installed beside forge-agent ` +
+    `forge: the package ${pkg} is missing. It is installed beside @adeshboudh/forge-agent ` +
       "unless optional dependencies were turned off (npm --omit=optional, " +
       "bun --omit optional). Reinstall without that.",
   );

@@ -166,12 +166,13 @@ fn managed_elsewhere(exe: &Path) -> Option<&'static str> {
         Some("this forge was installed with Homebrew. Update it with: brew upgrade forge-agent")
     } else if has("node_modules") {
         // npm and bun both lay a global package out under a node_modules
-        // folder; the binary sits in forge-agent-<os>-<cpu>/bin/. Replacing it
+        // folder; the binary sits in @adeshboudh/forge-agent-<os>-<cpu>/bin/. Replacing it
         // here would leave the package manager's record out of date, and the
         // next `npm install` would undo it.
         Some(
             "this forge was installed with npm or bun. Update it with: \
-             npm install -g forge-agent@latest (or: bun add -g forge-agent@latest)",
+             npm install -g @adeshboudh/forge-agent@latest \
+             (or: bun add -g @adeshboudh/forge-agent@latest)",
         )
     } else if has("target") {
         Some("this is a development build. Rebuild it with cargo instead.")
@@ -356,10 +357,10 @@ mod tests {
                 .contains("brew upgrade forge-agent")
         );
         for npm in [
-            "/usr/lib/node_modules/forge-agent-linux-x64/bin/forge",
-            "/home/a/.bun/install/global/node_modules/forge-agent-darwin-arm64/bin/forge",
+            "/usr/lib/node_modules/@adeshboudh/forge-agent-linux-x64/bin/forge",
+            "/home/a/.bun/install/global/node_modules/@adeshboudh/forge-agent-darwin-arm64/bin/forge",
         ] {
-            assert!(note(npm).unwrap().contains("npm install -g forge-agent"), "{npm}");
+            assert!(note(npm).unwrap().contains("npm install -g @adeshboudh/forge-agent"), "{npm}");
         }
         // The second is a root the person chose, with no "scoop" in it.
         for scoop in [

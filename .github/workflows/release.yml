@@ -137,5 +137,10 @@ jobs:
         run: |
           if [ -z "$NPM_TOKEN" ]; then echo "NPM_TOKEN is not set: skipping npm"; exit 0; fi
           # "./" matters: npm reads "npm-out/x" as the GitHub repo "npm-out/x" and tries to clone it.
-          for dir in ./npm-out/forge-agent-*; do npm publish "$dir" --provenance --access public; done
-          npm publish ./npm-out/forge-agent --provenance --access public
+          # A version npm already has is skipped, so a job that stopped halfway can be rerun.
+          version="${GITHUB_REF_NAME#v}"
+          for dir in ./npm-out/forge-agent-* ./npm-out/forge-agent; do
+            name="$(node -p "require('$dir/package.json').name")"
+            if npm view "$name@$version" version 2>/dev/null | grep -q .; then echo "$name@$version is already there"; continue; fi
+            npm publish "$dir" --provenance --access public
+          done

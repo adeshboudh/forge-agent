@@ -7,7 +7,7 @@ binary, so they cannot drift from each other.
 |---|---|---|---|
 | `curl ... install.sh \| sh` | Linux, macOS (x64, arm64) | downloads the archive, checks its sha256 | `forge update` |
 | `irm ... install.ps1 \| iex` | Windows x64 | same, a zip | `forge update` |
-| `npm i -g forge-agent` / `bun add -g forge-agent` | Linux, macOS (x64, arm64), Windows x64 | see below | `npm i -g forge-agent@latest` |
+| `npm i -g @adeshboudh/forge-agent` / `bun add -g @adeshboudh/forge-agent` | Linux, macOS, Windows (x64, arm64) | see below | `npm i -g @adeshboudh/forge-agent@latest` |
 | `brew install adeshboudh/forge/forge-agent` | macOS, Linux (x64, arm64) | a formula over the same archives (`scripts/brew-formula.mjs`) | `brew upgrade forge-agent` |
 | `scoop install forge-agent` (own bucket) | Windows x64, arm64 | `scripts/scoop-manifest.mjs`; has `autoupdate`, so the bucket's CI bumps it | `scoop update forge-agent` |
 | `winget install adeshboudh.forge` | Windows x64, arm64 | `scripts/winget-manifest.mjs`: three files, submitted by pull request to microsoft/winget-pkgs | `winget upgrade` |
@@ -16,6 +16,12 @@ binary, so they cannot drift from each other.
 | `cargo install --git ...` | anything with Rust 1.91 | builds from source | the same command with `--force` |
 
 ## npm and bun
+
+**Names (2026-12-31):** the packages are `@adeshboudh/forge-agent` and `@adeshboudh/forge-agent-<os>-<cpu>`. Without the
+scope, npm accepted the four Linux and macOS packages and then refused `forge-agent-win32-arm64` ("Package name triggered
+spam detection"). The launcher is published last, so it never existed and nobody could install forge from npm. Rejected:
+asking npm support for the short names, which leaves the release waiting on somebody else. The notes below use the short
+names from before.
 
 Sources read: none for this note; the layout (a launcher plus one package per platform, chosen by `os`/`cpu` in
 `optionalDependencies`) is what I remember esbuild and biome doing, not something I re-read today. I tested the
