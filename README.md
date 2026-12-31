@@ -68,8 +68,13 @@ winget install adeshboudh.forge
 yay -S forge-agent-bin      # Arch (AUR)
 ```
 
-npm and bun: not available yet. `npm install -g forge-agent` fails, because npm has not accepted all of the
-packages. Use one of the install scripts above instead.
+From npm or bun (Linux, macOS and Windows, x64 and arm64; not Alpine or other musl systems). The package only
+starts the right prebuilt binary, which comes in a package of its own, so no install script runs:
+
+```bash
+npm install -g @adeshboudh/forge-agent
+bun add -g @adeshboudh/forge-agent
+```
 
 Or build it: `cargo install --git https://github.com/adeshboudh/forge-agent` (Rust 1.91 or newer).
 

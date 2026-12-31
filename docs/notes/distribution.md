@@ -21,7 +21,7 @@ binary, so they cannot drift from each other.
 scope, npm accepted the four Linux and macOS packages and then refused `forge-agent-win32-arm64` ("Package name triggered
 spam detection"). The launcher is published last, so it never existed and nobody could install forge from npm. Rejected:
 asking npm support for the short names, which leaves the release waiting on somebody else. The notes below use the short
-names from before.
+names from before. Checked with 0.3.1 from the registry: npm on Windows and Linux (x64), and bun on Windows.
 
 Sources read: none for this note; the layout (a launcher plus one package per platform, chosen by `os`/`cpu` in
 `optionalDependencies`) is what I remember esbuild and biome doing, not something I re-read today. I tested the
