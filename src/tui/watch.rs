@@ -211,6 +211,16 @@ impl Sub {
     }
 }
 
+/// The lowest line on screen while scrolled back: the `line`th screen line
+/// (from 1) of `rows[row]`. A place in the text and not a distance from the
+/// end, so what arrives below it moves nothing. The order of the fields is the
+/// order of the text, which is what the derived `Ord` compares.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct Bottom {
+    row: usize,
+    line: usize,
+}
+
 pub struct Watch {
     pub id: String,
     /// What the session is called, followed from the log as it replays.
@@ -218,12 +228,9 @@ pub struct Watch {
     follower: Follower,
     first_poll: bool,
     rows: Vec<Row>,
-    /// How many of the newest rows are scrolled out of view; 0 follows the end.
-    /// Counted in rows, not screen lines, so that a row keeps its place when
-    /// the log grows. NAIVE: a row taller than the pane cannot be scrolled
-    /// inside, only its last lines show. Line-level scrolling needs the wrap
-    /// width at key time.
-    back: usize,
+    /// Where the transcript is scrolled to; `None` follows the newest line. In
+    /// a `Cell` because drawing corrects it when the pane changed size.
+    view: std::cell::Cell<Option<Bottom>>,
     /// What is being typed. The input is always live, so no plain letter is a
     /// command: typing "yes" cannot approve anything (answers are Enter and
     /// Esc, and the diff keys carry Alt).
@@ -280,8 +287,10 @@ pub struct Watch {
     pub(super) subagents: Vec<Sub>,
     /// Where the sub-agents button was drawn this frame, for a click to find.
     pub(super) button: std::cell::Cell<Option<Rect>>,
+    /// Where the "jump to latest" button was drawn, while scrolled back.
+    pub(super) jump: std::cell::Cell<Option<Rect>>,
     /// Where the transcript was drawn this frame: the only place text can be
-    /// selected with the mouse.
+    /// selected with the mouse, and the size that scrolling counts lines in.
     pub(super) transcript: std::cell::Cell<Option<Rect>>,
     /// The messages sent in this session, oldest first, for Up to bring back
     /// (as a shell's history does).
@@ -329,7 +338,7 @@ impl Watch {
             follower: Follower::new(path),
             first_poll: true,
             rows: Vec::new(),
-            back: 0,
+            view: std::cell::Cell::new(None),
             draft: Draft::default(),
             queued: Vec::new(),
             asking: Vec::new(),
@@ -362,6 +371,7 @@ impl Watch {
             button_focus: false,
             button: std::cell::Cell::new(None),
             transcript: std::cell::Cell::new(None),
+            jump: std::cell::Cell::new(None),
             cwd: None,
             place: None,
             window: None,
@@ -679,25 +689,106 @@ impl Watch {
                 out: Vec::new(),
                 out_more: 0,
             });
-            // Someone reading old rows must not have them move as new ones arrive.
-            if self.back > 0 {
-                self.back += 1;
-            }
         }
     }
 
-    /// The wheel: three rows a notch, as the arrow keys would have gone.
-    pub(super) fn scroll_wheel(&mut self, up: bool) -> Action {
-        self.scroll(up, 3)
+    /// The wheel: three screen lines a notch.
+    pub(super) fn scroll_wheel(&mut self, up: bool) {
+        self.scroll(up, 3);
     }
 
-    fn scroll(&mut self, up: bool, rows: usize) -> Action {
-        self.back = if up {
-            (self.back + rows).min(self.rows.len().saturating_sub(1))
-        } else {
-            self.back.saturating_sub(rows)
+    /// Back to the newest line, and following it again.
+    pub(super) fn jump_to_latest(&mut self) {
+        self.view.set(None);
+    }
+
+    /// Move the transcript by `lines` screen lines. They are counted at the
+    /// size it was last drawn at: a row of the log can be one line or fifty
+    /// depending on the width, and a key event does not say the width.
+    fn scroll(&mut self, up: bool, mut lines: usize) {
+        let (Some(area), Some(end)) = (self.transcript.get(), self.end()) else {
+            return;
         };
-        Action::None
+        if self.view.get().is_none() {
+            // Leaving the end takes the last line for the button. Counted in,
+            // so the text moves as far on the first notch as on the others.
+            let (following, scrolled) = self.room(area.height);
+            lines += following - scrolled;
+        }
+        let mut at = self.view.get().unwrap_or(end);
+        if up {
+            while lines >= at.line && at.row > 0 {
+                lines -= at.line;
+                at.row -= 1;
+                at.line = self.height(at.row, area.width);
+            }
+            at.line = at.line.saturating_sub(lines);
+        } else {
+            while at.row < end.row {
+                let left = self.height(at.row, area.width).saturating_sub(at.line);
+                if lines <= left {
+                    break;
+                }
+                lines -= left;
+                at = Bottom { row: at.row + 1, line: 0 };
+            }
+            at.line += lines;
+        }
+        self.view.set(Some(at));
+        self.settle(area);
+    }
+
+    /// How many screen lines a row takes, its blank line above included.
+    fn height(&self, row: usize, width: u16) -> usize {
+        row_lines(&self.rows, row, width as usize, 0, self.spaced).len()
+    }
+
+    /// The very last line, or `None` with nothing to show.
+    fn end(&self) -> Option<Bottom> {
+        let row = self.rows.len().checked_sub(1)?;
+        let width = self.transcript.get()?.width;
+        Some(Bottom {
+            row,
+            line: self.height(row, width),
+        })
+    }
+
+    /// The lines of text a pane `height` tall has: while following (one goes
+    /// to the "working" cue) and while scrolled back (one goes to the button).
+    fn room(&self, height: u16) -> (usize, usize) {
+        let height = height as usize;
+        let one = usize::from(height > 1);
+        (height - if self.working() { one } else { 0 }, height - one)
+    }
+
+    /// Keep the view inside the text: no higher than one full pane from the
+    /// top, so there is never a gap above the first message, and back to
+    /// following once it reaches the end or everything fits.
+    fn settle(&self, area: Rect) {
+        let (Some(at), Some(end)) = (self.view.get(), self.end()) else {
+            return;
+        };
+        let (following, scrolled) = self.room(area.height);
+        // Where the lowest line is when the pane shows the first `room` lines.
+        let first_page = |room: usize| {
+            let mut left = room;
+            for row in 0..self.rows.len() {
+                let height = self.height(row, area.width);
+                if height >= left {
+                    return Bottom { row, line: left };
+                }
+                left -= height;
+            }
+            end
+        };
+        // Narrower or wider than before, the row may have fewer lines now.
+        let at = Bottom {
+            line: at.line.min(self.height(at.row, area.width)),
+            ..at
+        }
+        .max(first_page(scrolled));
+        let fits = first_page(following) >= end;
+        self.view.set((!fits && at < end).then_some(at));
     }
 
     /// Text pasted as one piece (bracketed paste), not typed. It goes into
@@ -937,6 +1028,11 @@ impl Watch {
             }
             // The side panel's keys all carry Alt, so no plain key is a command
             // and the input never has to guess whether a letter is text.
+            // Before the box, which has End for itself while it holds text.
+            _ if self.keys.is(Bind::Latest, &key) => {
+                self.jump_to_latest();
+                Action::None
+            }
             _ if self.keys.is(Bind::FilePrev, &key) => {
                 self.pick_file(-1);
                 Action::None
@@ -1108,10 +1204,23 @@ impl Watch {
                 self.history_forward();
                 Action::None
             }
-            KeyCode::PageUp => self.scroll(true, page(screen)),
-            KeyCode::PageDown => self.scroll(false, page(screen)),
-            KeyCode::Home => self.scroll(true, usize::MAX / 2),
-            KeyCode::End => self.scroll(false, usize::MAX / 2),
+            KeyCode::PageUp | KeyCode::PageDown => {
+                // A pane less one line, so the line read last stays in sight.
+                let room = self.transcript.get().map_or(0, |a| self.room(a.height).1);
+                self.scroll(key.code == KeyCode::PageUp, room.saturating_sub(1).max(1));
+                Action::None
+            }
+            KeyCode::Home => {
+                self.view.set(Some(Bottom { row: 0, line: 0 }));
+                if let Some(area) = self.transcript.get() {
+                    self.settle(area);
+                }
+                Action::None
+            }
+            KeyCode::End => {
+                self.jump_to_latest();
+                Action::None
+            }
             _ => Action::None,
         }
     }
@@ -1301,12 +1410,6 @@ fn tool_line(row: &Row, last: bool, width: usize, tick: u64) -> Line<'static> {
     Line::from(spans)
 }
 
-/// A page is half the screen's rows: a row is often more than one line, so
-/// this rarely skips past text that was never on screen.
-fn page(screen: Size) -> usize {
-    (screen.height as usize / 2).max(1)
-}
-
 /// Character chunks, not words, and by `char` count, not display width.
 /// NAIVE: a double-width character (CJK, emoji) overruns its row by a cell.
 /// A width-aware wrap (the `unicode-width` crate) replaces this.
@@ -1479,75 +1582,85 @@ pub(super) fn inline_spans(
     (spans, shown)
 }
 
-/// The last `height` screen rows of the transcript, built from the end so a
-/// long log costs the same as a short one. Nobody's name is printed: what you
-/// said is a filled block, what the agent did is plain text, tool calls are
-/// dim one-liners.
-fn tail(rows: &[Row], width: usize, height: usize, tick: u64, spaced: bool) -> Vec<Line<'static>> {
+/// The `height` screen lines that end at `bottom`, built from there upwards so
+/// a long log costs the same as a short one.
+fn tail(
+    rows: &[Row],
+    bottom: Bottom,
+    width: usize,
+    height: usize,
+    tick: u64,
+    spaced: bool,
+) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
-    for (i, row) in rows.iter().enumerate().rev() {
-        if row.mark != Mark::None {
-            // The last call of a run of calls closes the tree.
-            let last = rows.get(i + 1).is_none_or(|next| next.mark == Mark::None);
-            // Built bottom-up like everything here, so the block goes first.
-            out.extend(output_block(row, last, width).into_iter().rev());
-            out.push(tool_line(row, last, width, tick));
-            // A run of calls is one block: the blank goes above its first.
-            if spaced && i > 0 && rows[i - 1].mark == Mark::None {
-                out.push(Line::raw(""));
-            }
-            if out.len() >= height {
-                break;
-            }
-            continue;
-        }
-        // The agent's words: markdown, drawn by its own module.
-        if row.tone == Tone::Agent {
-            out.extend(markdown::lines(&row.block, &row.text, width).into_iter().rev());
-            if spaced && i > 0 && row.begins {
-                out.push(Line::raw(""));
-            }
-            if out.len() >= height {
-                break;
-            }
-            continue;
-        }
-        let you = row.tone == Tone::You;
-        let room = if you { width.saturating_sub(2) } else { width }.max(1);
-        let pieces = wrap(&row.text, room);
-        // Styled front to back, because whether a piece starts inside a
-        // `code` span depends on the pieces before it; pushed back to front.
-        let mut in_code = false;
-        let mut lines = Vec::with_capacity(pieces.len());
-        for (i, piece) in pieces.into_iter().enumerate() {
-            lines.push(if you {
-                let fill = Style::new().bg(ME_BG);
-                let (mut spans, shown) = inline_spans(&piece, &mut in_code, fill);
-                // Padded to the full width so the block reads as a block.
-                let pad = room.saturating_sub(shown);
-                spans.insert(
-                    0,
-                    Span::styled(if i == 0 { "› " } else { "  " }, fill.fg(BLUE)),
-                );
-                spans.push(Span::styled(" ".repeat(pad), fill));
-                Line::from(spans)
-            } else {
-                Line::from(Span::styled(piece, tone_style(row.tone)))
-            });
+    for i in (0..=bottom.row).rev() {
+        let mut lines = row_lines(rows, i, width, tick, spaced);
+        if i == bottom.row {
+            lines.truncate(bottom.line);
         }
         out.extend(lines.into_iter().rev());
-        // Above the first line of a message, never inside one. Notes and
-        // errors are asides and stay close to what they are about.
-        if spaced && i > 0 && row.begins && matches!(row.tone, Tone::You | Tone::Agent) {
-            out.push(Line::raw(""));
-        }
         if out.len() >= height {
             break;
         }
     }
+    out.truncate(height);
     out.reverse();
-    let skip = out.len().saturating_sub(height);
-    out.split_off(skip)
+    out
+}
+
+/// One row as screen lines, top to bottom, with the blank line above it where
+/// messages are spaced. Nobody's name is printed: what you said is a filled
+/// block, what the agent did is plain text, tool calls are dim one-liners.
+/// The only place that decides how tall a row is: scrolling counts these same
+/// lines, so it cannot disagree with what is drawn.
+fn row_lines(rows: &[Row], i: usize, width: usize, tick: u64, spaced: bool) -> Vec<Line<'static>> {
+    let row = &rows[i];
+    let call = row.mark != Mark::None;
+    // A run of calls is one block: the blank goes above its first. Otherwise
+    // above the first line of a message, never inside one. Notes and errors
+    // are asides and stay close to what they are about.
+    let gap = if call {
+        i > 0 && rows[i - 1].mark == Mark::None
+    } else {
+        i > 0 && row.begins && matches!(row.tone, Tone::You | Tone::Agent)
+    };
+    let mut out = Vec::new();
+    if spaced && gap {
+        out.push(Line::raw(""));
+    }
+    if call {
+        // The last call of a run of calls closes the tree.
+        let last = rows.get(i + 1).is_none_or(|next| next.mark == Mark::None);
+        out.push(tool_line(row, last, width, tick));
+        out.extend(output_block(row, last, width));
+        return out;
+    }
+    // The agent's words: markdown, drawn by its own module.
+    if row.tone == Tone::Agent {
+        out.extend(markdown::lines(&row.block, &row.text, width));
+        return out;
+    }
+    let you = row.tone == Tone::You;
+    let room = if you { width.saturating_sub(2) } else { width }.max(1);
+    // Whether a piece starts inside a `code` span depends on the ones before.
+    let mut in_code = false;
+    for (n, piece) in wrap(&row.text, room).into_iter().enumerate() {
+        out.push(if you {
+            let fill = Style::new().bg(ME_BG);
+            let (mut spans, shown) = inline_spans(&piece, &mut in_code, fill);
+            // Padded to the full width so the block reads as a block.
+            let pad = room.saturating_sub(shown);
+            spans.insert(
+                0,
+                Span::styled(if n == 0 { "› " } else { "  " }, fill.fg(BLUE)),
+            );
+            spans.push(Span::styled(" ".repeat(pad), fill));
+            Line::from(spans)
+        } else {
+            Line::from(Span::styled(piece, tone_style(row.tone)))
+        });
+    }
+    out
 }
 
 enum View<'a> {
@@ -1834,11 +1947,17 @@ impl Watch {
 /// screen draws for the sub-agent it is showing.
 pub(super) fn draw_transcript(frame: &mut Frame, inner: Rect, watch: &Watch, tick: u64) {
     watch.transcript.set(Some(inner));
-    let shown = &watch.rows[..watch.rows.len() - watch.back];
-    // The last line is kept for the "working" cue, so it never covers a row.
-    let working = watch.working() && watch.back == 0 && inner.height > 1;
-    let room = inner.height as usize - usize::from(working);
-    let mut lines = tail(shown, inner.width as usize, room, tick, watch.spaced);
+    // The pane may have changed size, or a question opened, since the scroll.
+    watch.settle(inner);
+    let view = watch.view.get();
+    // The last line is kept for the "working" cue, or for the button while
+    // scrolled back, so neither ever covers a row.
+    let working = watch.working() && view.is_none() && inner.height > 1;
+    let (following, scrolled) = watch.room(inner.height);
+    let room = if view.is_some() { scrolled } else { following };
+    let mut lines = view.or_else(|| watch.end()).map_or_else(Vec::new, |at| {
+        tail(&watch.rows, at, inner.width as usize, room, tick, watch.spaced)
+    });
     if working {
         let mut cue = vec![Span::styled(
             format!("{} ", orbit(tick)),
@@ -1849,20 +1968,38 @@ pub(super) fn draw_transcript(frame: &mut Frame, inner: Rect, watch: &Watch, tic
     }
     // Anchored to the bottom, next to the input box, like a chat: a short
     // transcript fills from the bottom up instead of hugging the header.
+    if view.is_some() && inner.height > 1 {
+        lines.push(Line::raw(""));
+    }
     let blank = (inner.height as usize).saturating_sub(lines.len());
     lines.splice(0..0, std::iter::repeat_n(Line::raw(""), blank));
     frame.render_widget(Paragraph::new(lines), inner);
-    if watch.back > 0 && inner.height > 0 {
-        let note = format!(" {} newer rows below · End follows ", watch.back);
-        frame.render_widget(
-            Paragraph::new(Span::styled(note, Style::new().fg(AMBER))).alignment(Alignment::Right),
-            Rect {
-                y: inner.y + inner.height - 1,
-                height: 1,
-                ..inner
-            },
-        );
+    watch.jump.set(None);
+    if view.is_some() && inner.height > 1 {
+        draw_jump(frame, inner, watch);
     }
+}
+
+/// The "jump to latest" button, on the pane's last line while scrolled back.
+/// Its place is kept for the click, as the sub-agents button's is.
+fn draw_jump(frame: &mut Frame, inner: Rect, watch: &Watch) {
+    let full = format!(" ↓ Jump to latest · {} ", watch.keys.label(Bind::Latest));
+    let Some(label) = [full, " ↓ Latest ".to_owned()]
+        .into_iter()
+        .find(|l| l.chars().count() <= inner.width as usize)
+    else {
+        return;
+    };
+    let width = label.chars().count() as u16;
+    let rect = Rect {
+        x: inner.x + (inner.width - width) / 2,
+        y: inner.y + inner.height - 1,
+        width,
+        height: 1,
+    };
+    let style = Style::new().fg(AMBER).bg(RAISED).add_modifier(Modifier::BOLD);
+    frame.render_widget(Paragraph::new(Span::styled(label, style)), rect);
+    watch.jump.set(Some(rect));
 }
 
 /// The sub-agents button's words, once the agent has started helpers.
@@ -2812,7 +2949,7 @@ mod tests {
             follower: Follower::new("/nonexistent".into()),
             first_poll: false,
             rows: Vec::new(),
-            back: 0,
+            view: std::cell::Cell::new(None),
             draft: Draft::default(),
             queued: Vec::new(),
             asking: Vec::new(),
@@ -2845,6 +2982,7 @@ mod tests {
             button_focus: false,
             button: std::cell::Cell::new(None),
             transcript: std::cell::Cell::new(None),
+            jump: std::cell::Cell::new(None),
             cwd: None,
             place: None,
             window: None,
@@ -3286,15 +3424,17 @@ mod tests {
     fn scrolling_back_shows_older_rows_and_end_returns_to_the_tail() {
         let mut w = numbered(30);
         let screen_size = Size::new(60, 10);
+        // Drawn first, as in the program: scrolling counts lines of the pane.
+        screen(&w, 60, 10);
         w.on_key(press(KeyCode::Home), screen_size);
         let top = screen(&w, 60, 10);
         assert!(top.contains("> call 0"), "{top}");
-        assert!(top.contains("newer rows below"), "{top}");
+        assert!(top.contains("Jump to latest"), "{top}");
         assert!(!top.contains("> call 29"), "{top}");
         w.on_key(press(KeyCode::End), screen_size);
         let end = screen(&w, 60, 10);
         assert!(
-            end.contains("> call 29") && !end.contains("newer rows"),
+            end.contains("> call 29") && !end.contains("Jump to latest"),
             "{end}"
         );
     }
@@ -3385,42 +3525,167 @@ mod tests {
         assert!(!w.keys.is(Bind::FileNext, &press(KeyCode::Down)));
     }
 
+    /// One wheel notch is three screen lines whatever is under it: a long
+    /// paragraph is one row of the log but many lines of the screen.
+    #[test]
+    fn the_wheel_moves_three_lines_a_notch_even_inside_one_long_message() {
+        let mut w = watch();
+        w.push(Tone::You, "the question");
+        let words: Vec<String> = (0..600).map(|i| format!("w{i:03}")).collect();
+        w.push(Tone::Agent, &words.join(" "));
+        // The first word on screen: where the top of the view is.
+        let top = |w: &Watch| -> usize {
+            let shown = screen(w, 60, 20);
+            shown
+                .split_whitespace()
+                .filter_map(|t| t.strip_prefix('w'))
+                .find_map(|t| (t.len() == 3).then(|| t.parse().ok())?)
+                .unwrap_or_else(|| panic!("the message is not on screen: {shown}"))
+        };
+        let line = 58 / 5; // about this many words on a line
+        let mut before = top(&w);
+        for notch in 0..5 {
+            w.scroll_wheel(true);
+            let now = top(&w);
+            let moved = before - now;
+            assert!(
+                (3 * line - 3..=3 * line + 6).contains(&moved),
+                "notch {notch} moved {moved} words"
+            );
+            before = now;
+        }
+        for _ in 0..200 {
+            w.scroll_wheel(true);
+        }
+        // At the very top the pane is still full: the first message is its
+        // first line, not its last with nothing above it.
+        let shown = screen(&w, 60, 20);
+        let at = |what: &str| shown.lines().position(|l| l.contains(what));
+        assert!(at("the question").is_some_and(|y| y <= 2), "{shown}");
+        assert!(shown.contains("w050"), "{shown}");
+    }
+
     #[test]
     fn scrolling_stops_at_both_ends() {
-        let mut w = numbered(5);
+        let mut w = numbered(30);
         let size = Size::new(60, 10);
+        let end = screen(&w, 60, 10);
         for _ in 0..20 {
             w.on_key(press(KeyCode::PageUp), size);
         }
-        assert_eq!(w.back, 4, "the oldest row stays in view");
+        let top = screen(&w, 60, 10);
+        // A full pane (three lines and the button) from the first row, with
+        // no gap above it.
+        assert!(top.contains("> call 0") && top.contains("> call 2"), "{top}");
+        w.on_key(press(KeyCode::Home), size);
+        assert_eq!(screen(&w, 60, 10), top, "Home and paging up agree");
         for _ in 0..20 {
             w.on_key(press(KeyCode::PageDown), size);
         }
-        assert_eq!(w.back, 0);
-        w.on_key(press(KeyCode::PageUp), size);
-        assert_eq!(w.back, 4.min(page(size)));
+        assert_eq!(w.view.get(), None, "following again");
+        assert_eq!(screen(&w, 60, 10), end);
+    }
+
+    #[test]
+    fn a_transcript_that_fits_does_not_scroll() {
+        let mut w = numbered(3);
+        let before = screen(&w, 60, 20);
+        for up in [KeyCode::PageUp, KeyCode::Home] {
+            w.on_key(press(up), Size::new(60, 20));
+            w.scroll_wheel(true);
+            assert_eq!(w.view.get(), None);
+        }
+        assert_eq!(screen(&w, 60, 20), before);
+    }
+
+    /// Every size, every notch: up then down again is the same picture, and no
+    /// line of the log is ever skipped on the way.
+    #[test]
+    fn every_line_is_reachable_and_the_way_back_is_the_way_there() {
+        for spaced in [false, true] {
+            for (width, height) in [(40, 9), (60, 12), (110, 24)] {
+                let mut w = watch();
+                w.spaced = spaced;
+                for i in 0..12 {
+                    w.push(Tone::You, &format!("ask {i}"));
+                    w.push(Tone::Agent, &format!("# head {i}\n\n- {}", "long ".repeat(40)));
+                    w.push(Tone::Tool, &format!("call {i}"));
+                    let last = w.rows.len() - 1;
+                    w.rows[last].mark = Mark::Done(true);
+                    w.rows[last].out = vec!["a".into(), "b".into()];
+                }
+                screen(&w, width, height);
+                let area = w.transcript.get().unwrap();
+                let all: usize = (0..w.rows.len()).map(|r| w.height(r, area.width)).sum();
+                // How many lines are above the view's lowest one, itself included.
+                let depth = |w: &Watch| match w.view.get() {
+                    None => all,
+                    Some(at) => (0..at.row).map(|r| w.height(r, area.width)).sum::<usize>() + at.line,
+                };
+                let mut seen = vec![depth(&w)];
+                while depth(&w) > w.room(area.height).1 {
+                    w.scroll_wheel(true);
+                    seen.push(depth(&w));
+                    assert!(seen.len() < 1000);
+                }
+                // The first notch also gives one line to the button.
+                assert_eq!(seen[0] - seen[1], 4);
+                for pair in seen[1..seen.len() - 1].windows(2) {
+                    assert_eq!(pair[0] - pair[1], 3, "{width}x{height} {seen:?}");
+                }
+                // At the top; down again in the same steps, to the end.
+                let mut from = depth(&w);
+                while w.view.get().is_some() {
+                    w.scroll_wheel(false);
+                    let now = depth(&w);
+                    assert!(now == from + 3 || now == all, "{from} -> {now}");
+                    from = now;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_resize_while_scrolled_back_keeps_the_pane_full() {
+        let mut w = numbered(30);
+        screen(&w, 60, 10);
+        w.on_key(press(KeyCode::Home), Size::new(60, 10));
+        // Taller: more rows from the top, not a gap above them.
+        let shown = screen(&w, 60, 20);
+        assert!(shown.contains("> call 0") && shown.contains("> call 12"), "{shown}");
+        // Tall enough for everything: nothing is hidden, so no button.
+        let shown = screen(&w, 60, 60);
+        assert!(shown.contains("> call 29") && !shown.contains("Jump"), "{shown}");
+    }
+
+    #[test]
+    fn ctrl_end_jumps_to_the_latest_even_with_text_in_the_box() {
+        let mut w = numbered(30);
+        let size = Size::new(60, 10);
+        screen(&w, 60, 10);
+        w.on_key(press(KeyCode::Char('h')), size);
+        w.scroll_wheel(true);
+        assert!(screen(&w, 60, 10).contains("Jump to latest · Ctrl+End"));
+        // Plain End is the box's: the cursor, not the transcript.
+        w.on_key(press(KeyCode::End), size);
+        assert!(w.view.get().is_some());
+        w.on_key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL), size);
+        assert_eq!(w.view.get(), None);
+        assert_eq!(w.draft, "h");
+        assert!(!screen(&w, 60, 10).contains("Jump to latest"));
+        assert_eq!(w.jump.get(), None, "nothing left to click");
     }
 
     #[test]
     fn rows_that_arrive_while_scrolled_back_do_not_move_the_view() {
         let mut w = numbered(30);
         let size = Size::new(60, 10);
+        screen(&w, 60, 10);
         w.on_key(press(KeyCode::PageUp), size);
         let before = screen(&w, 60, 10);
         w.push(Tone::Tool, "> call 30");
         w.push(Tone::Tool, "> call 31");
-        let body = |s: &str| {
-            s.lines().skip(1).collect::<Vec<_>>().join(
-                "
-",
-            )
-        };
-        // Only the title's count changes; the rows read are the same.
-        assert_eq!(
-            body(&screen(&w, 60, 10)).replace("7 newer", "5 newer"),
-            body(&before),
-        );
-        assert!(!screen(&w, 60, 10).contains("> call 31"));
+        assert_eq!(screen(&w, 60, 10), before);
         // Followers see new rows: at the end, they do appear.
         w.on_key(press(KeyCode::End), size);
         assert!(screen(&w, 60, 10).contains("> call 31"));

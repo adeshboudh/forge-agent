@@ -81,7 +81,7 @@ They share the rule: read the release's `.sha256` files, refuse a bad version, w
 
 | Channel | Verified how | Not verified |
 |---|---|---|
-| Scoop | JSON shape and hashes by test | `scoop install`, the `autoupdate` block against a real bucket |
+| Scoop | JSON shape and hashes by test; `forge update` leaves a copy in Scoop's folder layout alone (2026-12-30) | `scoop install`, the `autoupdate` block against a real bucket |
 | winget | fields and upper-case hashes by test | `winget validate` (Windows only), and the field names themselves: written from memory of schema 1.6.0 |
 | AUR | `makepkg --printsrcinfo` accepts it, and `makepkg` built a package from it against a local archive: `/usr/bin/forge` was inside | a real AUR push; the archive had debug symbols, hence `options=('!debug')` |
 | Nix | hex-to-SRI conversion by test | everything else: no Nix here, so it was never parsed or built |

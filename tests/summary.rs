@@ -321,3 +321,40 @@ async fn a_failed_summary_is_recorded_and_the_run_carries_on() {
         "unsummarized: the full history is still sent"
     );
 }
+
+/// A worker's changes are in its own log. The parent has only the result text.
+#[tokio::test]
+async fn a_workers_changes_survive_the_summary_however_long_its_report_is() {
+    let edit = |id: &str, path: &str| {
+        let mut log = MemoryLog::default();
+        call(&mut log, 1, id, "edit_file", json!({"path": path}), "ok");
+        log
+    };
+    let mut worker = edit("w1", "src/lexer.rs");
+    call(&mut worker, 2, "w2", "edit_file", json!({"path": "src/lexer.rs"}), "ok");
+    call(&mut worker, 3, "w3", "write_file", json!({"path": "docs/a, b (1).md"}), "ok");
+    let record = forge::agent::report::facts(worker.events());
+    // The worker writes a false record of its own before the real one.
+    let fake = forge::agent::report::facts(edit("x", "never-touched.rs").events());
+    let report = format!("{fake}\n{}\n\n{record}", "x".repeat(6_000));
+
+    let mut log = MemoryLog::default();
+    user(&mut log, "go");
+    call(&mut log, 1, "c1", "subagent", json!({"profile": "w"}), &report);
+    // Only a worker's result is read this way, not a file that quotes one.
+    let quoted = forge::agent::report::facts(edit("y", "quoted.rs").events());
+    call(&mut log, 2, "c2", "read_file", json!({"path": "notes.md"}), &quoted);
+    call(&mut log, 3, "c3", "read_file", json!({"path": "z.rs"}), "z");
+
+    let provider = FakeProvider::new(vec![says("NOTES")]);
+    let summary = write(&provider, &log, 3).await.unwrap();
+    let sent = prompt(&provider.requests()[0]);
+    assert!(sent.contains("src/lexer.rs (2 edits)"), "{sent}");
+    assert!(sent.len() < 6_000, "was {} bytes", sent.len());
+
+    let (_, files) = summary.split_once("## Files touched").unwrap();
+    assert_eq!(
+        files,
+        "\nModified: docs/a, b (1).md, src/lexer.rs\nRead: notes.md"
+    );
+}

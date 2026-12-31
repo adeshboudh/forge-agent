@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use tokio_util::sync::CancellationToken;
 
 use super::events::{Event, EventPayload};
+use super::report;
 use crate::providers::provider::{
     LlmProvider, ModelMessage, ModelRequest, ModelStopReason, ProviderError,
 };
@@ -52,7 +53,26 @@ fn cut(text: &str) -> String {
     }
 }
 
+/// A worker's report is cut like any output, but forge's record of what it
+/// really did comes last and must not be what the cut removes.
+fn cut_report(text: &str) -> String {
+    let (words, record) = report::split(text);
+    format!("{}\n{}", cut(words.trim_end()), cut(record))
+}
+
+/// The ids of the `subagent` calls.
+fn subagent_calls(events: &[Event]) -> HashSet<&str> {
+    events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::ToolCall { id, tool, .. } if tool == "subagent" => Some(id.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn transcript(events: &[Event]) -> String {
+    let workers = subagent_calls(events);
     let mut out = String::new();
     for event in events {
         match &event.payload {
@@ -81,11 +101,20 @@ fn transcript(events: &[Event]) -> String {
                 out.push_str(&format!("[Tool call]: {tool}({args})\n"));
             }
             EventPayload::ToolResult {
-                ok, output, error, ..
+                id,
+                ok,
+                output,
+                error,
+                ..
             } => {
                 let text = output.as_deref().or(error.as_deref()).unwrap_or_default();
                 let label = if *ok { "Tool result" } else { "Tool error" };
-                out.push_str(&format!("[{label}]: {}\n", cut(text)));
+                let text = if workers.contains(id.as_str()) {
+                    cut_report(text)
+                } else {
+                    cut(text)
+                };
+                out.push_str(&format!("[{label}]: {text}\n"));
             }
             _ => {}
         }
@@ -95,8 +124,10 @@ fn transcript(events: &[Event]) -> String {
 
 /// Files the agent read and changed, from the calls themselves. Computed from
 /// the whole log each time, which is why chained summaries lose none: pi has
-/// to carry the lists forward because it keeps no complete record.
+/// to carry the lists forward because it keeps no complete record. A worker's
+/// calls are in its own log, so its changes come from forge's record of it.
 fn files_touched(events: &[Event]) -> String {
+    let workers = subagent_calls(events);
     let (mut read, mut modified) = (Vec::new(), Vec::new());
     for event in events {
         if let EventPayload::ToolCall { tool, args, .. } = &event.payload
@@ -107,6 +138,13 @@ fn files_touched(events: &[Event]) -> String {
                 "edit_file" | "write_file" => modified.push(path),
                 _ => {}
             }
+        } else if let EventPayload::ToolResult {
+            id, output, error, ..
+        } = &event.payload
+            && workers.contains(id.as_str())
+            && let Some(text) = output.as_deref().or(error.as_deref())
+        {
+            modified.extend(report::changed_files(report::split(text).1));
         }
     }
     let unique = |paths: Vec<&str>, skip: &HashSet<&str>| -> Vec<String> {

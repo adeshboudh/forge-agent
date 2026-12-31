@@ -35,6 +35,20 @@ pub fn slashed(path: &Path) -> String {
     }
 }
 
+/// `canonicalize` on Windows gives `\\?\C:\...`. Git, scripts and some Windows
+/// tools do not accept that, and in it `/` is not a separator. Drop the prefix;
+/// the rest is the same path.
+///
+/// NAIVE: a network path (`\\?\UNC\...`) stays as it is, and a path over 260
+/// characters loses what let it be that long.
+pub fn plain(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC") => PathBuf::from(rest),
+        _ => path.to_path_buf(),
+    }
+}
+
 // ---- other processes ----
 
 /// A running program, as the operating system knows it. Nothing here is a name

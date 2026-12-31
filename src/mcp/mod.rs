@@ -6,8 +6,10 @@
 //! - `tool`: a remote tool as a `Tool`, so it goes through the same
 //!   permission boundary as every other tool.
 //! - `screen`: for a browser or desktop driver, what a call would touch.
+//! - `browser`: the browser every agent has, with nothing to configure.
 //! - `servers`: start each configured server and collect its tools.
 
+pub mod browser;
 pub mod client;
 pub mod config;
 pub mod screen;

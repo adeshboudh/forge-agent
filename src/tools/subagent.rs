@@ -8,11 +8,11 @@
 //!   channel and a place for the child in the screen, so it comes later.
 //! - **One level deep.** The child's tool set has no `subagent`, so a
 //!   child cannot start a child. (opencode defaults to depth 2.)
-//! - **Read-only.** The child runs in plan mode *and* is given only read
-//!   tools. Two locks, so either one failing leaves the other. It is
-//!   boundary 3 applied to a second loop: every call the child makes still
-//!   goes through validation, permission, execute, record, with nobody to ask,
-//!   so anything that would ask is refused.
+//! - **Read-only unless its profile says otherwise.** A profile may add the
+//!   editing tools, held to the files the manager names. The child runs in the
+//!   parent's mode. It is boundary 3 applied to a second loop: every call the
+//!   child makes still goes through validation, permission, execute, record,
+//!   with nobody to ask, so what only a person may allow is refused.
 //! - **The parent's model.** A profile that names its own model is refused
 //!   with a message, until the provider/credential step is built.
 //! - **Its own session.** The child writes `<parent>-sub-<n>`, an ordinary
@@ -39,6 +39,7 @@ use super::write_file::WriteFile;
 use super::registry::ToolRegistry;
 use super::tool::{BoxFuture, Invocation, Tool, ToolContext, ToolOutcome, ToolRisk, truncate};
 use crate::agent::events::{EventPayload, StopReason};
+use crate::agent::instructions::Instructions;
 use crate::agent::runtime::{RunConfig, Runtime};
 use crate::agents::profile::{Kind, Profile};
 use crate::security::lock::WriteLock;
@@ -74,6 +75,8 @@ pub struct Subagent {
     /// parent's: a lock must be checked when the worker is started, and only
     /// the parent's workspace can say whether a path leaves it.
     workspace: PathBuf,
+    /// The project's rules (`AGENTS.md`), as the parent loaded them.
+    instructions: Option<Instructions>,
     /// Which profile each worker started by this process was, and the scope it
     /// was given, so a resume does not depend on reading the parent's log back.
     /// After a restart the map is empty, and the parent's log answers instead.
@@ -104,8 +107,17 @@ impl Subagent {
             parent,
             profiles,
             workspace,
+            instructions: None,
             started: Default::default(),
         })
+    }
+
+    /// The project's rules, for every worker. The parent's copy and not a fresh
+    /// read, so that a worker started after `AGENTS.md` was edited does not
+    /// follow other rules than its manager.
+    pub fn with_instructions(mut self, instructions: Option<Instructions>) -> Self {
+        self.instructions = instructions;
+        self
     }
 }
 
@@ -454,6 +466,7 @@ impl Prepared {
         // stored the workspace already, and its undo covers both.
         // `config.hooks` stays empty: the person's checks run for the agent they
         // talk to, once, not again for each worker's part of the job.
+        config.instructions = self.tool.instructions.clone();
         config.max_turns = CHILD_TURNS;
         config.max_tool_calls = CHILD_CALLS;
         config.max_output_bytes = ctx.max_output_bytes;
@@ -467,9 +480,9 @@ impl Prepared {
         }
         let edits = EDITING.iter().any(|n| self.registry.get(n).is_some());
         let runtime = Runtime::new(self.tool.provider.clone(), Arc::new(self.registry), config);
-        // A fresh context: the profile's instructions and the brief, nothing
-        // of the parent's conversation. NAIVE: they go in as the first
-        // message, not as a system prompt of their own.
+        // A fresh context: the project's rules, the profile's instructions and
+        // the brief, nothing of the parent's conversation. NAIVE: the last two
+        // go in as the first message, not as a system prompt of their own.
         // Resumed: the log already holds its history, so the answer is all
         // that is new. The runtime reads the whole log as the conversation.
         let input = if let Some(answer) = &self.answer {

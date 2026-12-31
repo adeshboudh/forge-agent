@@ -101,6 +101,18 @@ what it received. Background input only, no Hyprland plugin. The focused window 
 
 Not tried: foreground input (it takes the keyboard from the person), Chrome, Electron and Qt apps, a real model, Windows.
 
+## The built-in browser (2026-12-30)
+
+`src/mcp/browser.rs` gives every session the driver below without `mcp.json`. Found while building it, with 0.0.88 on Windows:
+
+- It drove the installed Edge and Brave through `--executable-path`.
+- By default it writes a file with the whole page after each action, into the current folder. `--snapshot-mode none` and
+  `--output-dir` stop that, except for console logs.
+- `browser_console_messages` prints the page's own text with its line breaks, so a page can print a fake `### Page` there.
+  `screen` reads no website from it.
+- `npx` prefers a package installed in the current project (npm's documentation; not tried here), so forge starts it
+  from `~/.forge-agent/browser`. A server in `mcp.json` still starts in the workspace.
+
 ## Browser: Playwright MCP
 
 Websites go through `@playwright/mcp` 0.0.88, not the desktop driver. Tried with the real binary, a visible Chromium, a

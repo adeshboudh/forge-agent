@@ -1,6 +1,6 @@
 //! `forge undo`: real runs that change a real folder, then the real binary.
-#![cfg(unix)]
 
+#[cfg(unix)]
 #[allow(dead_code, reason = "this test does not use the mock model server")]
 mod support;
 
@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use forge::agent::context::build_messages;
 use forge::agent::events::EventPayload;
 use forge::agent::runtime::{RunConfig, Runtime};
+use forge::platform::plain;
 use forge::providers::fake::{FakeProvider, calls_tool, says};
 use forge::providers::provider::ModelMessage;
 use forge::security::permissions::PermissionMode;
@@ -48,11 +49,11 @@ impl Place {
     }
 
     fn home(&self) -> PathBuf {
-        self.root.path().canonicalize().unwrap().join("home")
+        plain(&self.root.path().canonicalize().unwrap()).join("home")
     }
 
     fn repo(&self) -> PathBuf {
-        self.root.path().canonicalize().unwrap().join("repo")
+        plain(&self.root.path().canonicalize().unwrap()).join("repo")
     }
 
     fn write(&self, name: &str, text: &str) {
@@ -75,9 +76,11 @@ impl Place {
             .unwrap();
         let mut registry = ToolRegistry::default();
         registry.register(Arc::new(Bash)).unwrap();
-        let mut config = RunConfig::new("fake", self.repo());
+        // As the binary has it: on Windows this starts with `\\?\`.
+        let workspace = self.repo().canonicalize().unwrap();
+        let mut config = RunConfig::new("fake", workspace.clone());
         config.mode = PermissionMode::Bypass;
-        let snapshots = Snapshots::new(&self.home(), &self.repo(), "s1").unwrap();
+        let snapshots = Snapshots::new(&self.home(), &workspace, "s1").unwrap();
         config.snapshots = Some(Arc::new(snapshots));
         let turns = vec![
             calls_tool("bash", json!({"command": command})),
@@ -121,14 +124,15 @@ fn all(output: &Output) -> String {
 #[tokio::test]
 async fn what_a_command_changed_deleted_and_made_is_taken_back() {
     let p = Place::new();
-    p.write("we ird*.txt", "star");
-    p.write("weird.txt", "plain");
+    // As a pattern the first name would match the second, not itself.
+    p.write("we[i]rd x.txt", "star");
+    p.write("weird x.txt", "plain");
     p.run(
-        "echo bad > src/a.txt; rm keep.txt 'we ird*.txt'; mkdir -p new/deep; echo x > new/deep/f",
+        "echo bad > src/a.txt; rm keep.txt 'we[i]rd x.txt'; mkdir -p new/deep; echo x > new/deep/f",
     )
     .await;
     assert!(p.read("keep.txt").is_none(), "control: it did the harm");
-    p.write("weird.txt", "mine, written after the run");
+    p.write("weird x.txt", "mine, written after the run");
 
     let said = p.undone();
     assert_eq!(
@@ -137,9 +141,9 @@ async fn what_a_command_changed_deleted_and_made_is_taken_back() {
         "byte for byte"
     );
     assert_eq!(p.read("keep.txt").unwrap(), "keep");
-    assert_eq!(p.read("we ird*.txt").unwrap(), "star");
+    assert_eq!(p.read("we[i]rd x.txt").unwrap(), "star");
     assert!(!p.repo().join("new").exists(), "with the folders it made");
-    assert_eq!(p.read("weird.txt").unwrap(), "mine, written after the run");
+    assert_eq!(p.read("weird x.txt").unwrap(), "mine, written after the run");
     assert!(said.contains("3 put back, 1 deleted"), "{said}");
 
     // The order in the log: stored before the change, and again at the end.
@@ -200,6 +204,7 @@ async fn undo_goes_back_run_by_run() {
     assert!(!nothing.status.success() && all(&nothing).contains("anything to undo"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_link_left_by_the_run_does_not_lead_the_undo_outside() {
     let p = Place::new();
@@ -321,6 +326,7 @@ fn the_home_folder_is_not_stored() {
 }
 
 /// The same thing typed into the real terminal interface.
+#[cfg(unix)]
 #[tokio::test]
 async fn slash_undo_in_the_real_terminal_interface() {
     let p = Place::new();

@@ -362,14 +362,14 @@ async fn a_browser_is_judged_by_what_a_call_touches() {
     assert!(execute(look, ctx()).await.ok);
 
     let click = |mode| judge(mode, "mcp__b__browser_click", json!({"target": "e5"}));
-    for mode in [Work, Auto] {
-        assert_eq!(
-            click(mode).decision,
-            PermissionDecision::Ask {
-                reason: "click button \"Save\" on http://localhost:8080".into()
-            }
-        );
-    }
+    assert_eq!(
+        click(Work).decision,
+        PermissionDecision::Ask {
+            reason: "click button \"Save\" on http://localhost:8080".into()
+        }
+    );
+    // A page this computer serves is no more than `curl localhost`.
+    assert_eq!(click(Auto).decision, PermissionDecision::Allow);
     assert!(click(Work).needs_a_person(), "never a sub-agent's to allow");
     assert_eq!(click(Bypass).decision, PermissionDecision::Allow);
 

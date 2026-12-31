@@ -28,6 +28,39 @@ async fn output(mut command: Command) -> Output {
         .unwrap()
 }
 
+/// The model is told about the browser without anything being started: the
+/// `npx` here is an empty file.
+#[tokio::test]
+async fn the_model_is_offered_the_browser_unless_it_is_off() {
+    let answer = json!({"choices": [{"finish_reason": "stop", "message": {
+        "role": "assistant", "content": "hi"}}]});
+    for (setting, expected) in [("on", 12), ("off", 0)] {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        fs::write(bin.join(if cfg!(windows) { "npx.cmd" } else { "npx" }), "").unwrap();
+        let mut path = vec![bin];
+        path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        let mock = support::serve(vec![(200, answer.to_string())]).await;
+        let mut command = forge(home.path(), &mock.url, Some("k"));
+        command
+            .env("PATH", std::env::join_paths(path).unwrap())
+            .env("FORGE_BROWSER", setting)
+            .arg("hello");
+        let done = output(command).await;
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        let body = mock.seen.lock().unwrap()[0].body.clone();
+        let offered = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t.to_string().contains("mcp__browser__browser_"))
+            .count();
+        assert_eq!(offered, expected, "FORGE_BROWSER={setting}");
+        assert!(!home.path().join(".forge-agent/browser").exists());
+    }
+}
+
 #[tokio::test]
 async fn reads_a_file_and_answers() {
     let home = tempfile::tempdir().unwrap();

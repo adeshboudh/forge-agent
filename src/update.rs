@@ -1,4 +1,5 @@
-//! `forge update`: replace this binary with the latest release.
+//! `forge update`: replace this binary with the latest release. And the daily
+//! check that lets the screen say there is one (`check`, `available`).
 //!
 //! It does not download anything itself. It runs the same installer a new user
 //! runs (`scripts/install.sh`, or `scripts/install.ps1` on Windows), which
@@ -18,6 +19,9 @@ use std::process::ExitCode;
 use std::process::Stdio;
 use std::time::Duration;
 
+use forge::private_file::write_atomic;
+use forge::providers::pricing::now_secs;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(unix)]
 use tokio::io::AsyncWriteExt;
@@ -30,6 +34,74 @@ const INSTALLER: &str = include_str!("../scripts/install.ps1");
 const LATEST: &str = "https://api.github.com/repos/adeshboudh/forge-agent/releases/latest";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const USAGE: u8 = 2;
+/// What the last check found, in the forge folder.
+const SEEN: &str = "update-check.json";
+const CHECK_EVERY_SECS: u64 = 24 * 60 * 60;
+
+#[derive(Serialize, Deserialize)]
+struct Seen {
+    checked_at: u64,
+    latest: String,
+}
+
+/// Where to ask which release is newest, or `None` not to ask and to say
+/// nothing: the person turned it off, or this is a development build, which
+/// `forge update` would not replace. A development build with an address set
+/// does ask, so that this can be tried and tested.
+fn check_url() -> Option<String> {
+    match std::env::var("FORGE_UPDATE_URL") {
+        Ok(url) => (url != "off").then_some(url),
+        Err(_) => {
+            let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+            let built_here = exe.components().any(|c| c.as_os_str() == "target");
+            (!built_here).then(|| LATEST.to_owned())
+        }
+    }
+}
+
+/// Ask, at most once a day, which release is newest, and note it in `dir`.
+///
+/// Every failure is silent: being offline is not worth a message, and the next
+/// start tries again. Production tools split on what comes next. Claude Code
+/// installs the update itself; npm and gh only say there is one (from general
+/// knowledge, not looked up). Forge says so and leaves it to the person,
+/// because its releases are not signed yet (see the top of this file).
+pub async fn check(dir: &Path) {
+    let Some(url) = check_url() else { return };
+    let now = now_secs();
+    if seen(dir).is_some_and(|s| now.saturating_sub(s.checked_at) < CHECK_EVERY_SECS) {
+        return;
+    }
+    if let Ok(latest) = latest_tag(&url).await
+        && let Ok(bytes) = serde_json::to_vec(&Seen {
+            checked_at: now,
+            latest,
+        })
+    {
+        let _ = write_atomic(dir, SEEN, &bytes);
+    }
+}
+
+/// The version to update to, as `1.2.3`, if the last check found a newer one.
+/// Reads one small file and never the network.
+pub fn available(dir: &Path) -> Option<String> {
+    check_url()?;
+    newer_than(CURRENT, dir)
+}
+
+fn seen(dir: &Path) -> Option<Seen> {
+    serde_json::from_slice(&std::fs::read(dir.join(SEEN)).ok()?).ok()
+}
+
+/// Compared on every read, so the notice goes away by itself after an update.
+/// Built from the parsed numbers: the tag is text from the network, and it is
+/// about to be drawn on a terminal.
+fn newer_than(current: &str, dir: &Path) -> Option<String> {
+    let latest = seen(dir)?.latest;
+    is_newer(&latest, current).then_some(())?;
+    let [major, minor, patch] = parse(&latest)?;
+    Some(format!("{major}.{minor}.{patch}"))
+}
 
 pub async fn update() -> ExitCode {
     let exe = match std::env::current_exe().and_then(|path| path.canonicalize()) {
@@ -48,7 +120,12 @@ pub async fn update() -> ExitCode {
         return ExitCode::FAILURE;
     };
 
-    let tag = match latest_tag().await {
+    // "off" stops the daily check, not a person who asks.
+    let url = std::env::var("FORGE_UPDATE_URL")
+        .ok()
+        .filter(|url| url != "off")
+        .unwrap_or_else(|| LATEST.into());
+    let tag = match latest_tag(&url).await {
         Ok(tag) => tag,
         Err(error) => {
             eprintln!("forge: could not check for updates: {error}");
@@ -98,22 +175,43 @@ fn managed_elsewhere(exe: &Path) -> Option<&'static str> {
         )
     } else if has("target") {
         Some("this is a development build. Rebuild it with cargo instead.")
+    } else if in_scoop(exe) {
+        Some("this forge was installed with Scoop. Update it with: scoop update forge-agent")
     } else {
         None
     }
 }
 
+/// Scoop keeps each version in `<root>/apps/<app>/<version>/`, and `current`
+/// there is a link that canonicalize follows. The root can be any folder
+/// (`$env:SCOOP`), so this looks at the shape and not for the word "scoop". The
+/// version is part of the shape so that a person's own `apps/forge-agent/bin`
+/// still updates.
+fn in_scoop(exe: &Path) -> bool {
+    let mut above = exe
+        .ancestors()
+        .skip(1)
+        .map(|dir| dir.file_name().and_then(|name| name.to_str()).unwrap_or(""));
+    above.next().is_some_and(|name| parse(name).is_some())
+        && above.next() == Some("forge-agent")
+        && above.next() == Some("apps")
+}
+
 /// The newest release's tag. `FORGE_UPDATE_URL` replaces the address so tests
 /// need no network.
-async fn latest_tag() -> Result<String, String> {
-    let url = std::env::var("FORGE_UPDATE_URL").unwrap_or_else(|_| LATEST.into());
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        // GitHub rejects requests with no User-Agent. Generic on purpose.
-        .user_agent("forge-agent")
-        .build()
-        .map_err(|e| e.to_string())?;
-    let response = client.get(&url).send().await.map_err(|e| e.to_string())?;
+async fn latest_tag(url: &str) -> Result<String, String> {
+    // Building a client loads certificates, which blocks (see `pricing`).
+    let client = tokio::task::spawn_blocking(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            // GitHub rejects requests with no User-Agent. Generic on purpose.
+            .user_agent("forge-agent")
+            .build()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    let response = client.get(url).send().await.map_err(|e| e.to_string())?;
     if !response.status().is_success() {
         return Err(format!("the release server answered {}", response.status()));
     }
@@ -145,7 +243,7 @@ async fn install(tag: &str, dir: &Path) -> std::io::Result<bool> {
     };
     command
         .env("FORGE_VERSION", tag)
-        .env("FORGE_INSTALL_DIR", plain(dir));
+        .env("FORGE_INSTALL_DIR", forge::platform::plain(dir));
     // Unix reads the script from stdin; Windows has it on the command line.
     #[cfg(unix)]
     let mut child = command.stdin(Stdio::piped()).spawn()?;
@@ -180,16 +278,6 @@ fn encoded_command(script: &str) -> String {
     out
 }
 
-/// `canonicalize` on Windows gives `\\?\C:\...`, which scripts and some Windows
-/// tools do not accept. Drop the prefix; the rest is the same path.
-fn plain(path: &Path) -> std::path::PathBuf {
-    let text = path.to_string_lossy();
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) if !rest.starts_with("UNC") => std::path::PathBuf::from(rest),
-        _ => path.to_path_buf(),
-    }
-}
-
 /// `x.y.z`, with an optional leading `v` and a `-suffix` ignored.
 fn parse(version: &str) -> Option<[u64; 3]> {
     let core = version.trim_start_matches('v').split('-').next()?;
@@ -212,6 +300,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_newer_release_is_told_until_it_is_installed_and_only_as_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let found = |latest: &str| {
+            let seen = Seen {
+                checked_at: 1,
+                latest: latest.into(),
+            };
+            std::fs::write(dir.path().join(SEEN), serde_json::to_vec(&seen).unwrap()).unwrap();
+        };
+        assert_eq!(newer_than("0.2.1", dir.path()), None, "never checked");
+        found("v0.3.0");
+        assert_eq!(newer_than("0.2.1", dir.path()).as_deref(), Some("0.3.0"));
+        assert_eq!(newer_than("0.3.0", dir.path()), None, "installed since");
+        found("v0.3.0-\x1b[2Jevil");
+        assert_eq!(newer_than("0.2.1", dir.path()).as_deref(), Some("0.3.0"));
+        found("nightly");
+        assert_eq!(newer_than("0.2.1", dir.path()), None);
+        std::fs::write(dir.path().join(SEEN), "{ broken").unwrap();
+        assert_eq!(newer_than("0.2.1", dir.path()), None);
+    }
+
+    #[test]
     fn only_a_strictly_newer_version_is_an_update() {
         assert!(is_newer("v0.1.1", "0.1.0"));
         assert!(is_newer("v0.2.0", "0.1.9"));
@@ -232,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn cargo_and_development_builds_are_left_alone() {
+    fn package_managers_and_development_builds_are_left_alone() {
         let note = |p: &str| managed_elsewhere(Path::new(p));
         assert!(
             note("/home/a/.cargo/bin/forge")
@@ -251,6 +361,18 @@ mod tests {
         ] {
             assert!(note(npm).unwrap().contains("npm install -g forge-agent"), "{npm}");
         }
+        // The second is a root the person chose, with no "scoop" in it.
+        for scoop in [
+            "C:/Users/a/scoop/apps/forge-agent/0.3.0/forge.exe",
+            "D:/tools/apps/forge-agent/0.3.0-rc.1/forge.exe",
+        ] {
+            assert!(
+                note(scoop).unwrap().contains("scoop update forge-agent"),
+                "{scoop}"
+            );
+        }
+        assert_eq!(note("/home/a/apps/forge-agent/bin/forge"), None);
+        assert_eq!(note("D:/apps/other/0.3.0/forge.exe"), None);
         assert_eq!(note("/home/a/.local/bin/forge"), None);
         assert_eq!(note("/usr/local/bin/forge"), None);
     }

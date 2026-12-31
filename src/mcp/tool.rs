@@ -40,9 +40,39 @@ const MAX_TOOL_NAME: usize = 64;
 /// A server's description is prompt surface it controls. Bounded.
 const MAX_DESCRIPTION: usize = 1024;
 
+/// Starts a server and does the handshake. The error is one line for the model.
+pub type Start<R, W> =
+    Box<dyn Fn() -> BoxFuture<Result<McpClient<R, W>, String>> + Send + Sync>;
+
 /// One connection, shared by every tool of that server. The client has one
 /// request in flight at a time (see `client.rs`), so two calls take turns.
-pub type Shared<R, W> = Arc<Mutex<McpClient<R, W>>>;
+pub struct Connection<R, W> {
+    /// `None`: not started yet, or it ended.
+    client: Mutex<Option<McpClient<R, W>>>,
+    /// How to start it when a call needs it. `None` for the servers of
+    /// `mcp.json`, which run from the beginning: only they know their tools.
+    start: Option<Start<R, W>>,
+}
+
+pub type Shared<R, W> = Arc<Connection<R, W>>;
+
+impl<R, W> Connection<R, W> {
+    /// To a server that is already running.
+    pub fn open(client: McpClient<R, W>) -> Shared<R, W> {
+        Arc::new(Self {
+            client: Mutex::new(Some(client)),
+            start: None,
+        })
+    }
+
+    /// To one that is started by the first call, and again if it ends.
+    pub fn on_demand(start: Start<R, W>) -> Shared<R, W> {
+        Arc::new(Self {
+            client: Mutex::new(None),
+            start: Some(start),
+        })
+    }
+}
 
 /// `mcp__<server>__<tool>`. Two servers can both have a `search`, and a server
 /// can have a tool named like one of ours, so the bare name cannot be the key.
@@ -235,9 +265,22 @@ where
     fn execute(self: Box<Self>, ctx: ToolContext) -> BoxFuture<ToolOutcome> {
         Box::pin(async move {
             // Waiting for another call to finish must be cancellable too.
-            let mut client = tokio::select! {
-                guard = self.tool.client.lock() => guard,
+            let mut slot = tokio::select! {
+                guard = self.tool.client.client.lock() => guard,
                 () = ctx.cancel.cancelled() => return ToolOutcome::fail("cancelled"),
+            };
+            let start = self.tool.client.start.as_ref();
+            if let (None, Some(start)) = (&*slot, start) {
+                *slot = tokio::select! {
+                    started = start() => match started {
+                        Ok(client) => Some(client),
+                        Err(error) => return ToolOutcome::fail(error),
+                    },
+                    () = ctx.cancel.cancelled() => return ToolOutcome::fail("cancelled"),
+                };
+            }
+            let Some(client) = slot.as_mut() else {
+                return ToolOutcome::fail(McpError::Closed.to_string());
             };
             let screen = self.tool.screen.as_ref();
             // Until the answer is here nobody knows what page this led to, and a
@@ -252,6 +295,10 @@ where
                 && !result.is_error
             {
                 screen.learn(&self.tool.remote_name, &self.args, Some(&result.text));
+            }
+            if start.is_some() && matches!(result, Err(McpError::Closed | McpError::Io(_))) {
+                // It is gone. The next call starts a new one.
+                *slot = None;
             }
             match result {
                 Ok(result) => {
@@ -329,7 +376,7 @@ mod tests {
     fn tool_with(schema: Value) -> Result<Arc<Dummy>, String> {
         let (end, _other) = tokio::io::duplex(64);
         let (r, w) = split(end);
-        let client = Arc::new(Mutex::new(McpClient::from_streams(r, w, None)));
+        let client = Connection::open(McpClient::from_streams(r, w, None));
         RemoteTool::new(
             "srv",
             McpTool {

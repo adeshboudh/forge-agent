@@ -52,6 +52,7 @@ impl Tty {
         command.env("TERM", "xterm");
         // Tests must not reach the network for the price list.
         command.env("FORGE_PRICES_URL", "off");
+        command.env("FORGE_UPDATE_URL", "off");
         for (name, value) in env {
             command.env(name, value);
         }

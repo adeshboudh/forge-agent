@@ -747,6 +747,10 @@ async fn tui(worker: Vec<String>, prompt: Option<String>, session: Option<String
         tokio::spawn(async move {
             let _ = forge::providers::pricing::refresh(&dir, &url, false).await;
         });
+        // The same once a day for "is there a newer forge?", asked of GitHub.
+        // `FORGE_UPDATE_URL=off` stops it.
+        let dir = home.join(".forge-agent");
+        tokio::spawn(async move { update::check(&dir).await });
     }
     let result = match home_sessions() {
         Ok(dir) => {
@@ -762,6 +766,16 @@ async fn tui(worker: Vec<String>, prompt: Option<String>, session: Option<String
             if let Some(id) = last {
                 eprintln!(
                     "forge: session {id} keeps running. Back to it: forge tui --session {id}"
+                );
+            }
+            // Again here, where the command can be typed. Whoever opened
+            // straight into a session never saw the start screen.
+            if let Some(version) = forge::platform::home_dir()
+                .and_then(|home| update::available(&home.join(".forge-agent")))
+            {
+                eprintln!(
+                    "forge: v{version} is out, this is v{}. Update with: forge update",
+                    env!("CARGO_PKG_VERSION")
                 );
             }
             ExitCode::SUCCESS
@@ -1099,6 +1113,12 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
             }
         }
     }
+    // Known to the model from the start, started by its first call.
+    for tool in forge::mcp::browser::tools(&home, &mcp.servers) {
+        if let Err(note) = registry.register(tool) {
+            mcp_notes.push(note);
+        }
+    }
     if !worker {
         for note in &mcp_notes {
             eprintln!("forge: {note}");
@@ -1177,6 +1197,7 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
         profiles.profiles,
         workspace.clone(),
     ) {
+        let spawn = spawn.with_instructions(config.instructions.clone());
         registry.register(Arc::new(spawn))?;
     }
     let mut runtime =

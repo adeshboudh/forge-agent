@@ -37,6 +37,9 @@ nothing. On this repository (261 files) the first took 83 ms and the next 2 ms.
   `info/attributes` in forge's repository beats it, and the person's git configuration is not read.
 - A run can replace a folder with a link to somewhere else. What the run made is deleted before anything is put back, and
   every folder on the way is checked not to be a link.
+- On Windows `canonicalize` gives `\\?\C:\...`. Git answers "not a git repository" to that, and `/` in git's file names is
+  not a separator in it. So until 2026-12-30 no run on Windows could be undone. The run only logged "no undo for this
+  run", and `tests/undo.rs` ran on Unix only. The prefix is now dropped (`platform::plain`), and the tests run on both.
 - The model has to be told. Its history says the files are changed, so `workspace.undo` becomes a message.
 
 ## Limits
@@ -46,6 +49,7 @@ nothing. On this repository (261 files) the first took 83 ms and the next 2 ms.
   is no undo for that run, and forge says so.
 - What you change while a run is going counts as the run's.
 - The person's `core.excludesFile` is not read (git's default place for it is).
+- On Windows, a workspace on a network path (`\\?\UNC\...`) is probably still not stored: that prefix is kept. Not tested.
 - Snapshots are not deleted. They hold copies of your files, in a folder only you can read.
 - In the terminal interface (`/undo`) the screen waits while git compares, and `/diff` still lists the changes that were
   undone: it is built from the tool calls, which did happen.
