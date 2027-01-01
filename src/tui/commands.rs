@@ -28,8 +28,10 @@ pub enum Cmd {
     Rename,
     Skill,
     Skills,
+    Stats,
     Subagents,
     Tasks,
+    Todos,
     Undo,
     Diff,
     Cancel,
@@ -57,7 +59,7 @@ pub const ALL: &[Command] = &[
     Command {
         name: "config",
         aliases: &["settings"],
-        help: "settings: which other agent programs forge may use",
+        help: "settings: what the screen shows, which other agents forge may use",
         cmd: Cmd::Config,
         in_session: false,
     },
@@ -153,6 +155,13 @@ pub const ALL: &[Command] = &[
         in_session: false,
     },
     Command {
+        name: "stats",
+        aliases: &["usage", "cost"],
+        help: "tokens used and what they cost, day by day",
+        cmd: Cmd::Stats,
+        in_session: false,
+    },
+    Command {
         name: "subagents",
         aliases: &["agents", "workers"],
         help: "the sub-agents this session started",
@@ -172,6 +181,13 @@ pub const ALL: &[Command] = &[
         help: "how hard the model thinks before it answers",
         cmd: Cmd::Thinking,
         in_session: false,
+    },
+    Command {
+        name: "todos",
+        aliases: &["todo"],
+        help: "the agent's to-do list: every item, its check and its time",
+        cmd: Cmd::Todos,
+        in_session: true,
     },
     Command {
         name: "undo",
@@ -225,6 +241,15 @@ pub fn matching(query: &str, in_session: bool) -> Vec<&'static Command> {
 const AMBER: Color = Color::Rgb(0xf0, 0xa0, 0x4b);
 const DIM: Color = Color::Rgb(0x9a, 0x8e, 0x80);
 
+/// `text` in at most `width` cells, ending in `…` if that is not all of it.
+pub(super) fn fit(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_owned();
+    }
+    let short: String = text.chars().take(width.saturating_sub(1)).collect();
+    format!("{}…", short.trim_end())
+}
+
 /// The list as a pop-up sitting on top of `input`, inside `within`.
 pub fn draw_popup(
     frame: &mut Frame,
@@ -239,7 +264,7 @@ pub fn draw_popup(
     if height < 1 {
         return;
     }
-    let width = within.width.saturating_sub(2).min(70);
+    let width = within.width.saturating_sub(2).min(84);
     let area = Rect {
         x: input.x,
         y: input.y - height,
@@ -271,7 +296,8 @@ pub fn draw_popup(
                     (name, help)
                 };
                 let name_cell = format!(" /{:<w$}", c.name, w = pad - 1);
-                let help_cell = format!("{} ", c.help);
+                let room = (area.width as usize).saturating_sub(name_cell.chars().count() + 1);
+                let help_cell = format!("{} ", fit(c.help, room));
                 // The highlight is a band across the whole popup, not just
                 // under the text.
                 let fill = (area.width as usize)
@@ -323,9 +349,11 @@ mod tests {
                 "sessions",
                 "skill",
                 "skills",
+                "stats",
                 "subagents",
                 "tasks",
                 "thinking",
+                "todos",
                 "undo"
             ]
         );
@@ -364,6 +392,7 @@ mod tests {
                 "sessions",
                 "skill",
                 "skills",
+                "stats",
                 "tasks",
                 "thinking"
             ]

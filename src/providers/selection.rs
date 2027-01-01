@@ -277,13 +277,13 @@ impl Selection {
         self.write(SETTINGS, &settings)
     }
 
-    /// Whether the transcript has a blank line between messages. False unless
-    /// turned on.
+    /// Whether the transcript has a blank line between messages. True unless
+    /// turned off.
     pub fn message_spacing(&self) -> bool {
         self.settings()
             .ok()
             .and_then(|s| s.message_spacing)
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
     pub fn set_message_spacing(&self, on: bool) -> Result<(), SelectionError> {
@@ -293,9 +293,9 @@ impl Selection {
     }
 
     /// Whether the transcript shows every step with its command and output.
-    /// False unless turned on.
+    /// True unless turned off.
     pub fn verbose(&self) -> bool {
-        self.settings().ok().and_then(|s| s.verbose).unwrap_or(false)
+        self.settings().ok().and_then(|s| s.verbose).unwrap_or(true)
     }
 
     pub fn set_verbose(&self, on: bool) -> Result<(), SelectionError> {

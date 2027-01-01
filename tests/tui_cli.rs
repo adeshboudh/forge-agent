@@ -531,3 +531,65 @@ async fn ctrl_b_moves_a_running_command_to_the_background() {
     tty.send(&[0x03]);
     assert_eq!(tty.exit_code().await, 0);
 }
+
+/// The programs that Ctrl+click starts, with stand-ins for the desktop's own: a
+/// page goes to the browser, and an `.html` file to the editor all the same.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn ctrl_click_starts_the_browser_and_the_text_editor() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let bin = home.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let seen = home.path().join("seen");
+    for (name, does) in [
+        ("xdg-open", format!("echo \"web $*\" >> {}", seen.display())),
+        ("gtk-launch", format!("echo \"file $*\" >> {}", seen.display())),
+        ("xdg-mime", "echo \"ed.desktop\"".to_owned()),
+    ] {
+        std::fs::write(bin.join(name), format!("#!/bin/sh\n{does}\n")).unwrap();
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(home.path().join("page.html"), "<p>hi</p>").unwrap();
+    let mock = support::serve(vec![reply("https://a.test/?q=$(id)&b\n\npage.html\n\nQXQX", None)]).await;
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let env = [
+        ("FORGE_BASE_URL", mock.url.as_str()),
+        ("MODEL_API_KEY", "k"),
+        ("PATH", path.as_str()),
+        ("DISPLAY", ":99"),
+    ];
+    let mut tty = Tty::forge(home.path(), &env, &["tui"]);
+    tty.wait_for("agent").await;
+    tty.send(b"go\r");
+    tty.wait_for("QXQX").await;
+    // The pointer is a hand over a link, and the terminal's own beside it.
+    let from = tty.screen().len();
+    for row in 2..20 {
+        tty.send(format!("\x1b[<35;4;{row}M").as_bytes());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    tty.wait_after(from, "\x1b]22;pointer\x1b\\").await;
+    tty.send(b"\x1b[<35;4;1M");
+    tty.wait_after(from, "\x1b]22;\x1b\\").await;
+    // Ctrl and the left button, on every row: only the links do something.
+    for row in 2..20 {
+        tty.send(format!("\x1b[<16;4;{row}M\x1b[<16;4;{row}m").as_bytes());
+    }
+    let page = home.path().canonicalize().unwrap().join("page.html");
+    let want = [format!("file ed.desktop {}", page.display()), "web https://a.test/?q=$(id)&b".to_owned()];
+    let mut got = Vec::new();
+    for _ in 0..100 {
+        let text = std::fs::read_to_string(&seen).unwrap_or_default();
+        got = text.lines().map(str::to_owned).collect();
+        got.sort();
+        if got.len() >= want.len() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(got, want);
+    tty.send(&[0x03]);
+    tty.send(&[0x03]);
+    assert_eq!(tty.exit_code().await, 0);
+}

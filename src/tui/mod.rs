@@ -27,16 +27,19 @@ mod config;
 mod draft;
 mod graphics;
 mod keymap;
+mod links;
 mod markdown;
 mod scroll;
 mod select;
 mod skills;
 mod metrics;
 mod page;
+mod stats;
 mod status;
 mod steps;
 mod subagents;
 mod tasks;
+mod todos;
 mod watch;
 mod workspace;
 
@@ -141,6 +144,7 @@ fn give_back(terminal: &mut DefaultTerminal, app: &mut App) {
     // Take the picture down before the screen is given back.
     app.logo_want.set(None);
     let _ = app.sync_graphics(terminal.backend_mut());
+    let _ = app.sync_pointer(false, terminal.backend_mut());
     let _ = ratatui::crossterm::execute!(io::stdout(), DisableMouseCapture);
     let _ = ratatui::crossterm::execute!(io::stdout(), DisableBracketedPaste);
     ratatui::restore();
@@ -200,6 +204,12 @@ struct App {
     /// The last text copied, so a test can see it. The clipboard itself is
     /// not touched under test.
     copied: Option<String>,
+    /// The mouse pointer is a hand now.
+    hand: bool,
+    /// The last thing a test opened. Nothing is really opened there.
+    opened: Option<links::Target>,
+    /// Why the last link was not opened, found out beside the screen.
+    not_opened: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// Which key does what, and what was wrong with `keybindings.json`.
     keys: keymap::Keymap,
     key_problems: Vec<String>,
@@ -256,15 +266,19 @@ struct App {
 
 enum Overlay {
     Help,
+    /// The to-do list of the session on the screen.
+    Todos,
+    /// `/stats`, as the logs were when it was opened.
+    Stats(forge::session::usage::Usage),
     /// Every key with what it does, built from the keymap when opened.
     Keybindings {
         rows: Vec<(String, String)>,
         problems: Vec<String>,
         file: String,
     },
-    /// (id, one line about it); Enter opens the highlighted one.
+    /// Enter opens the highlighted one.
     Sessions {
-        items: Vec<(String, String)>,
+        items: Vec<SessionRow>,
         sel: usize,
     },
     /// `/connect` and `/model`; may hold a key, so nothing here is `Debug`.
@@ -334,6 +348,9 @@ impl App {
             in_box: false,
             picked: std::cell::RefCell::new(String::new()),
             copied: None,
+            hand: false,
+            opened: None,
+            not_opened: Default::default(),
             cwd_path: std::env::current_dir()
                 .ok()
                 .map(|d| workspace::tidy(&d, forge::platform::home_dir().as_deref()))
@@ -454,6 +471,10 @@ impl App {
     /// Everything that happens without a key: follow the log, and once a
     /// second re-read the list (or the watched session's state) and the load.
     fn tick(&mut self) {
+        let why = self.not_opened.lock().unwrap().take();
+        if let Some(why) = why {
+            self.show_note(why, Level::Bad);
+        }
         // A warning nobody answered goes away with the window it was about.
         let stale = |at: Option<Instant>| at.is_some_and(|at| at.elapsed() >= CHORD_WINDOW);
         if stale(self.quit_armed) || stale(self.kill_armed) {
@@ -792,6 +813,19 @@ impl App {
     /// Bring the terminal's picture to where the last frame wanted it: nothing
     /// when it is already there. Written after the frame, because ratatui
     /// writes only the cells that changed and would never mention a picture.
+    /// Ask the terminal for a hand as the mouse pointer over what can be clicked
+    /// (the same as what lights up), and for its own pointer elsewhere. OSC 22:
+    /// Ghostty, kitty, foot and xterm know it, and others ignore it. The shape has
+    /// a name from CSS, and no name means the terminal's own.
+    fn sync_pointer(&mut self, over: bool, out: &mut impl io::Write) -> io::Result<()> {
+        if self.hand == over {
+            return Ok(());
+        }
+        self.hand = over;
+        write!(out, "\x1b]22;{}\x1b\\", if over { "pointer" } else { "" })?;
+        out.flush()
+    }
+
     fn sync_graphics(&mut self, out: &mut impl io::Write) -> io::Result<()> {
         let want = self.logo_want.get();
         let Some(protocol) = self.graphics else {
@@ -816,6 +850,8 @@ impl App {
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
         let found = self.popup();
         let popup = found.as_deref().map(|f| (f, self.cmd_sel));
+        // About 12 frames a second: fast enough to read as motion.
+        let tick = (self.started.elapsed().as_millis() / 80) as u64;
         let keys: Vec<(String, &str)> = match &self.screen {
             Screen::Start { draft, notice } => {
                 self.draw_start(frame, body, draft, notice.as_deref(), popup);
@@ -824,10 +860,8 @@ impl App {
             }
             Screen::Watch(watch) => {
                 let look = watch::Look {
-                    reading: &self.reading,
                     level: self.level,
-                    // About 12 frames a second: fast enough to read as motion.
-                    tick: (self.started.elapsed().as_millis() / 80) as u64,
+                    tick,
                 };
                 let ask = match &self.overlay {
                     Some(Overlay::Ask(form)) => Some(&**form),
@@ -879,6 +913,13 @@ impl App {
             match overlay {
                 Overlay::Ask(_) => {}
                 Overlay::Config(config) => config.draw(frame, pane, waiting),
+                Overlay::Todos => {
+                    if let Screen::Watch(watch) = &self.screen {
+                        let (title, lines) = watch.todo_page(page::width(pane), tick);
+                        let content = page::Content { title, lines, picked: None };
+                        self.page.draw(frame, pane, content, waiting);
+                    }
+                }
                 _ => self.page.draw(frame, pane, overlay_content(overlay, &self.accounts, pane), waiting),
             }
         }
@@ -1047,7 +1088,6 @@ impl App {
                     Some(self.start_model()),
                     "--",
                     "$0.0000",
-                    &self.reading,
                     strip.width,
                 )),
                 strip,
@@ -1646,6 +1686,12 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.select.clear();
                 self.step = None;
+                if mouse.modifiers.contains(KeyModifiers::CONTROL)
+                    && let Some(link) = self.chat().and_then(|watch| watch.link_at((column, row)))
+                {
+                    self.open_link(&link);
+                    return;
+                }
                 if self.subs.is_none()
                     && let Screen::Watch(watch) = &mut self.screen
                 {
@@ -1709,10 +1755,52 @@ impl App {
                     if let Some(watch) = self.chat_mut() {
                         watch.toggle_step(row);
                     }
+                } else if !mouse.modifiers.contains(KeyModifiers::CONTROL)
+                    && self.chat().is_some_and(|watch| watch.link_at((column, row)).is_some())
+                {
+                    self.show_note("Ctrl+click opens it".into(), Level::Info);
                 }
             }
             _ => {}
         }
+    }
+
+    /// On the screen that is shown.
+    fn show_note(&mut self, text: String, level: Level) {
+        match &mut self.subs {
+            Some(subs) => subs.say(text),
+            None => self.notify_with(text, level),
+        }
+    }
+
+    /// Ctrl+click on a link in the agent's words.
+    fn open_link(&mut self, text: &str) {
+        let cwd = self.chat().and_then(|watch| watch.cwd()).map(links::at_home);
+        let cwd = cwd.or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+        let target = match links::find(text, &cwd) {
+            Ok(target) => target,
+            Err(why) => return self.show_note(why, Level::Bad),
+        };
+        let said = match &target {
+            links::Target::Web(address) => format!("opening {address}"),
+            links::Target::File { path, line } => {
+                let name = forge::platform::slashed(path.strip_prefix(&cwd).unwrap_or(path));
+                let line = line.map(|n| format!(", see line {n}")).unwrap_or_default();
+                format!("opening {name}{line}")
+            }
+        };
+        self.show_note(said, Level::Info);
+        if cfg!(test) {
+            self.opened = Some(target);
+            return;
+        }
+        let not_opened = self.not_opened.clone();
+        // It may take as long as the browser is open.
+        std::thread::spawn(move || {
+            if let Err(why) = links::open(&target) {
+                *not_opened.lock().unwrap() = Some(why);
+            }
+        });
     }
 
     /// Copy what the mouse selected, and say so (or say it was nothing).
@@ -1726,10 +1814,7 @@ impl App {
             select::to_clipboard(&text, &mut io::stdout()).to_owned()
         };
         let note = format!("copied {} characters to {note}", text.chars().count());
-        match &mut self.subs {
-            Some(subs) => subs.say(note),
-            None => self.notify_with(note, Level::Info),
-        }
+        self.show_note(note, Level::Info);
         self.copied = Some(text);
     }
 
@@ -1796,6 +1881,7 @@ impl App {
             Action::SetMode { mode } => self.set_mode(&mode),
             Action::Shell { command } => self.shell(command),
             Action::OpenTasks => return self.run_command(Cmd::Tasks),
+            Action::OpenTodos => return self.run_command(Cmd::Todos),
             Action::OpenSubagents => {
                 if let Screen::Watch(watch) = &self.screen {
                     self.subs = Some(subagents::Subs::open(&self.sessions, watch));
@@ -1996,6 +2082,11 @@ impl App {
                     self.level = Level::Info;
                 }
             }
+            Cmd::Todos => self.overlay = Some(Overlay::Todos),
+            Cmd::Stats => match forge::session::usage::by_day(&self.sessions, &jiff::tz::TimeZone::system()) {
+                Ok(usage) => self.overlay = Some(Overlay::Stats(usage)),
+                Err(error) => self.notify(error.to_string()),
+            },
             Cmd::Tasks => {
                 // The session's folder, which need not be the one forge is in.
                 let (cwd, here) = match &self.screen {
@@ -2015,18 +2106,14 @@ impl App {
                     let items = list
                         .into_iter()
                         .map(|l| {
-                            let line = match &l.summary {
-                                Ok(s) => format!(
-                                    "{:<17} {}",
+                            let (name, state) = match &l.summary {
+                                Ok(s) => (
+                                    s.name.as_deref().or(s.prompt.as_deref()).unwrap_or("(no message)"),
                                     s.state.label(),
-                                    crate::render::one_line(
-                                        s.name.as_deref().or(s.prompt.as_deref()).unwrap_or(""),
-                                        80
-                                    )
                                 ),
-                                Err(_) => "unreadable log".to_owned(),
+                                Err(_) => ("(unreadable log)", ""),
                             };
-                            (l.id, line)
+                            SessionRow { name: watch_clean(name), state: state.replace('_', " "), id: l.id }
                         })
                         .collect();
                     self.overlay = Some(Overlay::Sessions { items, sel: 0 });
@@ -2054,7 +2141,7 @@ impl App {
     fn scroll_page(&self, key: KeyEvent) -> bool {
         let reading = matches!(
             &self.overlay,
-            Some(Overlay::Help | Overlay::Keybindings { .. } | Overlay::Undo { .. })
+            Some(Overlay::Help | Overlay::Todos | Overlay::Stats(_) | Overlay::Keybindings { .. } | Overlay::Undo { .. })
         ) || matches!(&self.overlay, Some(Overlay::Tasks(list)) if list.is_reading());
         let (up, lines) = match key.code {
             _ if self.page.is_list() => return false,
@@ -2164,7 +2251,7 @@ impl App {
             KeyCode::Up => *sel = (*sel + items.len() - 1) % items.len(),
             KeyCode::Down => *sel = (*sel + 1) % items.len(),
             KeyCode::Enter => {
-                let id = items[*sel].0.clone();
+                let id = items[*sel].id.clone();
                 self.overlay = None;
                 if let Err(error) = self.open(&id) {
                     self.notify(error);
@@ -2342,8 +2429,13 @@ fn overlay_content(overlay: &Overlay, accounts: &accounts::Accounts, pane: Rect)
         Overlay::Plugins(screen) => screen.view(),
         Overlay::Skills(screen) => screen.view(),
         Overlay::Tasks(list) => list.view(page::width(pane), pane.height),
+        Overlay::Stats(usage) => {
+            let today = jiff::tz::TimeZone::system().to_datetime(jiff::Timestamp::now()).date();
+            let (title, lines) = stats::page(usage, today, page::width(pane));
+            (title, lines, None)
+        }
         // These draw themselves.
-        Overlay::Ask(_) | Overlay::Config(_) => Default::default(),
+        Overlay::Ask(_) | Overlay::Config(_) | Overlay::Todos => Default::default(),
         Overlay::Undo { pending } => {
             let plan = &pending.plan;
             let lines = undo_rows(plan)
@@ -2387,8 +2479,7 @@ fn overlay_content(overlay: &Overlay, accounts: &accounts::Accounts, pane: Rect)
             problems,
             file,
         } => {
-            // Longer keys get a line of their own, or they would take the room
-            // from what every other key does.
+            // More keys than fit go on under the first ones, beside what they do.
             const KEYS: usize = 24;
             // Problems come first, where they are seen without scrolling.
             let mut lines: Vec<Line> = problems
@@ -2402,15 +2493,15 @@ fn overlay_content(overlay: &Overlay, accounts: &accounts::Accounts, pane: Rect)
                 .collect();
             for (k, what) in rows {
                 let amber = Style::new().fg(amber);
-                let mut key = k.as_str();
-                if key.chars().count() >= KEYS {
-                    lines.push(Line::styled(format!(" {key}"), amber));
-                    key = "";
+                let what = ask::wrap(what, page::width(pane).saturating_sub(KEYS + 2).max(20));
+                let keys = key_lines(k, KEYS - 1);
+                for n in 0..keys.len().max(what.len()) {
+                    let part = |of: &[String]| of.get(n).cloned().unwrap_or_default();
+                    lines.push(Line::from(vec![
+                        Span::styled(format!(" {:<KEYS$}", part(&keys)), amber),
+                        Span::styled(part(&what), dim),
+                    ]));
                 }
-                lines.push(Line::from(vec![
-                    Span::styled(format!(" {key:<KEYS$}"), amber),
-                    Span::styled(what.clone(), dim),
-                ]));
             }
             lines.push(Line::raw(""));
             lines.push(Line::styled(
@@ -2421,18 +2512,7 @@ fn overlay_content(overlay: &Overlay, accounts: &accounts::Accounts, pane: Rect)
         }
         Overlay::Sessions { items, sel } => (
             " sessions · ↑↓ pick · Enter open · Esc go back ".to_owned(),
-            items
-                .iter()
-                .enumerate()
-                .map(|(i, (id, line))| {
-                    let style = if i == *sel {
-                        Style::new().add_modifier(Modifier::REVERSED)
-                    } else {
-                        Style::new()
-                    };
-                    Line::styled(format!(" {id}  {line}"), style)
-                })
-                .collect(),
+            session_lines(items, page::width(pane)),
             Some(*sel),
         ),
     };
@@ -2441,6 +2521,44 @@ fn overlay_content(overlay: &Overlay, accounts: &accounts::Accounts, pane: Rect)
         (line, first..first + count)
     });
     page::Content { title, lines, picked }
+}
+
+/// Several keys (`Alt+Enter / Ctrl+J`) in rows of at most `width`, cut only
+/// between two keys.
+fn key_lines(keys: &str, width: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in keys.split_inclusive([' ']).collect::<Vec<_>>().chunks(2) {
+        // A key and the mark after it.
+        let part = part.concat();
+        match out.last_mut() {
+            Some(last) if last.chars().count() + part.trim_end().chars().count() <= width => last.push_str(&part),
+            _ => out.push(part),
+        }
+    }
+    out
+}
+
+/// A session in the list of `/sessions`.
+struct SessionRow {
+    name: String,
+    state: String,
+    id: String,
+}
+
+/// What it is about first: that is how a person knows it. The id, which nobody
+/// remembers, is last and faint, and is what goes where there is no room.
+fn session_lines(items: &[SessionRow], width: usize) -> Vec<Line<'static>> {
+    let longest = |of: fn(&SessionRow) -> &str| items.iter().map(|i| of(i).chars().count()).max().unwrap_or(0);
+    let (state, id) = (longest(|i| &i.state), longest(|i| &i.id));
+    let name = longest(|i| &i.name).min(width.saturating_sub(state + id + 6).max(24));
+    let row = |item: &SessionRow| {
+        Line::from(vec![
+            Span::raw(format!(" {:<name$}  ", commands::fit(&item.name, name))),
+            Span::styled(format!("{:<state$}  ", item.state), Style::new().fg(watch::DIM)),
+            Span::styled(item.id.clone(), Style::new().fg(watch::FAINT)),
+        ])
+    };
+    items.iter().map(row).collect()
 }
 
 /// What `/undo` lists, never empty. Deletions first: they matter most.
@@ -2475,6 +2593,8 @@ fn show(
     ratatui::crossterm::queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
     let drawn = terminal.draw(|frame| draw(app, frame)).map(|_| ());
     let drawn = drawn.and_then(|()| app.sync_graphics(terminal.backend_mut()));
+    let over = app.hovered().is_some();
+    let drawn = drawn.and_then(|()| app.sync_pointer(over, terminal.backend_mut()));
     ratatui::crossterm::execute!(terminal.backend_mut(), EndSynchronizedUpdate)?;
     drawn
 }
@@ -2669,6 +2789,14 @@ mod tests {
     }
 
     /// An app on its start screen whose forge dir has `model` chosen.
+    /// The chat without verbose mode and without blank lines. For a test that
+    /// counts lines, or that is about opening a step. `dir` as in `fresh_with_model`.
+    fn short_and_close(dir: &Path) {
+        let settings = forge::providers::selection::Selection::in_dir(dir);
+        settings.set_verbose(false).unwrap();
+        settings.set_message_spacing(false).unwrap();
+    }
+
     fn fresh_with_model(dir: &Path, rt: &tokio::runtime::Runtime, model: Option<&str>) -> App {
         if let Some(model) = model {
             forge::providers::selection::Selection::in_dir(dir)
@@ -2726,7 +2854,7 @@ mod tests {
         // Wide: in the sidebar. Narrow: on one line above the box.
         for (w, h) in [(120, 30), (80, 30)] {
             let shown = render_at(&app, w, h);
-            for want in ["muse-spark-1.3", "ctx ", "cost $0.0000", "cpu ", "ram "] {
+            for want in ["muse-spark-1.3", "ctx ", "cost $0.0000"] {
                 assert!(
                     shown.contains(want),
                     "{want:?} missing at {w}x{h}:\n{shown}"
@@ -3578,6 +3706,92 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_click_opens_a_link_in_the_answer_and_a_plain_click_only_says_so() {
+        use forge::agent::events::{EventPayload, StopReason};
+        use forge::session::EventLog;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("main.rs"), "fn main() {}").unwrap();
+        let mut log = forge::session::store::JsonlSession::create(dir.path(), "l1").unwrap();
+        for payload in [
+            EventPayload::RunStart {
+                input: "go".into(), cwd: root.display().to_string(), provider: "p".into(), model: "m".into(),
+                context_window: None, mode: None, effort: None,
+            },
+            EventPayload::UserMessage { text: "go".into() },
+            EventPayload::AssistantMessage {
+                text: "Fixed.\n\n- see `main.rs:1` and [the page](https://a.test/p)\n- not gone.rs".into(),
+                is_final: true,
+            },
+            EventPayload::RunEnd { reason: StopReason::FinalResponse },
+        ] {
+            log.append(1, payload).unwrap();
+        }
+        drop(log);
+        let rt = runtime();
+        let mut app = App::new(dir.path(), rt.handle().clone(), Vec::new());
+        app.open("l1").unwrap();
+        app.tick();
+        let click = |app: &mut App, word: &str, modifiers| {
+            let shown = render_at(app, 120, 30);
+            let (row, line) = shown.lines().enumerate().find(|(_, l)| l.contains(word)).unwrap();
+            let column = line[..line.find(word).unwrap()].chars().count() as u16 + 1;
+            for kind in [MouseEventKind::Moved, MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+                app.on_mouse(MouseEvent { kind, column, row: row as u16, modifiers });
+            }
+            assert!(app.hovered().is_some_and(|r| r.height == 1), "it lights up");
+            let Screen::Watch(watch) = &app.screen else { panic!() };
+            watch.notice.clone().unwrap_or_default()
+        };
+        assert!(click(&mut app, "main.rs:1", KeyModifiers::NONE).contains("Ctrl+click"));
+        assert_eq!(app.opened, None);
+        assert_eq!(click(&mut app, "main.rs:1", KeyModifiers::CONTROL), "opening main.rs, see line 1");
+        let file = links::Target::File { path: forge::platform::plain(&root.join("main.rs")), line: Some(1) };
+        assert_eq!(app.opened.take(), Some(file));
+        click(&mut app, "the page (a.test)", KeyModifiers::CONTROL);
+        assert_eq!(app.opened.take(), Some(links::Target::Web("https://a.test/p".into())));
+        assert!(click(&mut app, "gone.rs", KeyModifiers::CONTROL).contains("there is no file gone.rs"));
+        assert_eq!(app.opened, None);
+    }
+
+    #[test]
+    fn the_to_do_page_has_every_item_with_its_check_and_time() {
+        use forge::agent::events::EventPayload;
+        use forge::session::EventLog;
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime();
+        let mut app = App::new(dir.path(), rt.handle().clone(), Vec::new());
+        with_task(&mut app, dir.path(), 0, ended(0, false));
+        let items = serde_json::json!({"items": [
+            {"id": "1", "content": "read the issue", "status": "completed"},
+            {"id": "2", "content": "write the fix", "status": "in_progress", "check": "cargo test --all"},
+        ]});
+        let mut log = forge::session::store::JsonlSession::open(dir.path(), "b1").unwrap();
+        let mut add = |payload| { log.append(1, payload).unwrap(); };
+        add(EventPayload::RunStart {
+            input: "go".into(), cwd: "/".into(), provider: "p".into(), model: "m".into(),
+            context_window: None, mode: None, effort: None,
+        });
+        add(EventPayload::ToolCall { id: "a".into(), tool: "todo_write".into(), args: items });
+        add(serde_json::from_value(serde_json::json!({"type": "tool.result", "id": "a", "ok": true, "output": "ok", "durationMs": 1, "truncated": false})).unwrap());
+        std::thread::sleep(Duration::from_millis(1100));
+        add(EventPayload::RunEnd { reason: forge::agent::events::StopReason::FinalResponse });
+        let press = |app: &mut App, code| app.on_key(KeyEvent::new(code, KeyModifiers::NONE), Size::new(120, 24));
+        let Screen::Watch(watch) = &mut app.screen else { panic!() };
+        watch.poll().unwrap();
+        app.run_command(Cmd::Todos);
+        press(&mut app, KeyCode::Down);
+        let shown = render_at(&app, 120, 24);
+        println!("zz todos\n{shown}");
+        for want in [" To-do ", "1 of 2 done  ━━━", "● read the issue", "● write the fix · 1s",
+            "  check not run since the last edit · cargo test --all"] {
+            assert!(shown.contains(want), "{want:?}\n{shown}");
+        }
+        press(&mut app, KeyCode::Esc);
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
     fn an_exclamation_mark_turns_the_box_into_a_shell_and_back() {
         let dir = tempfile::tempdir().unwrap();
         let rt = runtime();
@@ -3742,6 +3956,7 @@ mod tests {
     #[test]
     fn a_notch_glides_a_line_a_frame_and_a_click_stops_it() {
         let dir = tempfile::tempdir().unwrap();
+        short_and_close(dir.path());
         let rt = runtime();
         let mut app = fresh_with_model(dir.path(), &rt, Some("m"));
         {
@@ -3787,6 +4002,7 @@ mod tests {
         use forge::agent::events::EventPayload;
         use forge::session::EventLog;
         let dir = tempfile::tempdir().unwrap();
+        short_and_close(dir.path());
         let rt = runtime();
         let mut app = fresh_with_model(dir.path(), &rt, Some("m"));
         let sessions = dir.path().join("sessions");
@@ -3973,6 +4189,7 @@ mod tests {
         use forge::agent::events::EventPayload;
         use forge::session::EventLog;
         let dir = tempfile::tempdir().unwrap();
+        short_and_close(dir.path());
         let rt = runtime();
         let mut app = fresh_with_model(dir.path(), &rt, Some("m"));
         let sessions = dir.path().join("sessions");
@@ -4753,7 +4970,8 @@ mod tests {
         app.tick();
         type_str(&mut app, "/rename");
         app.on_key(press(KeyCode::Enter), SCREEN);
-        let shown = render(&app);
+        // Wide, as the name of the git branch is in the same line.
+        let shown = render_at(&app, 200, 30);
         assert!(shown.contains("type /rename"), "{shown}");
     }
 
@@ -4910,6 +5128,19 @@ mod tests {
     }
 
     #[test]
+    fn a_session_is_listed_by_its_name_and_keys_stay_in_their_column() {
+        let row = |name: &str, state: &str| SessionRow { name: name.into(), state: state.into(), id: "17988-22".into() };
+        let rows = [row("fix the login", "completed"), row(&"long ".repeat(20), "waiting approval")];
+        let lines: Vec<String> = session_lines(&rows, 70).iter().map(Line::to_string).collect();
+        assert!(lines[0].starts_with(" fix the login ") && lines[1].contains('…'), "{lines:?}");
+        assert_eq!(lines[0].find("17988-22"), lines[1].replace('…', ".").find("17988-22"), "{lines:?}");
+        assert!(lines.iter().all(|l| l.chars().count() <= 70), "{lines:?}");
+
+        assert_eq!(key_lines("Ctrl+C", 23), ["Ctrl+C"]);
+        assert_eq!(key_lines("Alt+Enter / Shift+Enter / Ctrl+J", 23), ["Alt+Enter / ", "Shift+Enter / Ctrl+J"].map(|l| l.to_owned()));
+    }
+
+    #[test]
     fn a_click_on_a_session_opens_it() {
         use forge::agent::events::EventPayload;
         use forge::session::EventLog;
@@ -4930,7 +5161,7 @@ mod tests {
             type_str(&mut app, "/sessions");
             app.on_key(press(KeyCode::Enter), SCREEN);
             let shown = render_at(&app, 120, 30);
-            let row = shown.lines().position(|l| l.chars().take(7).collect::<String>().contains(id)).unwrap() as u16;
+            let row = shown.lines().position(|l| l.contains(&format!("  {id} "))).unwrap() as u16;
             let mouse = |app: &mut App, kind| {
                 app.on_mouse(MouseEvent { kind, column: 20, row, modifiers: KeyModifiers::NONE })
             };
@@ -5279,8 +5510,11 @@ mod tests {
         let rows: Vec<&str> = shown.lines().collect();
         let at = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap();
         let input_bottom = rows.iter().rposition(|r| r.contains('└')).unwrap();
-        assert!(input_bottom < at("Size"), "{shown}");
-        assert!(at("Size") < at("How big?") && at("How big?") < at("▌ auto"), "{shown}");
+        // The step in the chat has the same words, as the agent sent them.
+        assert!(shown.contains("no result yet") && !shown.contains("still running"), "{shown}");
+        let under = |needle: &str| rows.iter().rposition(|r| r.contains(needle)).unwrap();
+        assert!(input_bottom < at("Size  Review"), "{shown}");
+        assert!(at("Size  Review") < under("How big?") && under("How big?") < at("▌ auto"), "{shown}");
         // No keys on the screen: they are behind /keybindings.
         assert!(!shown.contains("Esc") && !shown.contains("Space"), "{shown}");
         assert!(!shown.contains("questions ·"), "no title bar: {shown}");

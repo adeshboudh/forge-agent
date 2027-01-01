@@ -504,18 +504,18 @@ mod tests {
             (s.show_workspace(), s.message_spacing(), s.verbose())
         };
         config.on_key(press(KeyCode::Tab));
-        assert_eq!(saved(), (true, false, false));
+        assert_eq!(saved(), (true, true, true), "all on to begin with");
         assert_eq!(value(&config, "Branch and directory"), "on");
         config.on_key(press(KeyCode::Char(' ')));
         assert_eq!(value(&config, "Branch and directory"), "off");
         assert!(text(&config).contains("Branch and directory is off"));
         config.on_key(press(KeyCode::Down));
         config.on_key(press(KeyCode::Enter));
-        assert_eq!(value(&config, "Space between messages"), "on");
+        assert_eq!(value(&config, "Space between messages"), "off");
         config.on_key(press(KeyCode::Down));
         config.on_key(press(KeyCode::Enter));
-        assert_eq!(value(&config, "Verbose output"), "on");
-        assert_eq!(saved(), (false, true, true));
+        assert_eq!(value(&config, "Verbose output"), "off");
+        assert_eq!(saved(), (false, false, false));
     }
 
     #[test]
@@ -529,7 +529,7 @@ mod tests {
         println!("{shown}");
         assert!(shown.contains("⌕ VERB") && !shown.contains("Claude Code"), "{shown}");
         config.on_key(press(KeyCode::Enter));
-        assert!(Selection::in_dir(home.path()).verbose(), "from the other tab");
+        assert!(!Selection::in_dir(home.path()).verbose(), "from the other tab");
         config.on_key(press(KeyCode::Char('x')));
         assert!(text(&config).contains("No setting has that"));
         config.on_key(press(KeyCode::Enter));
@@ -549,9 +549,9 @@ mod tests {
         };
         config.on_click(find(&config, "Display"));
         config.on_click(find(&config, "Verbose output"));
-        assert!(Selection::in_dir(home.path()).verbose());
+        assert!(!Selection::in_dir(home.path()).verbose());
         config.on_click((50, 29));
-        assert!(Selection::in_dir(home.path()).verbose(), "beside everything");
+        assert!(!Selection::in_dir(home.path()).verbose(), "beside everything");
     }
 
     #[test]

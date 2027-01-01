@@ -92,8 +92,8 @@ todo_write items: [{ id, content, status, check?: { command } }]
   check command, after the last edit, with a success exit. Otherwise `todo_write` refuses the
   update with the reason, in the tool result, so the model sees it at once. This is the same
   mechanism as "one in_progress, enforced" that the tool already has.
-- Progress is shown in the right panel: the mark column of the task list shows the check result
-  (`✓` passed since last edit, `✗` failed, `·` not run or stale).
+- Progress is shown in the right panel. A failed check gets a line of its own under its step; the others
+  (passed, running, not run since the last edit) are on the page `/todos`.
 
 **What this cannot do.**
 

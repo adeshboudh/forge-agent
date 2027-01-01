@@ -269,6 +269,8 @@ session. Aliases work the same as the name.
 | `/skill <name>` | | no | Start a skill yourself. |
 | `/skills` | | no | See installed skills; install more; remove. |
 | `/subagents` | `/agents`, `/workers` | yes | The sub-agents this session started. |
+| `/stats` | `/usage`, `/cost` | no | Tokens used and what they cost, day by day. |
+| `/todos` | `/todo` | yes | The agent's to-do list: every item in full, its check, and how long it was worked on. |
 | `/tasks` | `/background`, `/bashes` | no | Commands in the background, from every session of this folder: read the log, stop one. |
 | `/undo` | `/rewind` | yes | Take back what the last run did to the files. Shows the list; `y` does it, Esc closes. Refused while the run is going. |
 
@@ -327,17 +329,21 @@ is read at start, so restart to apply. Only chords (a modifier or a function key
 | PgUp / PgDn | Scroll the transcript (with a diff open, the diff). Home / End go to its two ends while the box is empty. |
 | Scroll bar | The thin line right of the chat, there when not everything fits. Drag it, or click anywhere in its column. |
 | Mouse wheel | Scroll the transcript, three lines a notch, one line at a time. While it is scrolled back a "Jump to latest" button shows under it: click it, or press Ctrl+End. |
-| Mouse click | Press a button: "allow", "always" and "deny" in a question, "Jump to latest", and those for sub-agents. With a reason typed, "deny" sends it. A button under the mouse gets a little brighter. Click a step to show all of its command and output, and again to close it. |
+| Ctrl + click | On a link in the agent's words: a file opens in your default text editor (the program your desktop has for plain text), a web page in your browser. Files are looked up from the session's folder; `draft.rs` alone is found too if there is only one. The editor opens at the top of the file; the line is named in the top row. |
+| Mouse click | Press a button: "allow", "always" and "deny" in a question, "Jump to latest", and those for sub-agents. With a reason typed, "deny" sends it. What can be clicked gets a little brighter under the mouse, and the pointer becomes a hand (in terminals that know OSC 22, such as Ghostty, kitty and foot). Click a step to show all of its command and output, and again to close it. |
 | Backspace, Delete and printable keys | Edit the message at the cursor. A pasted block counts as one letter. |
 | `//` | Start a message with a slash. |
 
 **The dot before each step** is green when it did something (a command, an edit, a click), white when it only looked
 (reading, searching, a screenshot), red when it failed or was denied, and blinks while it runs.
 
-**Steps in the chat** show a few lines: the start of the command and the first or last six lines of what came back.
+**Steps in the chat** show everything in verbose mode (below), and otherwise a few lines: the start of the command and the first or last six lines of what came back.
 Click anywhere on a step and it opens in place with all of its command and output; click it again to close it.
 
-**Verbose mode** (`/config`, Display, "Verbose") shows all of every step from the start, also of those that are
+An edit is shown as its diff, a to-do list as a list, and the agent's questions as questions with their choices. A
+command that fits on the step's own line is not repeated below it. A step that needs your yes says "waiting for you".
+
+**Verbose mode** (`/config`, Display, "Verbose output"; on unless you turn it off) shows all of every step from the start, also of those that are
 otherwise left out (the to-do list, hooks that passed). A click makes a step short, and another full again. Scrolled
 back in this mode, the message that the steps on screen belong to stays at the top. All of this works the same
 on the sub-agents screen.
@@ -353,13 +359,15 @@ bottom line says so.
 |---|---|
 | `/help` | Up/Down scroll; any other key goes back. |
 | `/keybindings` | Up/Down scroll; any other key goes back. |
-| `/sessions` | Up/Down pick; Enter open; Esc close. |
+| `/sessions` | Each session by its name or first message, then its state and its id. Up/Down pick; Enter open; Esc close. |
 | `/config` (settings) | A page in the place of the chat. Up/Down or the wheel pick; Space, Enter or a click change; Tab / Shift+Tab, Left/Right or a click switch tabs (Integrations, Display); typing searches every tab; Esc clears the search, then goes back. |
 | `/connect`, `/model` | Provider list: Up/Down, Enter, Esc. Key entry: paste the key (hidden), Enter, Esc. While it works: Esc cancels. With `FORGE_UNTESTED=1` a model id that is not listed can be typed. |
 | `/thinking` | Up/Down, Enter uses the level, Esc leaves it as it was. |
 | `/diff` | Esc closes; Ctrl/Alt+Up/Down pick a file; Alt+[ and Alt+] move between hunks; PgUp/PgDn scroll. |
 | `/questions` | Left/Right or Tab/Shift+Tab switch tab; Up/Down move; Space marks; Enter picks (or goes to the next tab); typing fills "other"; Backspace edits; Esc or Ctrl+C closes. |
 | `/subagents` | Up/Down or Left/Right pick a worker; Esc back. |
+| `/stats` | Today, the last 7 days, all time, and a row for each day with use, over every session and sub-agent in `~/.forge-agent/sessions`. Days follow your computer's time zone. `in` includes `cached`. A `+` after a cost means that some replies came from a model without a listed price. Deleted logs, failed replies and the summaries made of long chats are not counted. Up/Down scroll; Esc closes. |
+| `/todos` | The whole list, live, with each item's check (passed, failed, running, not run since the last edit). Opens with a click on the list's first line in the side panel too, or on the one line above the box, which is there when the panel is not. Up/Down and PgUp/PgDn scroll; Esc closes. |
 | `/tasks` | Running ones first; "Earlier" opens and closes the ended ones. Up/Down pick; Enter opens a window with status, runtime and the newest 10 lines, live; `x` stops it. In the window: `l` opens the whole log (Up/Down, PgUp/PgDn; at its end it follows), Left goes back, Enter, Space or Esc closes. With one task, and that running, the window opens at once. |
 | `/plugins` | Up/Down pick; Enter details; `d` on/off; `u` uninstall (press twice on the same row); `i` install (type `owner/repo` or a folder, Enter looks at it, Enter again installs); `m` marketplace (Enter looks, then Enter installs); Esc steps back. |
 | `/skills` | Up/Down pick; `i` install (type the source; Enter looks, Space marks, `a` marks all, `g` toggles project/global, Enter again copies); `u` remove (press twice on the same row); Esc steps back; Esc during a clone cancels it. |

@@ -14,7 +14,6 @@
 
 use std::path::{Path, PathBuf};
 
-use forge::brand::orbit;
 use forge::session::state::session_state;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
@@ -174,13 +173,13 @@ impl Subs {
     /// The worker's state in words, its colour, and the mark before it.
     fn state(kid: &Kid, tick: u64) -> (String, ratatui::style::Color, String) {
         match (&kid.watch, kid.info.ok) {
-            (_, Some(true)) => ("done".into(), GREEN, "✓".into()),
-            (_, Some(false)) => ("failed".into(), RED, "✗".into()),
+            (_, Some(true)) => ("done".into(), GREEN, "●".into()),
+            (_, Some(false)) => ("failed".into(), RED, "●".into()),
             (Some(w), None) if watch::is_working(w) => {
-                ("working".into(), AMBER, orbit(tick).to_owned())
+                ("working".into(), AMBER, if watch::is_lit(tick) { "●" } else { " " }.into())
             }
-            (Some(_), None) => ("waiting".into(), DIM, "·".into()),
-            (None, None) => ("starting".into(), DIM, "·".into()),
+            (Some(_), None) => ("waiting".into(), DIM, "○".into()),
+            (None, None) => ("starting".into(), DIM, "○".into()),
         }
     }
 
@@ -235,7 +234,7 @@ impl Subs {
         self.draw_input(frame, input, tick);
         self.draw_mode(frame, mode);
         if side_w > 0 {
-            self.draw_side(frame, side);
+            self.draw_side(frame, side, tick);
         }
     }
 
@@ -470,9 +469,9 @@ impl Subs {
 
     /// The right panel, the same as on the main screen, but for the selected
     /// worker: its figures and files.
-    fn draw_side(&self, frame: &mut Frame, side: Rect) {
+    fn draw_side(&self, frame: &mut Frame, side: Rect, tick: u64) {
         match self.kids.get(self.sel).and_then(|k| k.watch.as_ref()) {
-            Some(w) => watch::draw_sidebar(frame, side, w),
+            Some(w) => watch::draw_sidebar(frame, side, w, tick),
             None => frame.render_widget(
                 Block::new()
                     .borders(Borders::LEFT)
