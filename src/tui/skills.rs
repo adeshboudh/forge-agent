@@ -377,7 +377,22 @@ impl Skills {
         }
     }
 
-    /// Title, lines, and which line to keep on screen: what `draw_overlay` takes.
+    /// Title, lines, and which line to keep on screen: what the page (page.rs) takes.
+    /// In the list on the screen, if there is one: which row is picked, of how many.
+    pub fn picking(&self) -> Option<(usize, usize)> {
+        let (sel, count) = match &self.mode {
+            Mode::List => (self.sel, self.rows.len()),
+            Mode::Pick(p) => (p.sel, p.found.len()),
+            _ => return None,
+        };
+        (count > 0).then_some((sel, count))
+    }
+
+    /// Whether the rows are for marking, which Space does.
+    pub fn is_marking(&self) -> bool {
+        matches!(self.mode, Mode::Pick(_))
+    }
+
     pub fn view(&self) -> (String, Vec<Line<'static>>, Option<usize>) {
         let dim = Style::new().fg(DIM);
         let mut lines: Vec<Line<'static>> = Vec::new();
@@ -884,15 +899,21 @@ mod tests {
         s.on_key(press(KeyCode::Char('i')));
         type_text(&mut s, &url);
         s.on_key(press(KeyCode::Enter));
+        let Mode::Cloning(clone) = &s.mode else {
+            panic!("not cloning")
+        };
+        let cancel = clone.cancel.clone();
         s.on_key(press(KeyCode::Esc));
         assert!(text(&s).contains("› file://"), "back to the prompt");
-        // Let the stopped thread finish and clean up.
-        for _ in 0..100 {
-            if scratch(home.path()) == 0 {
+        // Wait for the thread, not for an empty folder, which it also is
+        // before the clone begins (see the same test in `tui::plugins`).
+        for _ in 0..250 {
+            if Arc::strong_count(&cancel) == 1 {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(40));
         }
+        assert_eq!(Arc::strong_count(&cancel), 1, "the clone never stopped");
         assert_eq!(scratch(home.path()), 0);
         s.on_key(press(KeyCode::Enter));
         wait_for_clone(&mut s);

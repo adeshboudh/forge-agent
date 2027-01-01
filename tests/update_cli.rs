@@ -14,6 +14,11 @@ use std::process::{Command, Output};
 
 use serde_json::json;
 
+/// The tests here take turns. Each copies a program and runs it, and a process
+/// started by another test meanwhile holds that copy open for writing until its
+/// own `exec`: "Text file busy".
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn tag_reply(tag: &str) -> (u16, String) {
     (200, json!({"tag_name": tag}).to_string())
 }
@@ -105,6 +110,7 @@ fn text(bytes: &[u8]) -> String {
 
 #[tokio::test]
 async fn a_newer_release_replaces_the_binary_that_was_run() {
+    let _turn = TURN.lock().await;
     let root = tempfile::tempdir().unwrap();
     let binary = installed_copy(root.path(), "bin");
     let release = release_folder(root.path(), true);
@@ -138,6 +144,7 @@ async fn a_newer_release_replaces_the_binary_that_was_run() {
 
 #[tokio::test]
 async fn when_already_current_nothing_is_downloaded_or_changed() {
+    let _turn = TURN.lock().await;
     let root = tempfile::tempdir().unwrap();
     let binary = installed_copy(root.path(), "bin");
     let before = fs::read(&binary).unwrap();
@@ -165,6 +172,7 @@ async fn when_already_current_nothing_is_downloaded_or_changed() {
 
 #[tokio::test]
 async fn a_failed_check_or_a_bad_download_leaves_the_installed_binary_alone() {
+    let _turn = TURN.lock().await;
     let root = tempfile::tempdir().unwrap();
     let binary = installed_copy(root.path(), "bin");
     let before = fs::read(&binary).unwrap();
@@ -211,6 +219,7 @@ async fn a_failed_check_or_a_bad_download_leaves_the_installed_binary_alone() {
 
 #[tokio::test]
 async fn a_cargo_install_or_a_development_build_is_not_overwritten() {
+    let _turn = TURN.lock().await;
     let root = tempfile::tempdir().unwrap();
     // Nothing is listening: refusing must come before any lookup.
     let nowhere = "http://127.0.0.1:1/latest";

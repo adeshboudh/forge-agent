@@ -76,10 +76,26 @@ pub struct PriceBook {
     /// reads as stale so the next refresh fills it in.
     #[serde(default)]
     windows: BTreeMap<String, u64>,
+    /// `"provider/model"` that takes pictures (models.dev's
+    /// `modalities.input`). `None` is a cache written before we kept it, and
+    /// stale like one without `deprecated`.
+    #[serde(default)]
+    images: Option<BTreeSet<String>>,
+    /// `"provider/model"` -> how hard it can be told to think, weakest first
+    /// (models.dev's `reasoning_options`). `None` is a cache written before we
+    /// kept it, and stale like one without `deprecated`.
+    #[serde(default)]
+    efforts: Option<BTreeMap<String, Vec<String>>>,
 }
 
 fn key(provider: &str, model: &str) -> String {
     format!("{provider}/{model}")
+}
+
+/// One short word. It comes from a file on the internet or one typed by hand,
+/// and goes into a request and onto the screen.
+pub fn valid_effort(level: &str) -> bool {
+    !level.is_empty() && level.len() <= 16 && level.bytes().all(|b| b.is_ascii_lowercase())
 }
 
 pub fn now_secs() -> u64 {
@@ -97,6 +113,8 @@ impl PriceBook {
         let mut prices = BTreeMap::new();
         let mut deprecated = BTreeSet::new();
         let mut windows = BTreeMap::new();
+        let mut images = BTreeSet::new();
+        let mut efforts = BTreeMap::new();
         for provider in CATALOG {
             let Some(models) = all
                 .get(provider.id)
@@ -119,6 +137,31 @@ impl PriceBook {
                     .filter(|w| *w > 0)
                 {
                     windows.insert(key(provider.id, id), window);
+                }
+                if model
+                    .pointer("/modalities/input")
+                    .and_then(Value::as_array)
+                    .is_some_and(|takes| takes.iter().any(|kind| kind == "image"))
+                {
+                    images.insert(key(provider.id, id));
+                }
+                // Only levels with a name. Some models take an on/off switch or
+                // a token budget instead; those have no parameter in common
+                // between providers, so they are not offered.
+                let levels: Vec<String> = model
+                    .get("reasoning_options")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|option| option.get("type").and_then(Value::as_str) == Some("effort"))
+                    .filter_map(|option| option.get("values").and_then(Value::as_array))
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|level| valid_effort(level))
+                    .map(str::to_owned)
+                    .collect();
+                if !levels.is_empty() {
+                    efforts.insert(key(provider.id, id), levels);
                 }
                 let Some(cost) = model.get("cost") else {
                     continue;
@@ -147,6 +190,8 @@ impl PriceBook {
             prices,
             deprecated: Some(deprecated),
             windows,
+            images: Some(images),
+            efforts: Some(efforts),
         })
     }
 
@@ -167,6 +212,8 @@ impl PriceBook {
 
     pub fn is_stale(&self, now: u64) -> bool {
         self.deprecated.is_none()
+            || self.images.is_none()
+            || self.efforts.is_none()
             || self.windows.is_empty()
             || now.saturating_sub(self.fetched_at) > MAX_AGE_SECS
     }
@@ -180,10 +227,41 @@ impl PriceBook {
             .is_some_and(|d| d.contains(&key(provider, model)))
     }
 
+    /// Whether the model takes pictures. Per model, so not one of a provider's
+    /// capabilities. Not listed is no: a picture sent to a model that cannot
+    /// see is an error, or worse, silently ignored.
+    pub fn sees_images(&self, provider: &str, model: &str) -> bool {
+        self.images
+            .as_ref()
+            .is_some_and(|i| i.contains(&key(provider, model)))
+    }
+
+    /// The levels of thinking the model can be told to use, weakest first.
+    /// Empty when it has none, or is not listed.
+    pub fn efforts(&self, provider: &str, model: &str) -> &[String] {
+        self.efforts
+            .as_ref()
+            .and_then(|e| e.get(&key(provider, model)))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Say which levels a model has, like `insert` for prices.
+    pub fn insert_efforts(&mut self, provider: &str, model: &str, levels: &[&str]) {
+        let levels = levels.iter().map(|l| (*l).to_owned()).collect();
+        let efforts = self.efforts.get_or_insert_default();
+        efforts.insert(key(provider, model), levels);
+    }
+
     /// Add or replace one price. For callers that know a price the list does
     /// not (and for tests).
     pub fn insert(&mut self, provider: &str, model: &str, price: Price) {
         self.prices.insert(key(provider, model), price);
+    }
+
+    /// Say that a model takes pictures, like `insert` for prices.
+    pub fn insert_sees_images(&mut self, provider: &str, model: &str) {
+        let images = self.images.get_or_insert_default();
+        images.insert(key(provider, model));
     }
 
     /// Add or replace one window, like `insert` for prices.
@@ -257,7 +335,9 @@ mod tests {
         "old-priced": {"status": "deprecated", "cost": {"input": 1, "output": 2}},
         "big": {"limit": {"context": 1000000, "output": 8000}},
         "zero": {"limit": {"context": 0}},
-        "new-beta": {"status": "beta"}
+        "new-beta": {"status": "beta"},
+        "sees": {"modalities": {"input": ["text", "image"], "output": ["text"]}},
+        "draws": {"modalities": {"input": ["text"], "output": ["image"]}}
       }},
       "openai": {"models": {"gpt-x": {"cost": {"input": 2, "output": 10}}}},
       "somebody-else": {"models": {"m": {"cost": {"input": 1, "output": 1}}}}
@@ -313,6 +393,35 @@ mod tests {
         let b: PriceBook = serde_json::from_str(old).unwrap();
         assert!(b.is_stale(1001));
         assert!(!b.is_deprecated("meta", "x"));
+    }
+
+    #[test]
+    fn only_a_model_listed_as_taking_pictures_is_sent_any() {
+        let b = book();
+        assert!(b.sees_images("meta", "sees"));
+        assert!(!b.sees_images("meta", "draws"), "making them is not seeing");
+        assert!(!b.sees_images("meta", "big"), "not stated");
+        assert!(!b.sees_images("openai", "sees"), "keyed per provider");
+        // A cache from before this was kept says no, and is refilled.
+        let old: PriceBook = serde_json::from_str(
+            r#"{"fetched_at": 1000, "prices": {}, "deprecated": [], "windows": {"a/b": 1}}"#,
+        )
+        .unwrap();
+        assert!(old.is_stale(1001) && !old.sees_images("meta", "sees"));
+    }
+
+    #[test]
+    fn the_levels_of_thinking_are_the_named_ones_the_list_gives() {
+        let json = br#"{"meta": {"models": {
+            "m": {"cost": {"input": 1, "output": 1}, "reasoning_options": [
+                {"type": "toggle"},
+                {"type": "effort", "values": ["low", "high", "Not a word", 3]}]},
+            "switch": {"reasoning_options": [{"type": "toggle"}]},
+            "plain": {}}}}"#;
+        let b = PriceBook::from_models_dev(json, 1000).unwrap();
+        assert_eq!(b.efforts("meta", "m"), ["low", "high"]);
+        assert!(b.efforts("meta", "switch").is_empty() && b.efforts("meta", "plain").is_empty());
+        assert!(b.efforts("openai", "m").is_empty(), "keyed per provider");
     }
 
     #[test]

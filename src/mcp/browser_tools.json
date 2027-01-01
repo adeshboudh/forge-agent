@@ -39,6 +39,28 @@
   }
  },
  {
+  "name": "browser_take_screenshot",
+  "description": "See the page as a picture: colors, layout, images, what covers what. Use it when how the page looks matters, such as after changing its style, or when a site says something only in color. It costs more than browser_snapshot, so read text and find refs with that one.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "target": {
+     "description": "Only this element: its exact reference from the page snapshot. Leave it out for the visible part of the page",
+     "type": "string"
+    },
+    "element": {
+     "description": "Human-readable element description",
+     "type": "string"
+    },
+    "fullPage": {
+     "description": "The whole page from top to bottom, not only the visible part. Small text may become unreadable on a long page. Not together with target",
+     "type": "boolean"
+    }
+   },
+   "additionalProperties": false
+  }
+ },
+ {
   "name": "browser_click",
   "description": "Click an element of the page",
   "inputSchema": {

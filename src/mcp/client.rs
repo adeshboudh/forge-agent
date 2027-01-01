@@ -25,6 +25,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{
@@ -110,6 +112,10 @@ pub struct McpToolResult {
     /// Text blocks joined, plus a one-line note for any block we could not
     /// show. The model must know its view is partial.
     pub text: String,
+    /// The `image` blocks, decoded. Whose bytes they are and whether anybody
+    /// may see them is for the caller to decide. One that is not base64 is
+    /// empty, so it is still counted.
+    pub images: Vec<Vec<u8>>,
     /// The tool ran and reported a failure (`isError: true`). A protocol-level
     /// failure is `McpError::Rpc` instead; the model should treat both as a
     /// failed call, but they mean different things to a person debugging.
@@ -507,11 +513,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> McpClient<R, W> {
     }
 }
 
-/// The server's `content` array is untrusted. Text blocks are kept; any other
-/// kind (image, audio, resource) is counted and named in a note, because we
+/// The server's `content` array is untrusted. Text and images are kept; any other
+/// kind (audio, resource) is counted and named in a note, because we
 /// cannot pass it to the model yet and silence would look like "no output".
 fn parse_tool_result(result: &Value) -> McpToolResult {
     let mut texts: Vec<String> = Vec::new();
+    let mut images: Vec<Vec<u8>> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     for block in result
         .get("content")
@@ -521,6 +528,10 @@ fn parse_tool_result(result: &Value) -> McpToolResult {
     {
         match (block.get("type").and_then(Value::as_str), block.get("text")) {
             (Some("text"), Some(Value::String(text))) => texts.push(text.clone()),
+            (Some("image"), _) => {
+                let data = block.get("data").and_then(Value::as_str).unwrap_or("");
+                images.push(BASE64_STANDARD.decode(data).unwrap_or_default());
+            }
             (kind, _) => skipped.push(kind.unwrap_or("unknown").to_owned()),
         }
     }
@@ -533,13 +544,14 @@ fn parse_tool_result(result: &Value) -> McpToolResult {
     }
     if !skipped.is_empty() {
         texts.push(format!(
-            "[{} content block(s) not shown ({}): only text is supported so far]",
+            "[{} content block(s) not shown ({}): forge cannot pass these on]",
             skipped.len(),
             skipped.join(", ")
         ));
     }
     McpToolResult {
         text: texts.join("\n"),
+        images,
         is_error: result
             .get("isError")
             .and_then(Value::as_bool)
@@ -714,6 +726,7 @@ mod tests {
             ok,
             McpToolResult {
                 text: "hello".into(),
+                images: vec![],
                 is_error: false
             }
         );
@@ -727,20 +740,18 @@ mod tests {
             failed,
             McpToolResult {
                 text: "rate limited".into(),
+                images: vec![],
                 is_error: true
             }
         );
 
-        // An image cannot be shown yet. The model is told, not left guessing.
+        // An image is handed on, not described: who may see it is not decided here.
         let mixed = client
             .call_tool("pic", json!({}), &CancellationToken::new())
             .await
             .unwrap();
         assert!(!mixed.is_error);
-        assert_eq!(
-            mixed.text,
-            "here\n[1 content block(s) not shown (image): only text is supported so far]"
-        );
+        assert_eq!((mixed.text.as_str(), mixed.images), ("here", vec![vec![0, 0, 0]]));
 
         // The exchange failed: Err, not a tool result.
         let err = client

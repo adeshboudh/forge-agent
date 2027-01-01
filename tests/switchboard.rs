@@ -11,6 +11,7 @@ fn request(model: &str) -> ModelRequest {
         tools: vec![],
         model: model.into(),
         max_tokens: None,
+        effort: None,
     }
 }
 

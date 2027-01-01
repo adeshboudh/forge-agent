@@ -29,6 +29,7 @@ pub enum Bind {
     Kill,
     Interrupt,
     Cancel,
+    Background,
     Palette,
     Mode,
     Always,
@@ -68,7 +69,7 @@ const ALL: &[Info] = &[
     Info {
         bind: Bind::Interrupt,
         name: "interrupt",
-        what: "deny, close the diff, or interrupt; twice clears typing",
+        what: "deny, close the diff, or interrupt; typed text: twice clears",
         defaults: &["Esc"],
     },
     Info {
@@ -76,6 +77,12 @@ const ALL: &[Info] = &[
         name: "cancel",
         what: "cancel the run (same as interrupt)",
         defaults: &["F4"],
+    },
+    Info {
+        bind: Bind::Background,
+        name: "background",
+        what: "let the running command go on in the background",
+        defaults: &["Ctrl+B"],
     },
     Info {
         bind: Bind::Palette,

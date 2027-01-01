@@ -32,6 +32,7 @@ fn log_with_reads(ids: &[&str]) -> MemoryLog {
                 duration_ms: 1,
                 truncated: false,
                 site: None,
+                pictures: vec![],
             },
         )
         .unwrap();

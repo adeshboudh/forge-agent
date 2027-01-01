@@ -96,6 +96,43 @@ Both are read from your home folder only, never from a project, when a session s
 - You allow the command, not what it runs: `cargo test` runs whatever the tests say at that moment.
 - A forge older than this feature refuses to start with a file that has `allow` in it.
 
+#### Commands in the background
+
+In `forge tui` the agent can start a command with `background: true`, for example a long test run or a development
+server. The same permission rules apply as for any command. It has no time limit, and at most 16 run in one session.
+
+- The whole output goes to a file, `~/.forge-agent/sessions/<id>/artifacts/tasks/t1/output.log`. At 50 MB the file is
+  renamed to `output.1.log` and a new one starts.
+- The agent is told when the command ends. If it is idle and the screen is open, it goes on by itself, at most 10 times
+  without a message from you. With the screen closed it is told with your next message.
+- **Ctrl+B** moves the command that is running in the chat to the background, the agent's or your own. It is not started
+  again, and it has no time limit from then on. The agent goes on at once. In tmux with its usual prefix, press it twice.
+- While a command runs, the chat shows its newest lines and how long it has taken. Programs that save up their output
+  when it does not go to a terminal (Python without `-u`, for one) show it late.
+- `/tasks` lists them. The row under the box shows how many are running: press Down in the empty box and Enter, or
+  click it.
+- Esc stops the agent's run, not its tasks. Ctrl+C twice leaves everything running; Ctrl+K twice stops the tasks too.
+- Sub-agents, and runs without the screen, cannot start one.
+
+#### Shell mode
+
+Type `!` in the empty box. The `›` becomes `!`, and what you type next runs in your shell when you press Enter. Esc, or
+Backspace in the empty box, leaves it. It works before the first message too.
+
+- Your command is not judged and not confined: the permission rules are for the agent.
+- The output is shown in the chat and kept in the session's folder, like that of a background command. A long one shows
+  its newest lines until Ctrl+B sends it to the background; `/tasks` shows and stops it.
+- The agent reads the command and the last 100 lines it printed with your next message. It is not started by it.
+- `sudo`, `ssh`, `vim`, `git commit`, `gh auth login` and the like get the real terminal: forge's screen steps aside until
+  they end. For a program forge does not know to need this, type `!!` before the command.
+- What the terminal shows is recorded, and what it hides is not. So type a password only once the prompt is there:
+  before that, the terminal shows it. Linux needs `script` from util-linux to record such a command; on Windows it runs
+  without a record.
+- Each command starts in the session's folder, so `cd` does not last. Your aliases are not loaded, and variables with
+  names like `..._KEY` or `..._TOKEN` are removed.
+
+**The agent never runs `sudo`** (nor `doas`, `su`, `pkexec`, `runas`, `gsudo`), in any mode. It asks you to run the command.
+
 #### What `auto` asks about
 
 `work` asks about these every time too. The full lists are in `src/security/command.rs` and `src/security/destructive.rs`.
@@ -104,7 +141,7 @@ Both are read from your home folder only, never from a project, when a session s
 - Git: `clean`, `reset --hard`, `restore`, `checkout --`, `branch -D`, `stash drop`, and `push` that forces or deletes.
 - `dd`, `mkfs`, `terraform destroy`, `kubectl delete`, `docker volume rm`, and SQL with `DROP`, `TRUNCATE` or `DELETE FROM`.
 - Any command that names `.forge-agent`, where your rules are.
-- Administrator rights (`sudo`), stopping programs (`kill`), and `chmod -R`.
+- Stopping programs (`kill`), and `chmod -R`.
 - What leaves this machine: `git push`, a publish or deploy, an upload with `curl`, `ssh`, and `gh` commands that change something.
 - A command that names a secrets file such as `.env`, or writes to `.git`, `.forge-agent` or `.agents/skills`.
 - What cannot be read: an unclosed quote, `$TOOL --flag`, `curl ... | sh`.
@@ -138,17 +175,35 @@ hand one on, name it: `"passEnv": ["GITHUB_TOKEN"]`. `"env": {"NAME": "value"}` 
 #### The browser
 
 The agent has a browser as one of its tools, with nothing to set up: it can open a page (the app it is building on
-`localhost`, or a website), read it, click, type, press keys, and read the console and the list of requests.
+`localhost`, or a website), read it, look at it, click, type, press keys, and read the console and the list of requests.
 
 - It needs Node.js and an installed Chrome, Edge, Brave, Chromium or Vivaldi, looked for in that order. Without them the
   agent does not have the tools. Firefox and Safari cannot be used.
 - The window has its own pointer, so your mouse does not move, and an empty profile, so it is signed in nowhere. The
   profile is gone when the session ends.
+- When there is a window, a drawn pointer travels to what the agent clicks, and the element it clicks or types into is
+  outlined, so you can follow along. Each of these actions takes a little longer for it.
 - Nothing starts until the agent first uses it. The first time ever, `npx` downloads the driver
   ([Playwright MCP](https://github.com/microsoft/playwright-mcp), a fixed version) from npm.
-- `auto` does not ask about pages on `localhost`, `127.x.x.x` or `[::1]`, as it does not about `curl localhost`. `work` asks. Any other
-  website is asked about in both, once if you answer "always"; a key press or a dialog there is asked about every time.
-- The agent reads the page as text. It cannot see colors, layout or pictures yet.
+- `auto` asks by risk, not by website. The agent calls each step `low` or `high` risk: looking around, searching, games and
+  testing are low. Forge also looks for signs itself: a button such as "Pay", "Send" or "Delete", a password or card
+  field, text that looks like a key or a card number, or a long text. If either sees a risk, you are asked, every time, and the
+  question says why. The agent's "low" never cancels what forge sees.
+- The agent can send several steps in one call (`browser_batch`, at most 10): type, press Enter, look. That saves a wait for
+  the model at each step. Every step is still judged on its own, and the first one that needs your yes ends the batch: the
+  agent has to send it alone, and you are asked. In `work` that is every step until you answer "always" for the website.
+  Your `hooks` see the batch as one call.
+- A pointer goes to the place of every click, choice and key before it happens. Opening an address moves nothing.
+- On long visits old page readings and screenshots leave the conversation, in one go. The agent is told one reply before, so
+  it can write down what it still needs. The newest 3 stay, and the session file keeps them all.
+- Nothing on `localhost`, `127.x.x.x` or `[::1]` counts as a risk in `auto`. Another address on your own network, such as
+  your router, is asked about once. So is a page forge cannot identify, each time.
+- Forge's signs are short English lists and can miss something; then only the agent's judgment is left. The browser is
+  signed in nowhere, which limits what a wrong step can do.
+- `work` asks about every step, unless you answer "always" for the website; a step with a risk still asks.
+- The agent reads the page as text, and takes a screenshot when looks matter. That picture goes to your model's provider
+  (about 1,500 tokens each) and is kept in the session's `artifacts` folder. Past 12 pictures, all but the newest 4 are no longer sent. Only a model that
+  [models.dev](https://models.dev) lists as taking images gets the tool.
 - `FORGE_BROWSER=off` takes the tools away; `FORGE_BROWSER=/path/to/program` picks another Chromium browser. A Playwright
   server of your own in `mcp.json` (below) replaces this one.
 
@@ -161,11 +216,11 @@ what a call touches, such as `click button "Save" on https://example.com`, and n
 - `a` (Ctrl+Y on the screen) allows one website, or one running app, until this session's forge process ends. A website is
   scheme, host and port, so `http://` and `https://` are two. Nothing is saved.
 - Reading a web page's snapshot does not ask. Saving it to a file does, as does any tool or argument forge does not know.
-- Forge asks every time for an element in a frame from another page, one that was not in the last snapshot, and
+- For these, forge asks every time for an element in a frame from another page, one to click that was not in the last snapshot, and
   anything that takes over your real mouse or keyboard.
 - Terminals are refused: typing into one would go around the rules for commands. A terminal inside an editor is not
   recognized, so think before you allow an editor.
-- `readOnly` has no effect on such a server. `plan` allows only the snapshot. Images are not shown to the model yet.
+- `readOnly` has no effect on such a server. `plan` allows only the snapshot. Its images are not shown to the model.
 - On macOS, apps ask every time.
 
 `~/.forge-agent/hooks.json`: programs of yours that forge runs at a fixed moment, whatever the model does.
@@ -199,12 +254,13 @@ session. Aliases work the same as the name.
 |---|---|---|---|
 | `/cancel` | `/stop` | yes | Stop the current run (the session stays). |
 | `/config` | `/settings` | no | Settings: which other agent programs forge may use, and display options. |
-| `/connect` | `/login` | no | Add a provider: pick it, paste its key, choose a model. |
+| `/connect` | `/login` | no | Add a provider: pick it, paste its key, choose a model. Only models that forge was tested with are offered; `FORGE_UNTESTED=1` offers everything. |
 | `/diff` | `/changes` | yes | Show the files the agent changed. |
 | `/exit` | `/quit` | no | Leave; the session keeps running. |
 | `/help` | `/?` | no | Commands and keys. |
 | `/keybindings` | `/keys`, `/shortcuts` | no | Keyboard shortcuts, and where to change them. |
 | `/model` | `/models` | no | Choose another model from the connected provider. |
+| `/thinking` | `/effort`, `/variants` | no | How hard the model thinks before it answers. Kept per model, used from the next message on. Also asked after a model is picked. Only for models whose levels models.dev lists. |
 | `/new` | | yes | Start another task (this session keeps running). |
 | `/plugins` | `/plugin` | no | See installed plugins; turn one on or off; install, remove. |
 | `/questions` | `/ask` | yes | Show the agent's open questions again. |
@@ -213,6 +269,9 @@ session. Aliases work the same as the name.
 | `/skill <name>` | | no | Start a skill yourself. |
 | `/skills` | | no | See installed skills; install more; remove. |
 | `/subagents` | `/agents`, `/workers` | yes | The sub-agents this session started. |
+| `/stats` | `/usage`, `/cost` | no | Tokens used and what they cost, day by day. |
+| `/todos` | `/todo` | yes | The agent's to-do list: every item in full, its check, and how long it was worked on. |
+| `/tasks` | `/background`, `/bashes` | no | Commands in the background, from every session of this folder: read the log, stop one. |
 | `/undo` | `/rewind` | yes | Take back what the last run did to the files. Shows the list; `y` does it, Esc closes. Refused while the run is going. |
 
 `//` at the start of a message sends a literal leading slash to the model.
@@ -242,7 +301,7 @@ is read at start, so restart to apply. Only chords (a modifier or a function key
 |---|---|---|
 | `quit` | Ctrl+C | Quit, pressed twice (the agent keeps running). |
 | `kill` | Ctrl+K | Stop the agent and quit, pressed twice. |
-| `interrupt` | Esc | Deny, close the diff, or interrupt; twice clears typing. |
+| `interrupt` | Esc | With the message box empty: deny, close the diff, or interrupt. With text in it, once does nothing and twice quickly clears it. |
 | `cancel` | F4 | Cancel the run (same as interrupt). |
 | `palette` | Ctrl+P | Open the command list. |
 | `mode` | Shift+Tab | Next permission mode: plan, work, auto. |
@@ -265,25 +324,51 @@ is read at start, so restart to apply. Only chords (a modifier or a function key
 | Enter | Send; with a question open, allow. |
 | Left / Right, Home / End | Move the cursor by a letter, or to the start or end of the line. |
 | Ctrl+Left / Ctrl+Right | Move the cursor by a word. |
-| Up / Down | Move the cursor between rows. On the first or last row: earlier / later message in the input history. Down again picks the sub-agents button. |
+| Up / Down | Move the cursor between rows. On the first or last row: earlier / later message in the input history. Down again picks the buttons under the box (running shells, sub-agents): Left / Right between them, Enter opens, Esc or Up goes back. |
 | Shift with any of these, or a mouse drag | Select. Typing, pasting, Backspace or Delete replaces what is selected. A drag copies it on release; Ctrl+C copies it too (and only then goes back to meaning quit). |
 | PgUp / PgDn | Scroll the transcript (with a diff open, the diff). Home / End go to its two ends while the box is empty. |
-| Mouse wheel | Scroll the transcript, three lines a notch. While it is scrolled back a "Jump to latest" button shows under it: click it, or press Ctrl+End. |
+| Scroll bar | The thin line right of the chat, there when not everything fits. Drag it, or click anywhere in its column. |
+| Mouse wheel | Scroll the transcript, three lines a notch, one line at a time. While it is scrolled back a "Jump to latest" button shows under it: click it, or press Ctrl+End. |
+| Ctrl + click | On a link in the agent's words: a file opens in your default text editor (the program your desktop has for plain text), a web page in your browser. Files are looked up from the session's folder; `draft.rs` alone is found too if there is only one. The editor opens at the top of the file; the line is named in the top row. |
+| Mouse click | Press a button: "allow", "always" and "deny" in a question, "Jump to latest", and those for sub-agents. With a reason typed, "deny" sends it. What can be clicked gets a little brighter under the mouse, and the pointer becomes a hand (in terminals that know OSC 22, such as Ghostty, kitty and foot). Click a step to show all of its command and output, and again to close it. |
 | Backspace, Delete and printable keys | Edit the message at the cursor. A pasted block counts as one letter. |
 | `//` | Start a message with a slash. |
 
+**The dot before each step** is green when it did something (a command, an edit, a click), white when it only looked
+(reading, searching, a screenshot), red when it failed or was denied, and blinks while it runs.
+
+**Steps in the chat** show everything in verbose mode (below), and otherwise a few lines: the start of the command and the first or last six lines of what came back.
+Click anywhere on a step and it opens in place with all of its command and output; click it again to close it.
+
+An edit is shown as its diff, a to-do list as a list, and the agent's questions as questions with their choices. A
+command that fits on the step's own line is not repeated below it. A step that needs your yes says "waiting for you".
+
+**Verbose mode** (`/config`, Display, "Verbose output"; on unless you turn it off) shows all of every step from the start, also of those that are
+otherwise left out (the to-do list, hooks that passed). A click makes a step short, and another full again. Scrolled
+back in this mode, the message that the steps on screen belong to stays at the top. All of this works the same
+on the sub-agents screen.
+
 ### 3.4 Keys inside each screen
+
+Every screen below except `/diff`, `/questions` and `/subagents` is a page in the place of the chat; the side panel
+stays. In a list the wheel moves the picked row, and a click on a row does what Enter does there (Space, where rows are
+marked). A page longer than the pane scrolls with PgUp, PgDn or the wheel. If the agent asks something meanwhile, the
+bottom line says so.
 
 | Screen (command) | Keys |
 |---|---|
-| `/help` | Any key closes. |
-| `/keybindings` | Any key closes. |
-| `/sessions` | Up/Down pick; Enter open; Esc close. |
-| `/config` (settings) | Up/Down pick; Space or Enter turn on or off; Tab / Shift+Tab next or previous section (Integrations, Display); Esc close. |
-| `/connect`, `/model` | Provider list: Up/Down, Enter, Esc. Key entry: paste the key (hidden), Enter, Esc. While it works: Esc cancels. With no model list: type the model id, Enter. |
+| `/help` | Up/Down scroll; any other key goes back. |
+| `/keybindings` | Up/Down scroll; any other key goes back. |
+| `/sessions` | Each session by its name or first message, then its state and its id. Up/Down pick; Enter open; Esc close. |
+| `/config` (settings) | A page in the place of the chat. Up/Down or the wheel pick; Space, Enter or a click change; Tab / Shift+Tab, Left/Right or a click switch tabs (Integrations, Display); typing searches every tab; Esc clears the search, then goes back. |
+| `/connect`, `/model` | Provider list: Up/Down, Enter, Esc. Key entry: paste the key (hidden), Enter, Esc. While it works: Esc cancels. With `FORGE_UNTESTED=1` a model id that is not listed can be typed. |
+| `/thinking` | Up/Down, Enter uses the level, Esc leaves it as it was. |
 | `/diff` | Esc closes; Ctrl/Alt+Up/Down pick a file; Alt+[ and Alt+] move between hunks; PgUp/PgDn scroll. |
 | `/questions` | Left/Right or Tab/Shift+Tab switch tab; Up/Down move; Space marks; Enter picks (or goes to the next tab); typing fills "other"; Backspace edits; Esc or Ctrl+C closes. |
 | `/subagents` | Up/Down or Left/Right pick a worker; Esc back. |
+| `/stats` | Today, the last 7 days, all time, and a row for each day with use, over every session and sub-agent in `~/.forge-agent/sessions`. Days follow your computer's time zone. `in` includes `cached`. A `+` after a cost means that some replies came from a model without a listed price. Deleted logs and failed replies are not counted. Up/Down scroll; Esc closes. |
+| `/todos` | The whole list, live, with each item's check (passed, failed, running, not run since the last edit). Opens with a click on the list's first line in the side panel too, or on the one line above the box, which is there when the panel is not. Up/Down and PgUp/PgDn scroll; Esc closes. |
+| `/tasks` | Running ones first; "Earlier" opens and closes the ended ones. Up/Down pick; Enter opens a window with status, runtime and the newest 10 lines, live; `x` stops it. In the window: `l` opens the whole log (Up/Down, PgUp/PgDn; at its end it follows), Left goes back, Enter, Space or Esc closes. With one task, and that running, the window opens at once. |
 | `/plugins` | Up/Down pick; Enter details; `d` on/off; `u` uninstall (press twice on the same row); `i` install (type `owner/repo` or a folder, Enter looks at it, Enter again installs); `m` marketplace (Enter looks, then Enter installs); Esc steps back. |
 | `/skills` | Up/Down pick; `i` install (type the source; Enter looks, Space marks, `a` marks all, `g` toggles project/global, Enter again copies); `u` remove (press twice on the same row); Esc steps back; Esc during a clone cancels it. |
 

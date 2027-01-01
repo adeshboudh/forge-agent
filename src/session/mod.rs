@@ -5,9 +5,11 @@ pub mod follow;
 pub mod ipc;
 pub mod list;
 pub mod name;
+pub mod pictures;
 pub mod repair;
 pub mod state;
 pub mod store;
+pub mod usage;
 
 use std::fmt;
 

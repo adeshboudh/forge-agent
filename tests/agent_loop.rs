@@ -167,7 +167,7 @@ async fn normal_run() {
     assert_eq!(tool_calls[0].name, "look");
     assert!(matches!(
         &sent[3],
-        ModelMessage::Tool { content, ok: true, tool_call_id }
+        ModelMessage::Tool { content, ok: true, tool_call_id, .. }
             if content == "found" && tool_call_id == "call_1"
     ));
     assert_eq!(provider.requests()[0].tools[0].name, "look");

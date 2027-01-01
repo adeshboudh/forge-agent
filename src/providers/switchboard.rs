@@ -31,6 +31,9 @@ struct Active {
     id: &'static str,
     provider: Arc<dyn LlmProvider>,
     model: String,
+    /// How hard that model is to think. Beside the model because the words
+    /// differ from model to model: one without the other means nothing.
+    effort: Option<String>,
 }
 
 #[derive(Default)]
@@ -46,10 +49,22 @@ impl Switchboard {
     /// Send every later request to `provider`, asking for `model`. A request
     /// already in flight finishes on the provider it started with.
     pub fn connect(&self, id: &'static str, provider: Arc<dyn LlmProvider>, model: String) {
+        self.connect_thinking(id, provider, model, None);
+    }
+
+    /// `connect`, and tell the model how hard to think.
+    pub fn connect_thinking(
+        &self,
+        id: &'static str,
+        provider: Arc<dyn LlmProvider>,
+        model: String,
+        effort: Option<String>,
+    ) {
         *self.write() = Some(Active {
             id,
             provider,
             model,
+            effort,
         });
     }
 
@@ -90,6 +105,10 @@ impl LlmProvider for Switchboard {
 
     fn model(&self) -> Option<String> {
         self.read().as_ref().map(|a| a.model.clone())
+    }
+
+    fn effort(&self) -> Option<String> {
+        self.read().as_ref().and_then(|a| a.effort.clone())
     }
 
     fn capabilities(&self) -> ProviderCapabilities {

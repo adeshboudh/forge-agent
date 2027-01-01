@@ -12,8 +12,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_util::sync::CancellationToken;
 
-use super::compaction::{Compaction, CompactionConfig, plan_compaction};
-use super::context::build_messages;
+use super::compaction::{
+    Compaction, CompactionConfig, Leaving, plan_compaction, plan_picture_prune,
+};
+use super::context::build_messages_with;
 use super::events::{ApprovalChoice, ErrorCategory, Event, EventPayload, StopReason};
 use super::inbox::Inbox;
 use super::instructions::Instructions;
@@ -21,7 +23,8 @@ use super::reminders::{Budget, reminder, stale_check, tampered, unfinished};
 use super::summary::write_checkpoint;
 use crate::providers::pricing::PriceBook;
 use crate::providers::provider::{
-    LlmProvider, ModelRequest, ModelResponse, ModelStopReason, ModelToolCall, ProviderError,
+    LlmProvider, ModelRequest, ModelResponse, ModelStopReason, ModelToolCall, ModelUsage,
+    ProviderError,
 };
 use crate::security::allow::Allowed;
 use crate::security::commands::CommandRules;
@@ -29,12 +32,14 @@ use crate::security::confine::Confine;
 use crate::security::permissions::{
     ApprovalRequest, Approver, DenyAll, LiveMode, PermissionDecision, PermissionMode,
 };
+use crate::session::pictures;
 use crate::session::repair::answer_dangling_calls;
 use crate::session::{EventLog, SessionError};
 use crate::undo::Snapshots;
+use crate::tasks::{self, Tasks};
 use crate::tools::dispatcher::{Checked, Remember, check, execute};
 use crate::tools::registry::ToolRegistry;
-use crate::tools::tool::{ToolContext, ToolOutcome, ToolRisk};
+use crate::tools::tool::{PICTURES, ToolContext, ToolOutcome, ToolRisk};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stored {
@@ -85,6 +90,11 @@ pub struct RunConfig {
     pub hooks: Hooks,
     /// Where full command output is saved. Without it the cut part is lost.
     pub artifacts_dir: Option<PathBuf>,
+    /// The background tasks of this session. `None`: there can be none.
+    pub tasks: Option<Tasks>,
+    /// Nobody typed anything: the run is there because a task ended, and its
+    /// `task.end` takes the place of the message.
+    pub woken: bool,
     /// `None` sends the whole history however long it grows.
     pub compaction: Option<CompactionConfig>,
     /// A worker's setting: a call the mode would ask about is allowed, and
@@ -117,6 +127,8 @@ impl RunConfig {
             snapshots: None,
             hooks: Hooks::default(),
             artifacts_dir: None,
+            tasks: None,
+            woken: false,
             compaction: None,
             auto_allow: false,
             write_lock: None,
@@ -250,6 +262,17 @@ impl Runtime {
             .unwrap_or_else(|| self.config.model.clone())
     }
 
+    /// The running background tasks, a line each for the reminder. This is how
+    /// the model still knows of them after the history was summarized.
+    fn running_tasks(&self) -> Vec<String> {
+        let running = self.config.tasks.iter().flat_map(Tasks::list).filter(|t| t.is_running() && !t.is_attached());
+        running
+            .map(|t| {
+                format!("- {} `{}`, for {}, output: {}", t.id, t.spec.command, tasks::words(t.took()), t.log().display())
+            })
+            .collect()
+    }
+
     /// How compaction is set up for this run. What the run was configured
     /// with wins (`--context-window`). Otherwise the model's own window from
     /// models.dev, looked up each run, because `/model` can change the model.
@@ -301,6 +324,7 @@ impl Runtime {
             model: self.model(),
             context_window: compaction.as_ref().map(|c| c.context_window),
             mode: Some(self.mode().label().into()),
+            effort: self.provider.effort(),
         };
         out.emit(0, start).await?;
         // A log a dead process left behind may end in calls with no result.
@@ -333,8 +357,10 @@ impl Runtime {
             out.emit(0, EventPayload::SkillManifest { manifest })
                 .await?;
         }
-        out.emit(0, EventPayload::UserMessage { text: input.into() })
-            .await?;
+        if !self.config.woken {
+            out.emit(0, EventPayload::UserMessage { text: input.into() })
+                .await?;
+        }
 
         let mut turn = 0;
         let mut calls_made = 0;
@@ -344,6 +370,7 @@ impl Runtime {
         // a model that cannot satisfy it.
         let mut gated = false;
         let mut gate_note: Option<String> = None;
+        let mut leaving = Leaving::default();
         // What the snapshot before this run's first change came to.
         let mut stored = Stored::NotYet;
         // How often `Stop` hooks sent the model back, and which still fail.
@@ -358,8 +385,17 @@ impl Runtime {
             }
             turn += 1;
 
-            // Before the reminder: the builder only sends a reminder that is
-            // the last event.
+            // Both before the reminder: the builder only sends a reminder that
+            // is the last event. Pictures first, since they need no window,
+            // and once some are gone the last measurement no longer counts.
+            let ids = leaving.step(out.log.events(), turn);
+            if !ids.is_empty() {
+                out.emit(turn, EventPayload::ContextPruned { ids }).await?;
+            }
+            let ids = plan_picture_prune(out.log.events());
+            if !ids.is_empty() {
+                out.emit(turn, EventPayload::ContextPruned { ids }).await?;
+            }
             if let Some(compaction) = &compaction {
                 match plan_compaction(out.log.events(), compaction) {
                     Some(Compaction::Prune(ids)) => {
@@ -374,7 +410,10 @@ impl Runtime {
                             cancel.clone(),
                         )
                         .await;
-                        match written {
+                        if let Some(usage) = written.usage {
+                            out.emit(turn, self.used(usage, true)).await?;
+                        }
+                        match written.text {
                             Ok(summary) => {
                                 let event = EventPayload::ContextCheckpoint {
                                     summary,
@@ -411,6 +450,17 @@ impl Runtime {
             // before the reminder (the builder only sends a reminder that is the
             // last event). Never inside a tool batch: every call must be answered
             // before anything else follows it.
+            let mut told = false;
+            if let Some(tasks) = &self.config.tasks {
+                for task in tasks::untold(tasks.list(), out.log.events()) {
+                    out.emit(turn, tasks::end_event(&task)).await?;
+                    told = true;
+                }
+            }
+            // Another run was faster. There is nothing new, so nothing to ask.
+            if self.config.woken && turn == 1 && !told && self.inbox.is_empty() {
+                break StopReason::FinalResponse;
+            }
             for text in self.inbox.drain() {
                 out.emit(turn, EventPayload::UserMessage { text }).await?;
             }
@@ -433,6 +483,9 @@ impl Runtime {
                 wrap_up,
                 calls_left: self.config.max_tool_calls.saturating_sub(calls_made),
                 unfinished: gate_note.take(),
+                tasks: self.running_tasks(),
+                // Not on the turn whose reply is the report itself.
+                leaving: if wrap_up { None } else { leaving.note() },
             };
             if let Some(text) = reminder(out.log.events(), self.mode(), &budget) {
                 out.emit(turn, EventPayload::ContextReminder { text })
@@ -448,26 +501,7 @@ impl Runtime {
                 }
             };
             if let Some(usage) = response.usage {
-                // Priced by whoever answered, read now: `/connect` can switch
-                // provider between turns.
-                let cost_usd = self
-                    .pricing
-                    .as_ref()
-                    .and_then(|book| book.get(self.provider.id(), &self.model()))
-                    .map(|price| {
-                        price.cost(
-                            usage.input_tokens,
-                            usage.cached_input_tokens,
-                            usage.output_tokens,
-                        )
-                    });
-                let usage = EventPayload::Usage {
-                    input_tokens: usage.input_tokens,
-                    output_tokens: usage.output_tokens,
-                    cache_read_tokens: usage.cached_input_tokens,
-                    cost_usd,
-                };
-                out.emit(turn, usage).await?;
+                out.emit(turn, self.used(usage, false)).await?;
             }
 
             // A reply cut off mid-way may carry half-written arguments.
@@ -760,6 +794,19 @@ impl Runtime {
             .await
     }
 
+    /// The log's record of what a request used. Priced by whoever answered, read
+    /// now: `/connect` can switch provider between turns.
+    fn used(&self, usage: ModelUsage, summary: bool) -> EventPayload {
+        let price = self.pricing.as_ref().and_then(|book| book.get(self.provider.id(), &self.model()));
+        EventPayload::Usage {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cache_read_tokens: usage.cached_input_tokens,
+            cost_usd: price.map(|p| p.cost(usage.input_tokens, usage.cached_input_tokens, usage.output_tokens)),
+            summary,
+        }
+    }
+
     /// The outer `Result` is the log failing; the inner one is the provider.
     async fn ask_model<L: EventLog>(
         &self,
@@ -770,15 +817,29 @@ impl Runtime {
     ) -> Result<Result<ModelResponse, ProviderError>, SessionError> {
         // Built once: a retry asks the same question again. The errors logged
         // in between are not part of what the model sees.
+        let sees = self
+            .pricing
+            .as_ref()
+            .is_some_and(|book| book.sees_images(self.provider.id(), &self.model()));
+        let dir = self.config.artifacts_dir.as_deref();
         let request = ModelRequest {
-            messages: build_messages(out.log.events()),
+            messages: build_messages_with(out.log.events(), &|picture| {
+                // Checked here and not when it was taken: `/model` can change
+                // the model, and a picture already in the log stays there.
+                if sees {
+                    pictures::load(dir, picture)
+                } else {
+                    Err("this model takes no pictures".into())
+                }
+            }),
             tools: if offer_tools {
-                self.registry.schemas()
+                self.registry.schemas_for(sees)
             } else {
                 Vec::new()
             },
             model: self.model(),
             max_tokens: None,
+            effort: self.provider.effort(),
         };
         let mut retries = 0;
         loop {
@@ -905,7 +966,8 @@ impl Runtime {
                     tool: call.name.clone(),
                     args: call.args.clone(),
                     reason: reason.clone(),
-                    can_remember: checked.can_remember().is_some(),
+                    can_remember: checked.can_remember().is_some()
+                        && !checked.yes_covers_place(),
                     covers: match checked.can_remember() {
                         Some(Remember::Place(words)) => Some(words.clone()),
                         _ => None,
@@ -933,7 +995,11 @@ impl Runtime {
                     (ApprovalChoice::AllowAlways, Some(Remember::Command(command))) => {
                         Some(self.remember(command).await)
                     }
-                    (ApprovalChoice::AllowAlways, Some(Remember::Place(_))) => {
+                    (choice, Some(Remember::Place(_)))
+                        if choice == ApprovalChoice::AllowAlways
+                            || (choice == ApprovalChoice::Allow
+                                && checked.yes_covers_place()) =>
+                    {
                         checked.grant();
                         Some(Ok(()))
                     }
@@ -1042,6 +1108,8 @@ fn result(id: String, outcome: ToolOutcome, took: Duration) -> EventPayload {
         .metadata
         .as_ref()
         .is_some_and(|m| m["truncated"] == true);
+    let extra = |key: &str| outcome.metadata.as_ref().and_then(|m| m.get(key)).cloned();
+    let (site, pictures) = (extra("site"), extra(PICTURES));
     EventPayload::ToolResult {
         id,
         ok: outcome.ok,
@@ -1049,10 +1117,9 @@ fn result(id: String, outcome: ToolOutcome, took: Duration) -> EventPayload {
         error: outcome.error,
         duration_ms: millis(took),
         truncated,
-        site: outcome
-            .metadata
-            .as_ref()
-            .and_then(|m| m.get("site"))
-            .and_then(|v| serde_json::from_value(v.clone()).ok()),
+        site: site.and_then(|v| serde_json::from_value(v).ok()),
+        pictures: pictures
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default(),
     }
 }

@@ -116,12 +116,14 @@ fn the_model_is_told_when_a_fifth_of_its_time_is_left_and_not_before() {
     use forge::security::permissions::PermissionMode;
     let note = |left: u64| {
         let budget = Budget {
+            tasks: Vec::new(),
             turns_left: 50,
             turns_total: 100,
             time: Some((Duration::from_secs(left), Duration::from_secs(1200))),
             wrap_up: false,
             calls_left: 100,
             unfinished: None,
+            leaving: None,
         };
         reminder(&[], PermissionMode::Work, &budget)
     };

@@ -15,7 +15,7 @@ pub struct Telemetry<'a> {
     pub history: &'a [u8],
 }
 
-const INK: Color = Color::Rgb(0x14, 0x11, 0x0f);
+pub(super) const INK: Color = Color::Rgb(0x14, 0x11, 0x0f);
 const TEXT: Color = Color::Rgb(0xe8, 0xe0, 0xd4);
 const RAISED: Color = Color::Rgb(0x2a, 0x24, 0x20);
 const DIM: Color = Color::Rgb(0x9a, 0x8e, 0x80);

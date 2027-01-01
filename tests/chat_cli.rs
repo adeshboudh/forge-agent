@@ -164,13 +164,20 @@ async fn resume_without_a_prompt_continues_that_session() {
     let first = support::serve(vec![answer("EARLIER-ANSWER")]).await;
     let mut tty = forge_chat(home.path(), &first.url, &["--detach", "earlier question"]);
     assert_eq!(tty.exit_code().await, 0);
-    let id = tty
-        .screen()
-        .lines()
-        .find(|l| !l.trim().is_empty() && !l.contains("forge:"))
-        .unwrap()
-        .trim()
-        .to_owned();
+    // The program may be over before the thread that reads the terminal has
+    // passed on its last line.
+    let mut id = None;
+    for _ in 0..100 {
+        let screen = tty.screen();
+        let whole = screen.rsplit_once('\n').map_or("", |(lines, _)| lines);
+        let line = whole.lines().find(|l| !l.trim().is_empty() && !l.contains("forge:"));
+        id = line.map(|l| l.trim().to_owned());
+        if id.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let id = id.expect("forge printed the session's id");
 
     // The detached run finishes on its own.
     for _ in 0..100 {

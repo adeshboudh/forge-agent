@@ -23,9 +23,9 @@ Every run is a log you can read, resume and replay.
 ## Why forge
 
 - **One small binary.** No Node or Python runtime. Linux, macOS and Windows.
-- **Bring your own model.** Meta Model API, OpenAI, OpenRouter, DeepSeek, Groq, or a local model
-  through Ollama. Any OpenAI-compatible server works. forge checks that a model can drive the agent
-  before it saves it.
+- **Only models we tested.** You bring the key; forge offers the models that we ran in it ourselves.
+  Today that is Meta's `muse-ember-1.1`. DeepSeek, Grok, OpenAI and Anthropic are next
+  ([where each stands](docs/notes/releasing-models.md)).
 - **Permissions in code, not in the prompt.** What cannot be undone or leaves your machine asks
   first; with `--mode work`, every change does. `plan` mode is read only. A system prompt is not a
   security boundary, so the check is not in the prompt.
@@ -150,7 +150,7 @@ It looks in the folder itself, `skills/`, `.agents/skills`, `.forge-agent/skills
 terminal unless `--yes`, never overwrites, and never copies links or files that look like secrets.
 `/skills` in the TUI lists them, `u` removes the highlighted one (press it twice), and `i` installs (a folder, `owner/repo` or an https URL; Space marks, `g` flips project/global, Enter looks, Enter copies). `forge skill list` shows what loads and where; `forge skill remove NAME` deletes a skill's folder after a `[y/N]` (`-g` for the home one). There is no `update` yet: remove it and install it again.
 
-Chat commands: `/help`, `/connect`, `/model`, `/config`, `/sessions`, `/new`, `/rename`, `/skills`, `/logout`, `/exit`.
+Chat commands: `/help`, `/connect`, `/model`, `/thinking`, `/config`, `/sessions`, `/new`, `/rename`, `/skills`, `/logout`, `/exit`.
 Ctrl-C stops the current run; Ctrl-D leaves.
 
 ### Modes
@@ -168,12 +168,19 @@ In `work`, answer `a` (Ctrl+Y on the screen) to always allow that exact command 
 
 Other flags: `--model` (or `FORGE_MODEL`), `--max-turns`, `--max-tool-calls`, `--context-window`
 (prunes old tool results at 75% of the window, at most 400k tokens), `--detach`. `FORGE_BASE_URL` points forge at a
-different server.
+different server, which must speak the protocol of the chosen provider.
 
 ## What it can do
 
 **Tools:** `list_directory`, `find_files`, `grep`, `read_file`, `edit_file`, `write_file`, `bash`,
-`todo_write`, `load_skill` and `subagent`.
+`todo_write`, `load_skill`, `subagent` and `stop_task`.
+
+**Shell mode.** Type `!` to run a command yourself, `sudo` and `ssh` included. The agent sees the
+output with your next message. It never runs `sudo` itself; it asks you to.
+
+**Commands in the background.** In `forge tui` the agent can start a long test run or a development
+server and go on working, and Ctrl+B moves a command that is already running there. The output is kept in a file, the agent is told when the command ends, and
+`/tasks` shows and stops them.
 
 **Context:** it loads `AGENTS.md` from the current directory and offers skills from
 `.forge-agent/skills/` (in the project or your home directory). Long sessions are compacted in two

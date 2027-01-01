@@ -292,6 +292,22 @@ impl ProcessTree {
         }
     }
 
+    /// Ask all of it to end, so that a server can close its files. `false` when
+    /// this system has no way to ask: Windows can only ask a program that has a
+    /// console in common with us.
+    pub fn ask(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.0.0.is_some_and(|pid| {
+                rustix::process::kill_process_group(pid, rustix::process::Signal::TERM).is_ok()
+            })
+        }
+        #[cfg(windows)]
+        {
+            false
+        }
+    }
+
     /// Kill the command and everything it started. Safe to call twice.
     pub fn kill(&self) {
         #[cfg(unix)]

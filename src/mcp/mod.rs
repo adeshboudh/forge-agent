@@ -9,9 +9,11 @@
 //! - `browser`: the browser every agent has, with nothing to configure.
 //! - `servers`: start each configured server and collect its tools.
 
+mod batch;
 pub mod browser;
 pub mod client;
 pub mod config;
+pub mod risk;
 pub mod screen;
 pub mod servers;
 pub mod tool;

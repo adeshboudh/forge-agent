@@ -14,7 +14,6 @@
 
 use std::path::{Path, PathBuf};
 
-use forge::brand::orbit;
 use forge::session::state::session_state;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
@@ -93,21 +92,27 @@ impl Subs {
                 kid.watch = Watch::new(&self.sessions, &kid.info.session).ok();
             }
             if let Some(watch) = &mut kid.watch {
+                watch.shape = parent.shape;
+                watch.keys = parent.keys.clone();
                 let _ = watch.poll();
                 watch.state = session_state(&self.sessions, &kid.info.session).ok();
             }
         }
     }
 
+    /// The selected worker's chat.
+    pub fn chat(&self) -> Option<&Watch> {
+        self.kids.get(self.sel)?.watch.as_ref()
+    }
+
+    pub fn chat_mut(&mut self) -> Option<&mut Watch> {
+        self.kids.get_mut(self.sel)?.watch.as_mut()
+    }
+
     /// Where the selected worker's transcript was drawn: the only place text
     /// can be selected with the mouse here.
     pub fn transcript(&self) -> Option<Rect> {
-        self.kids
-            .get(self.sel)?
-            .watch
-            .as_ref()?
-            .transcript
-            .get()
+        self.chat()?.transcript.get()
     }
 
     /// Say something at the right of the header (a copy was made).
@@ -116,6 +121,15 @@ impl Subs {
     }
 
     /// A click: on a back button, leave; on a number or an arrow, switch.
+    /// Everything `on_click` does something to.
+    pub(super) fn clickable(&self) -> Vec<Rect> {
+        let [left, right] = self.arrows.get();
+        let buttons = [self.back.get(), self.leave.get(), left, right];
+        let tabs = self.tabs.borrow();
+        let fixed = buttons.into_iter().flatten().chain(tabs.iter().map(|t| t.1));
+        fixed.chain(self.chat().into_iter().flat_map(Watch::in_chat)).collect()
+    }
+
     pub fn on_click(&mut self, column: u16, row: u16) -> Next {
         let inside = |r: Rect| {
             column >= r.x && column < r.x + r.width && row >= r.y && row < r.y + r.height
@@ -159,13 +173,13 @@ impl Subs {
     /// The worker's state in words, its colour, and the mark before it.
     fn state(kid: &Kid, tick: u64) -> (String, ratatui::style::Color, String) {
         match (&kid.watch, kid.info.ok) {
-            (_, Some(true)) => ("done".into(), GREEN, "✓".into()),
-            (_, Some(false)) => ("failed".into(), RED, "✗".into()),
+            (_, Some(true)) => ("done".into(), GREEN, "●".into()),
+            (_, Some(false)) => ("failed".into(), RED, "●".into()),
             (Some(w), None) if watch::is_working(w) => {
-                ("working".into(), AMBER, orbit(tick).to_owned())
+                ("working".into(), AMBER, if watch::is_lit(tick) { "●" } else { " " }.into())
             }
-            (Some(_), None) => ("waiting".into(), DIM, "·".into()),
-            (None, None) => ("starting".into(), DIM, "·".into()),
+            (Some(_), None) => ("waiting".into(), DIM, "○".into()),
+            (None, None) => ("starting".into(), DIM, "○".into()),
         }
     }
 
@@ -220,7 +234,7 @@ impl Subs {
         self.draw_input(frame, input, tick);
         self.draw_mode(frame, mode);
         if side_w > 0 {
-            self.draw_side(frame, side);
+            self.draw_side(frame, side, tick);
         }
     }
 
@@ -455,9 +469,9 @@ impl Subs {
 
     /// The right panel, the same as on the main screen, but for the selected
     /// worker: its figures and files.
-    fn draw_side(&self, frame: &mut Frame, side: Rect) {
+    fn draw_side(&self, frame: &mut Frame, side: Rect, tick: u64) {
         match self.kids.get(self.sel).and_then(|k| k.watch.as_ref()) {
-            Some(w) => watch::draw_sidebar(frame, side, w),
+            Some(w) => watch::draw_sidebar(frame, side, w, tick),
             None => frame.render_widget(
                 Block::new()
                     .borders(Borders::LEFT)
@@ -494,6 +508,7 @@ mod tests {
             model: "m".into(),
             context_window: None,
             mode: Some("work".into()),
+            effort: None,
         }
     }
 
@@ -527,6 +542,7 @@ mod tests {
                     duration_ms: 5,
                     truncated: false,
                     site: None,
+                    pictures: vec![],
                 },
                 call("c2"),
                 began("c2", 2, "reviewer", "review the diff"),

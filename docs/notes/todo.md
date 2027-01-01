@@ -40,3 +40,13 @@ of it between calls, and what Claude Code does (closed source).
 - **No state in the tool.** The runtime derives the list from the session log.
 
 NAIVE: the whole list is resent on every change, and nothing checks that a completed item was done.
+
+## On the screen (2027-01-01)
+
+- The side panel has the list. Where there is no panel, or a diff is in its place, one line above the input box has the
+  current item. `/todos` has everything. Rejected: the list always above the box, which takes up to eight lines
+  from the chat while the panel stays half empty.
+- **Time per item** is taken from the times of the events in the log, so it costs no tokens. It counts while an item is
+  `in_progress` and a run is going, waiting for an answer included.
+- NAIVE: an item is known by its text, so a reworded one starts at zero. And a session that is opened again is read from
+  its latest message on, so an item started before that has only the time since.

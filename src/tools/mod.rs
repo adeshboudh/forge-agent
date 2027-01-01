@@ -1,4 +1,4 @@
-mod atomic;
+pub(crate) mod atomic;
 pub mod ask_manager;
 pub mod ask_user;
 pub mod bash;
@@ -11,8 +11,9 @@ mod listing;
 pub mod load_skill;
 pub mod read_file;
 pub mod registry;
+pub mod stop_task;
 pub mod subagent;
 pub mod todo_write;
 pub mod tool;
-mod walk;
+pub mod walk;
 pub mod write_file;

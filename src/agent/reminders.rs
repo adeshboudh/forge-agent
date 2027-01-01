@@ -54,6 +54,10 @@ pub struct Budget {
     pub calls_left: u32,
     /// What the finish gate found when the model last tried to end the run.
     pub unfinished: Option<String>,
+    /// The background tasks that are running, one line each.
+    pub tasks: Vec<String>,
+    /// Page looks are about to be dropped: what to write down first.
+    pub leaving: Option<String>,
 }
 
 /// Command words that make a shell command count as a test run.
@@ -76,6 +80,38 @@ const TEST_WORDS: [&str; 12] = [
     "mvn test",
 ];
 
+fn is_test(command: &str) -> bool {
+    let command = command.to_lowercase();
+    TEST_WORDS.iter().any(|w| command.contains(w))
+}
+
+/// Whether these arguments of `bash` start a background task.
+fn in_background(args: &Value) -> bool {
+    args["background"] == true
+}
+
+/// Whether the result of a `bash` call says only that the command goes on: it was
+/// started in the background, or the person moved it there.
+pub fn only_started(args: &Value, output: Option<&str>) -> bool {
+    in_background(args) || output.is_some_and(|o| o.starts_with(crate::tasks::MOVED))
+}
+
+/// The commands that passed, given that `command` did: itself, and what stands
+/// before an `&&`. Models like to write `check && echo PASS`, and that succeeds
+/// only if the check did.
+///
+/// What follows the `&&` must be plain. After `|| true` or `; echo` the whole
+/// succeeds when the check fails, and a single `&` at the end succeeds before
+/// anything has run.
+pub fn shown_by(command: &str) -> impl Iterator<Item = &str> {
+    let command = command.trim();
+    let before = command.match_indices("&&").filter_map(move |(at, _)| {
+        let rest = command[at..].replace("&&", "");
+        (!rest.contains(['|', ';', '&', '\n'])).then(|| command[..at].trim())
+    });
+    std::iter::once(command).chain(before)
+}
+
 /// Why this `todo_write` must be refused, when it marks an item completed
 /// whose check has not passed since the last file edit. `None` when it may go
 /// ahead.
@@ -85,7 +121,8 @@ const TEST_WORDS: [&str; 12] = [
 /// shown, not for ever.
 ///
 /// NAIVE: a file changed by a shell command (`sed -i`) is not seen as an edit,
-/// and the check must match a past `bash` command exactly.
+/// and the check must be a past `bash` command, or the start of one that proves
+/// it (`shown_by`).
 pub fn stale_check(history: &[Event], args: &Value) -> Option<String> {
     let items: Vec<TodoItem> = serde_json::from_value(args["items"].clone()).ok()?;
     let before = current_todos(history);
@@ -106,20 +143,33 @@ pub fn stale_check(history: &[Event], args: &Value) -> Option<String> {
     // For each command: has it succeeded since the last successful edit?
     let mut calls: std::collections::HashMap<&str, (&str, &Value)> = Default::default();
     let mut passed: std::collections::HashSet<String> = Default::default();
+    // Started in the background since the last edit. That says nothing yet.
+    let mut started: std::collections::HashSet<&str> = Default::default();
     for event in history {
         match &event.payload {
             EventPayload::ToolCall { id, tool, args } => {
                 calls.insert(id, (tool, args));
             }
-            EventPayload::ToolResult { id, ok: true, .. } => match calls.get(id.as_str()) {
-                Some(("edit_file" | "write_file", _)) => passed.clear(),
+            EventPayload::ToolResult { id, ok: true, output, .. } => match calls.get(id.as_str()) {
+                Some(("edit_file" | "write_file", _)) => {
+                    passed.clear();
+                    started.clear();
+                }
+                Some(("bash", args)) if only_started(args, output.as_deref()) => {
+                    started.extend(args["command"].as_str());
+                }
                 Some(("bash", args)) => {
                     if let Some(command) = args["command"].as_str() {
-                        passed.insert(command.trim().to_owned());
+                        passed.extend(shown_by(command).map(str::to_owned));
                     }
                 }
                 _ => {}
             },
+            EventPayload::TaskEnd { command, exit_code: Some(0), .. }
+                if started.contains(command.as_str()) =>
+            {
+                passed.extend(shown_by(command).map(str::to_owned));
+            }
             _ => {}
         }
     }
@@ -133,8 +183,8 @@ pub fn stale_check(history: &[Event], args: &Value) -> Option<String> {
     }
     Some(format!(
         "Not recorded: these items have a check that has not succeeded since \
-         your last file edit: {}. Run the check, and mark the item completed \
-         once it passes.",
+         your last file edit: {}. Run that command as it is written (only \
+         `&& ...` may follow it), and mark the item completed once it passes.",
         stale.join("; ")
     ))
 }
@@ -222,7 +272,7 @@ pub fn unfinished(history: &[Event]) -> Vec<String> {
             EventPayload::ToolCall { id, tool, args } => {
                 calls.insert(id, (tool, args));
             }
-            EventPayload::ToolResult { id, ok, .. } => {
+            EventPayload::ToolResult { id, ok, output, .. } => {
                 let Some((tool, args)) = calls.get(id.as_str()) else {
                     continue;
                 };
@@ -237,9 +287,15 @@ pub fn unfinished(history: &[Event]) -> Vec<String> {
                             red_seen = false;
                         }
                     }
+                    // The result says only that it started; `task.end` has the rest.
+                    "bash" if *ok && only_started(args, output.as_deref()) => {
+                        if is_test(args["command"].as_str().unwrap_or("")) {
+                            edited_since = false;
+                        }
+                    }
                     "bash" => {
-                        let command = args["command"].as_str().unwrap_or("").to_lowercase();
-                        if TEST_WORDS.iter().any(|w| command.contains(w)) {
+                        let command = args["command"].as_str().unwrap_or("");
+                        if is_test(command) {
                             last_test = Some(*ok);
                             edited_since = false;
                             if test_written && !*ok {
@@ -249,6 +305,10 @@ pub fn unfinished(history: &[Event]) -> Vec<String> {
                     }
                     _ => {}
                 }
+            }
+            EventPayload::TaskEnd { command, exit_code: Some(code), person: false, .. } if is_test(command) => {
+                last_test = Some(*code == 0);
+                red_seen |= test_written && *code != 0;
             }
             _ => {}
         }
@@ -287,7 +347,16 @@ pub fn reminder(history: &[Event], mode: PermissionMode, budget: &Budget) -> Opt
     if todos.iter().any(|t| t.status != TodoStatus::Completed) {
         notes.push(format!("Your TODO list:\n{}", render(&todos)));
     }
+    if !budget.tasks.is_empty() {
+        notes.push(format!(
+            "Running in the background (you are told when one ends, so do not wait or poll):\n{}",
+            budget.tasks.join("\n")
+        ));
+    }
     if let Some(text) = &budget.unfinished {
+        notes.push(text.clone());
+    }
+    if let Some(text) = &budget.leaving {
         notes.push(text.clone());
     }
     if budget.wrap_up {

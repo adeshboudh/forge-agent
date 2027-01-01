@@ -3,8 +3,8 @@
 Status: parts 1 to 3 are built (commits `543f8fa`, `e1f19fd`, `5ceb241`, `0f18bff`, `8552788`).
 Part 4 is not. None of it is measured yet: the tests show the mechanism works, not that it
 raises the SWE-bench score. Built differently from the text below: the gate's reminder and the
-`run.open` event read the same facts (`reminders.rs`, `unfinished`); a check is matched by exact
-command text; a check's result in the panel is read from the log by the watch screen.
+`run.open` event read the same facts (`reminders.rs`, `unfinished`); a check is matched by
+command text (`shown_by`); a check's result in the panel is read from the log by the watch screen.
 Not built: the model-facing "say what is open" wording beyond the system prompt line, and a
 setting to switch the gate off.
 Earlier status line: Vocabulary is in `GLOSSARY.md` (**goal**, **step**, **check**).
@@ -85,12 +85,15 @@ todo_write items: [{ id, content, status, check?: { command } }]
   it later.
 - A second check, run before any edit, records what **passes now**. That is the regression check.
   It is what would have caught the three broken tests in `sympy-11897`.
+- **What counts as a run** (2027-01-01). The command itself, or that command followed by `&& ...` (`reminders::shown_by`).
+  In a recorded session the model ran the right check five times as `check && echo CHECK_PASS`, and exact matching refused
+  each one. `check | tail`, `check; echo` and `check || true` still do not count: they succeed when the check fails.
 - **Freshness.** A step with a check may be marked `completed` only if the log holds a run of that
   check command, after the last edit, with a success exit. Otherwise `todo_write` refuses the
   update with the reason, in the tool result, so the model sees it at once. This is the same
   mechanism as "one in_progress, enforced" that the tool already has.
-- Progress is shown in the right panel: the mark column of the task list shows the check result
-  (`✓` passed since last edit, `✗` failed, `·` not run or stale).
+- Progress is shown in the right panel. A failed check gets a line of its own under its step; the others
+  (passed, running, not run since the last edit) are on the page `/todos`.
 
 **What this cannot do.**
 

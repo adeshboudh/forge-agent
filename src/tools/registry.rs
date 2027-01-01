@@ -48,9 +48,16 @@ impl ToolRegistry {
     /// Sorted by name, so the prompt prefix is the same bytes on every request
     /// and the provider's cache can reuse it.
     pub fn schemas(&self) -> Vec<ToolSchema> {
+        self.schemas_for(true)
+    }
+
+    /// Without the tools that only return pictures, for a model that cannot
+    /// see. Asked for each request, since `/model` can change the model.
+    pub fn schemas_for(&self, sees_images: bool) -> Vec<ToolSchema> {
         let mut schemas: Vec<ToolSchema> = self
             .tools
             .iter()
+            .filter(|t| sees_images || !t.returns_pictures())
             .map(|t| ToolSchema {
                 name: t.name().to_owned(),
                 description: t.description().to_owned(),

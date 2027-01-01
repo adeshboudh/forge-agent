@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use forge::agent::compaction::{CompactionConfig, PrunePolicy};
+use forge::agent::compaction::{CompactionConfig, PrunePolicy, measured_tokens};
 use forge::agent::context::CHECKPOINT_PREFIX;
 use forge::agent::events::{ErrorCategory, EventPayload};
 use forge::agent::runtime::{RunConfig, Runtime};
@@ -38,6 +38,7 @@ fn call(log: &mut MemoryLog, turn: u32, id: &str, tool: &str, args: Value, resul
             duration_ms: 1,
             truncated: false,
             site: None,
+            pictures: vec![],
         },
     )
     .unwrap();
@@ -78,6 +79,7 @@ async fn write(
         CancellationToken::new(),
     )
     .await
+    .text
 }
 
 /// Turn 1 reads a.rs, turn 2 edits b.rs and writes c.rs, turn 3 reads d.rs.
@@ -357,4 +359,33 @@ async fn a_workers_changes_survive_the_summary_however_long_its_report_is() {
         files,
         "\nModified: docs/a, b (1).md, src/lexer.rs\nRead: notes.md"
     );
+}
+
+/// The summary was paid for, so it is logged, also when its answer is refused.
+/// But its prompt must not pass for the size of the conversation.
+#[tokio::test]
+async fn what_a_summary_used_is_logged_and_measures_nothing() {
+    for stop_reason in [ModelStopReason::Stop, ModelStopReason::MaxTokens] {
+        let whole = stop_reason == ModelStopReason::Stop;
+        let (log, _) = full_window(FakeTurn {
+            usage: Some(ModelUsage { input_tokens: 9_999, ..Default::default() }),
+            stop_reason: Some(stop_reason),
+            ..says("THE SUMMARY")
+        })
+        .await;
+        let used: Vec<_> = log
+            .events()
+            .iter()
+            .filter_map(|e| match e.payload {
+                EventPayload::Usage { input_tokens, summary, .. } => Some((input_tokens, summary)),
+                _ => None,
+            })
+            .collect();
+        println!("whole: {whole}, usage (tokens, summary): {used:?}");
+        assert_eq!(used[..3], [(1_000, false), (8_000, false), (9_999, true)]);
+        let at = log.events().iter().position(|e| matches!(e.payload, EventPayload::Usage { summary: true, .. })).unwrap();
+        assert_eq!(measured_tokens(&log.events()[..=at]), Some(8_000));
+        let next = &log.events()[at + 1].payload;
+        assert_eq!(matches!(next, EventPayload::ContextCheckpoint { .. }), whole, "{next:?}");
+    }
 }

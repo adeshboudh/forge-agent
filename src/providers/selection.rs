@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::catalog::valid_id;
+use super::pricing::PriceBook;
 use crate::private_file::write_atomic;
 
 const SETTINGS: &str = "settings.json";
@@ -61,6 +62,14 @@ struct Settings {
     /// blank row is a whole line of height, more than most people want.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     message_spacing: Option<bool>,
+    /// Every step of the agent in the transcript, with what it ran and what
+    /// came back. Absent means no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verbose: Option<bool>,
+    /// `"provider/model"` -> how hard it should think. Per model, because the
+    /// levels differ. Absent means that the model decides.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    thinking: BTreeMap<String, String>,
     #[serde(flatten)]
     other: Map<String, Value>,
 }
@@ -156,6 +165,8 @@ impl Selection {
                 selected: old.selected,
                 show_workspace: None,
                 message_spacing: None,
+                verbose: None,
+                thinking: BTreeMap::new(),
                 other: Map::new(),
             },
         )?;
@@ -224,6 +235,31 @@ impl Selection {
         self.write(SETTINGS, &settings)
     }
 
+    /// How hard this model should think; `None` leaves it to the model. A level
+    /// the model is not known to have is not used: models change, and a wrong
+    /// word makes the provider refuse every request.
+    pub fn thinking(&self, provider: &str, model: &str) -> Option<String> {
+        let level = self.settings().ok()?.thinking.remove(&format!("{provider}/{model}"))?;
+        let book = PriceBook::load(&self.dir)?;
+        book.efforts(provider, model).contains(&level).then_some(level)
+    }
+
+    pub fn set_thinking(
+        &self,
+        provider: &str,
+        model: &str,
+        level: Option<&str>,
+    ) -> Result<(), SelectionError> {
+        check(provider, model)?;
+        let mut settings = self.settings()?;
+        let key = format!("{provider}/{model}");
+        match level {
+            Some(level) => settings.thinking.insert(key, level.to_owned()),
+            None => settings.thinking.remove(&key),
+        };
+        self.write(SETTINGS, &settings)
+    }
+
     /// Whether the header shows the branch and directory. True unless turned
     /// off. A settings file that cannot be read is also true: a display
     /// preference is not worth failing a screen over, and the same error
@@ -241,18 +277,30 @@ impl Selection {
         self.write(SETTINGS, &settings)
     }
 
-    /// Whether the transcript has a blank line between messages. False unless
-    /// turned on.
+    /// Whether the transcript has a blank line between messages. True unless
+    /// turned off.
     pub fn message_spacing(&self) -> bool {
         self.settings()
             .ok()
             .and_then(|s| s.message_spacing)
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
     pub fn set_message_spacing(&self, on: bool) -> Result<(), SelectionError> {
         let mut settings = self.settings()?;
         settings.message_spacing = Some(on);
+        self.write(SETTINGS, &settings)
+    }
+
+    /// Whether the transcript shows every step with its command and output.
+    /// True unless turned off.
+    pub fn verbose(&self) -> bool {
+        self.settings().ok().and_then(|s| s.verbose).unwrap_or(true)
+    }
+
+    pub fn set_verbose(&self, on: bool) -> Result<(), SelectionError> {
+        let mut settings = self.settings()?;
+        settings.verbose = Some(on);
         self.write(SETTINGS, &settings)
     }
 

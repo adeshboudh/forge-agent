@@ -35,6 +35,10 @@ pub enum ToolRisk {
     Destructive,
 }
 
+/// The key in `ToolOutcome::metadata` for the pictures a tool saved, as a list
+/// of `events::Picture`.
+pub const PICTURES: &str = "pictures";
+
 /// What a tool returns. Not the `tool.result` event: a tool does not know its
 /// call id or duration, so the dispatcher adds those.
 #[derive(Debug, Clone, PartialEq)]
@@ -133,6 +137,10 @@ pub trait Tool: Send + Sync {
     fn risk(&self) -> ToolRisk;
     /// JSON Schema sent to the model.
     fn parameters(&self) -> Value;
+    /// Its point is a picture, so it is no use to a model that cannot see one.
+    fn returns_pictures(&self) -> bool {
+        false
+    }
     /// Parse and validate. Runs nothing.
     fn prepare(self: Arc<Self>, args: Value) -> Result<Box<dyn Invocation>, String>;
 }

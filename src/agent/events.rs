@@ -10,6 +10,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::providers::provider::ImageKind;
+
 /// One line of the session log.
 ///
 /// `seq`, `ts` and `turn` exist for readers of the log rather than of live
@@ -74,6 +76,17 @@ pub enum ApprovalChoice {
     Deny,
 }
 
+/// A picture a tool returned (`session::pictures`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Picture {
+    /// Its name in the session's artifacts folder. Not a path, so a session
+    /// that is moved keeps its pictures.
+    pub file: String,
+    #[serde(rename = "type")]
+    pub kind: ImageKind,
+    pub bytes: u64,
+}
+
 /// Where an edit landed, as the file was just before it ran. Numbers in a
 /// later edit of the same file are relative to the file as it was then.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +121,11 @@ pub enum EventPayload {
         /// holds the setting. Absent in logs written before this field existed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<String>,
+        /// How hard the model was told to think, in the provider's own word.
+        /// Absent when it was left to the model, and in logs written before
+        /// this field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
     },
     #[serde(rename = "run.end")]
     RunEnd { reason: StopReason },
@@ -220,6 +238,10 @@ pub enum EventPayload {
         /// tool, and in logs written before it existed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         site: Option<EditSite>,
+        /// Pictures that came with the text. Absent when there are none, and
+        /// in logs written before they could be kept.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pictures: Vec<Picture>,
     },
 
     #[serde(rename = "approval.required")]
@@ -233,6 +255,7 @@ pub enum EventPayload {
         can_remember: bool,
         /// What "always" covers, in words, when it is a website or an app for
         /// this session. Absent for a command, where it is the command itself.
+        /// With `can_remember` left out, a plain yes covers it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         covers: Option<String>,
     },
@@ -256,6 +279,26 @@ pub enum EventPayload {
         removed: Vec<String>,
         /// The tree from just before the undo.
         was: String,
+    },
+    /// A background task ended (`tasks`). The model reads it as a message. Kept
+    /// whole here, so that a replay needs no file of the task.
+    #[serde(rename = "task.end")]
+    TaskEnd {
+        task: String,
+        command: String,
+        /// Absent when it was killed, could not start, or its runner died.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        /// How it ended, in words.
+        outcome: String,
+        duration_ms: u64,
+        /// The file with all it printed.
+        log: String,
+        /// Its last lines.
+        tail: String,
+        /// The person ran it, in shell mode.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        person: bool,
     },
     /// A program of the person's ran at a fixed moment (`agent::hooks`).
     #[serde(rename = "hook.run")]
@@ -292,6 +335,12 @@ pub enum EventPayload {
         /// published price (not the same as free).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cost_usd: Option<f64>,
+        /// The request that wrote a checkpoint, not a turn of the conversation.
+        /// It was paid for like any other, but its prompt says nothing about how
+        /// full the context is. A field and not an event of its own, so that an
+        /// older forge can still read the log.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        summary: bool,
     },
     /// `recoverable` matters: a failing test command is data for the model,
     /// not a crash.
@@ -319,6 +368,7 @@ impl EventPayload {
             | Self::SessionRename { .. }
             | Self::SubagentStart { .. }
             | Self::HookRun { .. }
+            | Self::TaskEnd { .. }
             | Self::WorkspaceSnapshot { .. }
             | Self::WorkspaceUndo { .. }
             | Self::ProjectInstructions { .. }

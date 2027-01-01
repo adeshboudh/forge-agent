@@ -19,7 +19,8 @@ use std::future::Future;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use forge::providers::catalog::{CATALOG, ProviderInfo, find, valid_id};
+use forge::providers::catalog::{ProviderInfo, find, valid_id};
+use forge::providers::released::Offer;
 use forge::providers::credentials::clean_key;
 use forge::providers::openai_compatible::OpenAiCompatible;
 use forge::providers::provider::ProviderError;
@@ -56,14 +57,6 @@ pub trait Backend {
 
 pub struct Live;
 
-fn adapter(
-    provider: &ProviderInfo,
-    endpoint: &str,
-    key: Option<&str>,
-) -> Result<OpenAiCompatible, ProviderError> {
-    OpenAiCompatible::new(provider.id, endpoint, key.map(str::to_owned))
-}
-
 impl Backend for Live {
     async fn models(
         &self,
@@ -71,7 +64,8 @@ impl Backend for Live {
         endpoint: &str,
         key: Option<&str>,
     ) -> Result<Vec<String>, ProviderError> {
-        adapter(provider, endpoint, key)?.list_models().await
+        // The list is asked for the same way in both of OpenAI's protocols.
+        OpenAiCompatible::new(provider.id, endpoint, key.map(str::to_owned))?.list_models().await
     }
 
     async fn verdict(
@@ -81,8 +75,8 @@ impl Backend for Live {
         key: Option<&str>,
         model: &str,
     ) -> Verdict {
-        match adapter(provider, endpoint, key) {
-            Ok(adapter) => qualify(&adapter, model, &CancellationToken::new()).await,
+        match forge::providers::connect(provider, endpoint, key.map(str::to_owned)) {
+            Ok(adapter) => qualify(&*adapter, model, &CancellationToken::new()).await,
             Err(error) => Verdict {
                 model: model.into(),
                 checks: vec![Check {
@@ -158,6 +152,8 @@ impl<B: Backend, E: Fn(&str) -> Option<String>> Connections<B, E> {
         out: &mut W,
         interrupt: &Notify,
     ) -> io::Result<Option<&'static ProviderInfo>> {
+        let offered = Offer::from_env(&self.env).providers();
+        let find = |name: &str| offered.iter().copied().find(|p| p.id == name);
         if let Some(name) = named {
             return match find(name) {
                 Some(provider) => Ok(Some(provider)),
@@ -165,7 +161,7 @@ impl<B: Backend, E: Fn(&str) -> Option<String>> Connections<B, E> {
                 None => {
                     writeln!(
                         out,
-                        "that is not a known provider. Run /connect to pick one."
+                        "that is not a provider forge offers. Run /connect to pick one."
                     )?;
                     Ok(None)
                 }
@@ -173,7 +169,7 @@ impl<B: Backend, E: Fn(&str) -> Option<String>> Connections<B, E> {
         }
         let stored = self.credentials().providers().unwrap_or_default();
         writeln!(out, "connect which provider?")?;
-        for (i, p) in CATALOG.iter().enumerate() {
+        for (i, p) in offered.iter().enumerate() {
             let mark = if stored.iter().any(|s| s == p.id) {
                 "  (key stored)"
             } else {
@@ -195,7 +191,7 @@ impl<B: Backend, E: Fn(&str) -> Option<String>> Connections<B, E> {
         let chosen = answer
             .parse::<usize>()
             .ok()
-            .and_then(|n| CATALOG.get(n.wrapping_sub(1)))
+            .and_then(|n| offered.get(n.wrapping_sub(1)).copied())
             .or_else(|| find(answer));
         if chosen.is_none() {
             writeln!(out, "that is not on the list.")?;
@@ -259,7 +255,20 @@ impl<B: Backend, E: Fn(&str) -> Option<String>> Connections<B, E> {
         out: &mut W,
         interrupt: &Notify,
     ) -> io::Result<Option<String>> {
-        let verified = self.selection().verified(provider.id).unwrap_or_default();
+        let mut verified = self.selection().verified(provider.id).unwrap_or_default();
+        let offer = Offer::from_env(&self.env);
+        let models = if offer == Offer::Tested {
+            let ours = offer.models(provider.id, (!models.is_empty()).then_some(models));
+            if ours.is_empty() {
+                writeln!(out, "this provider no longer offers any model that forge was tested with.")?;
+                return Ok(None);
+            }
+            writeln!(out, "(only models that forge was tested with are listed.)")?;
+            verified.retain(|m| ours.contains(m));
+            ours
+        } else {
+            models
+        };
         let listed = !models.is_empty();
         // Image, speech and embedding models cannot run the agent: not offered,
         // though an exact id is still accepted (see `kinds`).
@@ -641,7 +650,12 @@ mod tests {
 
     /// Tests keep keys in memory: never the real keychain.
     fn no_env(name: &str) -> Option<String> {
-        (name == "FORGE_SECRET_STORE").then(|| "memory".into())
+        match name {
+            "FORGE_SECRET_STORE" => Some("memory".into()),
+            // These tests bring their own models.
+            "FORGE_UNTESTED" => Some("1".into()),
+            _ => None,
+        }
     }
 
     fn setup(fake: Fake) -> (tempfile::TempDir, Connections<Fake, Env>) {
@@ -740,7 +754,7 @@ mod tests {
         let (_home, mut c) = setup(Fake::new(&["m"], &["m"]));
         let mut input = Typed::new(&[], &[]);
         let out = connect(&mut c, KEY, &mut input).await;
-        assert!(out.contains("not a known provider"), "{out}");
+        assert!(out.contains("not a provider forge offers"), "{out}");
         assert!(!out.contains(KEY) && !out.contains("sk-"), "{out}");
         assert_eq!(c.credentials().providers().unwrap(), Vec::<String>::new());
         assert!(
@@ -866,14 +880,14 @@ mod tests {
 
     #[tokio::test]
     async fn the_default_model_is_taken_on_enter() {
-        let (_home, mut c) = setup(Fake::new(&[], &["muse-spark-1.3-contributor"]));
+        let (_home, mut c) = setup(Fake::new(&[], &["muse-ember-1.1"]));
         let mut input = Typed::new(&[""], &[KEY]);
         let out = connect(&mut c, "meta", &mut input).await;
         // Meta's note about training is shown before any key is asked for.
         assert!(out.contains("train on your prompts"), "{out}");
         assert_eq!(
             c.selection().selected().unwrap().unwrap().model,
-            "muse-spark-1.3-contributor"
+            "muse-ember-1.1"
         );
     }
 

@@ -34,7 +34,8 @@ async fn output(mut command: Command) -> Output {
 async fn the_model_is_offered_the_browser_unless_it_is_off() {
     let answer = json!({"choices": [{"finish_reason": "stop", "message": {
         "role": "assistant", "content": "hi"}}]});
-    for (setting, expected) in [("on", 12), ("off", 0)] {
+    // Without the screenshot: nothing says that this model sees pictures.
+    for (setting, expected) in [("on", 13), ("off", 0)] {
         let home = tempfile::tempdir().unwrap();
         let bin = home.path().join("bin");
         fs::create_dir(&bin).unwrap();
@@ -78,7 +79,7 @@ async fn reads_a_file_and_answers() {
     .await;
 
     let mut command = forge(home.path(), &mock.url, Some("k"));
-    command.arg("what colour?");
+    command.args(["--model", "muse-spark-1.3-contributor", "what colour?"]);
     let done = output(command).await;
     let (stdout, stderr) = (
         String::from_utf8_lossy(&done.stdout),
@@ -92,7 +93,7 @@ async fn reads_a_file_and_answers() {
         "raw escape reached the terminal"
     );
     assert!(stderr.contains("read_file"), "{stderr}");
-    // The default model's data terms are stated on every run.
+    // The data terms of a model that trains on your work are stated on every run.
     assert!(stderr.contains("train"), "{stderr}");
 
     let second = mock.seen.lock().unwrap()[1].body.clone();
@@ -221,4 +222,37 @@ async fn max_turns_ends_a_run_that_would_go_on() {
         "a run that hit its limit did not finish"
     );
     assert_eq!(mock.seen.lock().unwrap().len(), 2, "two turns, then stop");
+}
+
+/// From the settings file to the request and the log, through the real program.
+#[tokio::test]
+async fn the_chosen_level_of_thinking_reaches_the_model_and_the_log() {
+    let answer = json!({"choices": [{"finish_reason": "stop", "message": {
+        "role": "assistant", "content": "hi"}}]});
+    // The second model was never given a level: what was chosen stays with its model.
+    for (model, sent) in [("m1", json!("high")), ("m2", serde_json::Value::Null)] {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".forge-agent");
+        let mut book = forge::providers::pricing::PriceBook::default();
+        book.insert_efforts("meta", "m1", &["low", "high"]);
+        book.insert_efforts("meta", "m2", &["low", "high"]);
+        book.save(&dir).unwrap();
+        let settings = forge::providers::selection::Selection::in_dir(&dir);
+        settings.select("meta", model).unwrap();
+        settings.set_thinking("meta", "m1", Some("high")).unwrap();
+        let mock = support::serve(vec![(200, answer.to_string())]).await;
+        let mut command = forge(home.path(), &mock.url, Some("k"));
+        command.env("FORGE_BROWSER", "off").arg("hello");
+        let done = output(command).await;
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        assert_eq!(mock.seen.lock().unwrap()[0].body["reasoning_effort"], sent, "{model}");
+        let log = fs::read_dir(dir.join("sessions")).unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "jsonl"))
+            .unwrap();
+        let first = fs::read_to_string(log).unwrap().lines().next().unwrap().to_owned();
+        println!("{first}");
+        let first: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(first["effort"], sent, "{model}");
+    }
 }

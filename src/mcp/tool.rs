@@ -24,14 +24,17 @@
 
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex;
 
 use super::client::{McpClient, McpError, McpTool};
+use super::risk;
 use super::screen::{Reach, Screen};
+use crate::agent::events::Picture;
+use crate::session::pictures;
 use crate::tools::tool::{
-    BoxFuture, Invocation, Tool, ToolContext, ToolOutcome, ToolRisk, truncate,
+    BoxFuture, Invocation, PICTURES, Tool, ToolContext, ToolOutcome, ToolRisk, truncate,
 };
 
 /// Providers cap tool names (64 characters at OpenAI and Anthropic, from their
@@ -132,6 +135,8 @@ pub struct RemoteTool<R, W> {
     validator: jsonschema::Validator,
     client: Shared<R, W>,
     screen: Option<Arc<Screen>>,
+    /// Whether pictures it returns are kept and shown to the model.
+    pictures: bool,
 }
 
 /// Errors shown to the model, and how much of each. A validator's message
@@ -178,7 +183,54 @@ impl<R, W> RemoteTool<R, W> {
             validator,
             client,
             screen,
+            pictures: false,
         })
+    }
+
+    /// Keep this tool's pictures and send them to the model's provider. Only
+    /// for the built-in browser, which is signed in nowhere. A server from
+    /// `mcp.json` may show the person's own screen or accounts.
+    pub fn with_pictures(mut self) -> Self {
+        self.pictures = true;
+        self
+    }
+
+    /// Saves what may be kept. Says what was not, for the model to read.
+    async fn keep(&self, images: Vec<Vec<u8>>, ctx: &ToolContext) -> (Vec<Picture>, Vec<String>) {
+        let total = images.len();
+        if total == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let dir = ctx.artifacts_dir.clone().filter(|_| self.pictures);
+        let Some(dir) = dir else {
+            return (
+                Vec::new(),
+                vec![format!("[{total} picture(s) not shown: forge does not pass on pictures from here]")],
+            );
+        };
+        let call = ctx.call_id.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            let images = images.iter().take(pictures::MAX_PER_CALL);
+            images.map(|bytes| pictures::save(&dir, &call, bytes)).collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        let mut kept = Vec::new();
+        let mut notes = Vec::new();
+        for result in saved {
+            match result {
+                Ok(picture) => kept.push(picture),
+                Err(why) => notes.push(format!("[a picture is not shown: {why}]")),
+            }
+        }
+        if total > pictures::MAX_PER_CALL {
+            notes.push(format!(
+                "[{} more picture(s) not shown: at most {} from one call]",
+                total - pictures::MAX_PER_CALL,
+                pictures::MAX_PER_CALL
+            ));
+        }
+        (kept, notes)
     }
 }
 
@@ -193,6 +245,10 @@ where
 
     fn description(&self) -> &str {
         &self.description
+    }
+
+    fn returns_pictures(&self) -> bool {
+        self.pictures
     }
 
     /// `RemoteEffect` unless the person listed the tool under `readOnly` in
@@ -229,10 +285,13 @@ where
             problems.insert(0, format!("Invalid arguments for {}:", self.qualified));
             return Err(problems.join("\n- "));
         }
-        let reach = self
-            .screen
-            .as_ref()
-            .map(|s| s.judge(&self.remote_name, &args));
+        let mut args = args;
+        let screen = self.screen.as_ref();
+        // The driver does not know this argument. The log keeps it.
+        let says = screen
+            .filter(|s| s.is_by_risk())
+            .and_then(|_| risk::take(&mut args));
+        let reach = screen.map(|s| s.judge(&self.remote_name, &args, says.as_deref()));
         Ok(Box::new(Call {
             tool: self,
             args,
@@ -304,16 +363,29 @@ where
                 Ok(result) => {
                     // Cut first, then frame: the frame is ours and must stay whole.
                     let (text, _) = truncate(&result.text, ctx.max_output_bytes);
-                    if text.is_empty() {
-                        return ToolOutcome::success("(the tool returned no text)");
-                    }
+                    let (kept, notes) = self.tool.keep(result.images, &ctx).await;
                     // An error the *server* wrote is still the server's text.
-                    let framed = frame(&self.tool.qualified, &self.tool.server, &text);
-                    if result.is_error {
-                        ToolOutcome::fail(framed)
-                    } else {
-                        ToolOutcome::success(framed)
+                    let mut said = frame(&self.tool.qualified, &self.tool.server, &text);
+                    if text.is_empty() {
+                        said = if result.is_error {
+                            "(the tool failed and returned no text)".into()
+                        } else {
+                            "(the tool returned no text)".into()
+                        };
                     }
+                    // Ours, so outside the frame.
+                    for note in notes {
+                        said = format!("{said}\n{note}");
+                    }
+                    let mut outcome = if result.is_error {
+                        ToolOutcome::fail(said)
+                    } else {
+                        ToolOutcome::success(said)
+                    };
+                    if !kept.is_empty() {
+                        outcome.metadata = Some(json!({ PICTURES: kept }));
+                    }
+                    outcome
                 }
                 Err(McpError::Cancelled) => ToolOutcome::fail("cancelled"),
                 Err(error) => ToolOutcome::fail(error.to_string()),
@@ -367,7 +439,6 @@ mod tests {
         );
     }
 
-    use serde_json::json;
     use tokio::io::{DuplexStream, ReadHalf, WriteHalf, split};
 
     type Dummy = RemoteTool<ReadHalf<DuplexStream>, WriteHalf<DuplexStream>>;

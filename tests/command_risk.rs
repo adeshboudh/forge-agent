@@ -290,7 +290,7 @@ fn the_modes_act_on_what_a_command_says() {
         ("cat .env", true, "secrets", true),
         ("git reset --hard", true, "destructive", false),
         // Only the new reader knows this one, and only the old list that one.
-        ("sudo ls", true, "administrator", false),
+        ("pkill node", true, "stops programs", false),
         ("rm -rf target", true, "destructive", false),
     ] {
         let (did, why, _) = ask(Auto, command);
@@ -301,5 +301,11 @@ fn the_modes_act_on_what_a_command_says() {
         assert!(why.contains(says), "{command}: {why}");
         assert_eq!(ask(Plan, command).0, "deny", "plan: {command}");
         assert_eq!(ask(Bypass, command).0, "allow", "bypass: {command}");
+    }
+    // Never the agent's to run.
+    for mode in [Plan, Work, Auto, Bypass] {
+        let (did, why, always) = ask(mode, "sudo ls");
+        assert_eq!((did, always), ("deny", false));
+        assert!(why.contains("administrator"), "{why}");
     }
 }

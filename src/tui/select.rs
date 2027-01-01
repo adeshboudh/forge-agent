@@ -21,7 +21,7 @@ use std::process::{Command, Stdio};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Modifier;
+use ratatui::style::{Color, Modifier};
 use ratatui::text::Span;
 
 /// A drag in progress, or a finished one still highlighted.
@@ -121,6 +121,28 @@ fn clamp((x, y): (u16, u16), area: Rect) -> (u16, u16) {
 
 pub(super) fn contains(area: Rect, (x, y): (u16, u16)) -> bool {
     x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height
+}
+
+/// Make what is under the mouse a little brighter: a mix with the brand's warm
+/// white. One rule for every button, whatever its own colours are.
+pub(super) fn hover(buffer: &mut Buffer, area: Rect) {
+    let mix = |color: Color, base: (u8, u8, u8)| {
+        let (r, g, b) = match color {
+            Color::Rgb(r, g, b) => (r, g, b),
+            _ => base,
+        };
+        let step = |from: u8, to: u8| from + (f32::from(to.saturating_sub(from)) * 0.22) as u8;
+        Color::Rgb(step(r, 0xff), step(g, 0xe9), step(b, 0xc7))
+    };
+    for at in area.intersection(buffer.area).positions() {
+        let cell = &mut buffer[at];
+        // Reversed, the text's colour is the one behind it.
+        if cell.modifier.contains(Modifier::REVERSED) {
+            cell.fg = mix(cell.fg, (0x9a, 0x8e, 0x80));
+        } else {
+            cell.bg = mix(cell.bg, (0x1c, 0x18, 0x15));
+        }
+    }
 }
 
 /// Put `text` on the system clipboard. Returns how, for the notice.

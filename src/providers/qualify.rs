@@ -220,6 +220,7 @@ pub async fn qualify(
         tools: vec![echo_tool()],
         model: model.into(),
         max_tokens: Some(PROBE_MAX_TOKENS),
+        effort: None,
     };
 
     let opening = vec![
@@ -270,6 +271,7 @@ pub async fn qualify(
         tool_call_id: call.id.clone(),
         content: "forge".into(),
         ok: true,
+        images: Vec::new(),
     });
     let mut outcome = Status::Skipped;
     for _ in 0..ATTEMPTS {
