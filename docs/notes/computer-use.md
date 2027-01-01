@@ -112,6 +112,21 @@ Not tried: foreground input (it takes the keyboard from the person), Chrome, Ele
   `screen` reads no website from it.
 - `npx` prefers a package installed in the current project (npm's documentation; not tried here), so forge starts it
   from `~/.forge-agent/browser`. A server in `mcp.json` still starts in the workspace.
+- The driver can draw a pointer: `page.screencast.showActions({ cursor: 'pointer' })`, made for its videos, also works
+  with no video running. There is no flag for it, so forge passes a small script with `--init-page`, which the driver runs
+  for each tab. An error in that script stops the tab from opening. Read in 0.0.88's source.
+  Seen with Chrome on Hyprland (2027-01-01): the pointer came for a click and stayed there; typing only drew the outline.
+  The driver passes a point to its pointer for mouse actions only. So `cursor.cjs` wraps the driver's internal step before an
+  action (`screencast.onBeforeInputAction`, reached with `toImpl`, which works because the script runs in the driver's
+  process) and names the middle of the field, or of what has the focus for a key. It also scrolls to the field first, as a
+  click does. Measured in headless Chrome: fields, lists, keys and a field below the fold are all reached, and an action still
+  takes about 760 ms. Before, all of them left the pointer on the last click. Rejected: an extra `browser_hover` before typing,
+  which doubles the wait and can open menus.
+  These are internals: check them when `DRIVER` changes.
+- The pointer's looks have no option either. `page.screencast.showOverlay(html)` puts HTML into the same closed shadow root,
+  so a `<style>` in it restyles the pointer and replaces its movement (`src/mcp/cursor.cjs`). Measured in headless Chrome
+  over 860 px at 60 frames a second: 380 ms with jumps of up to 91 px before, 634 ms with at most 49 px now. Each action
+  waits 750 ms for it instead of 600. A page whose content policy forbids inline styles keeps the driver's black pointer.
 
 ## Browser: Playwright MCP
 
@@ -135,15 +150,16 @@ Cua Driver, with two test windows: a window or an element token of another proce
 
 ## What forge is missing
 
-1. **Images.** `ModelMessage` holds only text, and `parse_tool_result` in `src/mcp/client.rs` replaces an image with a
+1. **Images** (design: `images.md`). `ModelMessage` holds only text, and `parse_tool_result` in `src/mcp/client.rs` replaces an image with a
    note. Until this changes, every driver is blind except through its tree.
    - Chat Completions rejected images in a `tool` message according to reports on OpenAI's forum; the usual way round is
-     text in the tool result and the image in a `user` message after it. Not checked for Meta or DeepSeek.
+     text in the tool result and the image in a `user` message after it. Meta's docs say the same: `user` role only.
    - A screenshot does not belong in the JSONL log as base64. Store a file, log a reference.
    - Old screenshots must leave the context. Anthropic suggests keeping the last three and removing them in batches,
      because each removal invalidates the prompt cache.
 2. **Permission that means something.** `auto` asks about every MCP tool not marked read-only. That is one question per
-   click, and people stop reading those. Approval has to be per app.
+   click, and people stop reading those. Approval has to be per app. Done for websites: in `auto`, one
+   yes covers a website for the session.
 3. **A way to stop** while the agent holds the mouse.
 
 ## Risks particular to this
@@ -177,3 +193,60 @@ that runs code (the permission layer could not see what it approves).
 - [Claude Code](https://code.claude.com/docs/en/computer-use), [Codex](https://developers.openai.com/codex/app/computer-use),
   [Claude API tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool)
 - [Images in tool messages](https://community.openai.com/t/gpt4-o-support-for-image-urls-as-tool-responses/907546)
+
+## Asking by risk (2027-01-01)
+
+Asking once per website still asked about puzzles, and a yes for a website also covered its "Pay" button. So the built-in
+browser now asks by what a step could cost (`src/mcp/risk.rs`).
+
+| | Who judges | What always asks |
+|---|---|---|
+| **Gemini API** ([computer use](https://ai.google.dev/gemini-api/docs/computer-use)) | a safety system beside the model; each action is allowed, `require_confirmation` or blocked | what that system says; the app has to ask |
+| **Claude in Chrome** ([permissions](https://support.claude.com/en/articles/12902446-claude-in-chrome-permissions-guide)) | in its automatic mode a safety check screens each action | sensitive information, authorizations, permanent deletion; purchases and new accounts are not done at all |
+| **OpenAI** ([Operator system card](https://openai.com/index/operator-system-card)) | the model is trained to confirm | purchases, sending email, deleting; it names prompt injection as an open weakness |
+
+(From search summaries of these pages, not a full read.) They disagree on **who judges**: a second system, or the model itself.
+
+Ours: the model judges each step in a required `risk` argument, and fixed rules in forge judge it too. **Either can raise the
+risk, neither can lower it**, as with `bash`, where two readers judge a command. A page can talk the model into "low", so the
+model alone would be no check at all; the rules alone know some English words and nothing of what a step is for.
+
+- Rejected: a second model per step. It catches more, and costs a request and a wait for each click. It can replace
+  `risk::seen` later.
+- Rejected: the same for drivers from `mcp.json`. Those may be signed in to everything; they keep asking per website.
+- What is given up: a page on the internet can be opened without a question, so a few words of private data could leave in
+  an address or a search field unseen. Keys, card numbers and long texts are caught.
+- Not tested: how well a real model judges. Read `risk` in the session logs.
+
+## Several steps in one call (2027-01-01)
+
+Measured in two sessions that played Loldle with `muse-ember-1.1`: a guess took five calls (type, snapshot, click or Enter,
+snapshot, screenshot). The browser needed about a second for each; the model took 1 to 4 s between calls early on and 10 to
+30 s later, with the prompt grown from 9k to 42k tokens. It never sent two calls in one reply.
+
+`browser_batch` (`src/mcp/batch.rs`) runs a list of steps in order, as the tool of that name in Claude in Chrome does. Each
+step goes through the dispatcher's own check when its turn comes. The first one that fails, or that a person has to
+allow, ends the batch.
+
+- Rejected: one question for the whole batch. The steps act on pages nobody has seen yet.
+- Rejected: only telling the model to send several calls in one reply. Forge runs those too, but after a failure the rest
+  would still run.
+
+## Forgetting old pages (2027-01-01)
+
+A page has to be read once before anyone can say what on it matters, and only the model can say it. In the measured session
+it wrote something down in 6 of 28 replies, so dropping pages silently would lose what it had learned.
+
+1. Old looks (snapshots, screenshots, batches), without the newest 3, reach 15,000 tokens.
+2. The next request still has all of them, plus a late reminder: these go after your reply, write down what you need.
+3. After a reply with text they are dropped (`context.pruned`). After one without text the model is told once more; then
+   they go anyway. The session file keeps everything.
+
+The threshold is high because of the prompt cache. Late requests were 99% cached (41,460 of 41,821 tokens). The one drop in
+that session made the next request cost $0.0027 instead of $0.00025. So this keeps long visits inside the window; it does
+not make short ones cheaper. Replayed on three recorded games, it would have fired in one, at turn 22.
+
+- Rejected: a second model that summarizes each page. It costs a call per page and does not know what the task needs next.
+- Rejected: dropping each page as the next one arrives. That loses the cache on every step.
+- NAIVE: any text in the reply counts as notes; whether they are good is not checked.
+- The general rule for a nearly full window (ARCHITECTURE 12.2) still drops old results without a warning.

@@ -239,7 +239,9 @@ Order of adapters:
 
 1. A scripted fake, for tests (built)
 2. OpenAI-compatible Chat Completions, configured for Meta's Model API (built)
-3. Additional providers as needed
+3. OpenAI's Responses API (built; docs/notes/responses-api.md)
+4. Anthropic's Messages API (next)
+5. Additional providers as needed
 
 The agent runtime should not change when a new provider is added.
 
@@ -369,6 +371,14 @@ The policy engine should evaluate the parsed command, working directory, environ
 
 The first version does not need a perfect command parser, but permission logic must be centralized so it can improve independently.
 
+### Administrator rights and shell mode
+
+Built: the dispatcher refuses `sudo` and its relatives in every mode, `bypass` included, judging by the command's text. The person runs them in shell mode (`!`), which is not a tool and passes no permission check: the policy engine guards against the model, not against the person's own keyboard. See `notes/shell-mode.md`.
+
+### Background commands
+
+Built: with `background: true` a command belongs to a small runner process (`forge --task`) and not to the worker, so it outlives the run. Its output goes to a file under the session's artifacts. It passes the same permission check as any command. Offered only where a screen is open to hear that it ended. See `notes/background-tasks.md`.
+
 ### Without the OS sandbox
 
 Every `bash` command asks in `WORK`, unless the user always allows it. `AUTO` judges a command by its text (`src/security/command.rs` and `destructive.rs`) and runs it without a question unless the text shows one of these:
@@ -472,10 +482,13 @@ A session has an id and a name. The id is the log's file name and never changes.
 
 Built: one detached process per session (`--detach`), `forge ps` reading these files on demand, `forge attach` following the log, and a per-session Unix socket for approvals and cancellation (`forge cancel`). Where it differs from the plan: `attach` polls the log every 100 ms instead of using file notifications, and the socket carries approvals and cancellation only. There is no daemon. Rejected: a supervising daemon (its own lifecycle, shared failure) and tmux as the substrate (external dependency, and the log is needed anyway). Interactive commands used to run in a PTY owned by the session process (tools `pty_start`, `pty_write`, `pty_close`); that was removed, see `notes/pty-pane.md`. Commands now run through `bash` only.
 
+The state of a background task is computed in the same way: its lock is held (running), `end.json` exists (ended), neither (lost). Its end is one `task.end` event, written by the worker and not by the runner, since a log has one writer. An idle session is woken by the screen with a run that has no `user.message`.
+
 ### 12.2 Compaction (planned)
 
 Triggered when the context passes a threshold (75% of the model's window, at most 400k tokens, which is 40% of a 1M window). The log is never rewritten: each step appends an event, and the context builder reads it as an instruction about what to send.
 
+0. **Old looks at web pages**, whatever the window: dropped in one group, a turn after the model was told to write down what it needs (`compaction::Leaving`, `notes/computer-use.md`).
 1. **Prune tool output, no model call.** Older bulky results become stubs naming the artifact. Call names, arguments and recent turns stay.
 2. **Summarize, only if still too large.** A checkpoint event records the goal, the TODO list, modified files, key decisions and unresolved errors.
 
@@ -738,7 +751,7 @@ forge-agent/
 │   ├── plugin_cli.rs, skill_cli.rs, marketplace.rs, plugins.rs   # plugins and skills: install, list, remove
 │   ├── update.rs            # `forge update`
 │   ├── agent/               # events, runtime, context, (compaction)
-│   ├── providers/           # provider, fake, openai_compatible
+│   ├── providers/           # provider, fake, openai_compatible, openai_responses
 │   ├── tools/               # one file per tool; registry, dispatcher, (output_shaper)
 │   ├── security/            # permissions, paths, (sandbox)
 │   ├── session/             # event log, store, state, name, control socket
@@ -814,7 +827,7 @@ Provider switching and persistent memory stay separate modules and block nothing
 
 These do not need to be answered before checkpoint 1, but should be tracked:
 
-1. ~~Default provider and model?~~ Meta, `muse-spark-1.3-contributor` (its content may be used for training).
+1. ~~Default provider and model?~~ Meta, `muse-ember-1.1`, the first model released as tested (docs/notes/releasing-models.md).
 2. ~~SDK or raw HTTP?~~ Raw HTTP (`docs/notes/stack.md`).
 3. What patch format should `edit_file` support first?
 4. How should shell command classification work across Linux and macOS, and is Windows in scope?
