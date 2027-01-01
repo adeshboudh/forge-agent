@@ -1,34 +1,41 @@
-//! `/config`: the settings screen.
+//! `/config`: the settings, in the main pane where the chat is.
 //!
-//! One screen with **sections**, so a setting has a place to go. Today there are
-//! two, Integrations and Display; a new one is a variant in [`Section`], a state
-//! struct held by [`Config`], and an arm in the three `match`es below (title,
-//! keys, lines). Nothing outside this file knows what the sections are: the app
-//! only forwards keys and draws what [`Config::view`] returns.
+//! Tabs, a search line, and one row per setting with its value beside it, after
+//! Claude Code's settings. It was a box over the middle of the chat. A page in
+//! the pane has room to grow, and the side panel stays in sight.
 //!
-//! A section never keeps its own copy of a setting. It reads the real thing
-//! (for Integrations, the profile files in `~/.forge-agent/agents`) when it
-//! opens and after each change, so `/config` and a text editor cannot disagree.
+//! A setting belongs to a **section**, its tab. A new one is an [`Item`] in
+//! [`Config::items`] and an arm in [`Config::toggle`]; nothing outside this file
+//! knows what the sections are. The app forwards keys and clicks and gives a
+//! place to draw in.
+//!
+//! No setting is kept here. The real thing (the profile files in
+//! `~/.forge-agent/agents`, and `settings.json`) is read when drawing, so
+//! `/config` and a text editor cannot disagree.
 //!
 //! Boundary 3 still holds here: turning an integration on lets the model *ask*
 //! to run a program. It does not approve anything.
 //!
-//! NAIVE: one list per section, no search, no scrolling past the screen. Fine
-//! for three rows; a long section would need both.
+//! NAIVE: every setting is on or off. One with several values would need a list
+//! to pick from behind its row.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 use forge::agents::discover;
 use forge::agents::integrations::{self, Row, State};
 use forge::providers::selection::Selection;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::Frame;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use ratatui::widgets::{Clear, Paragraph};
 
+use super::draft::Draft;
+use super::select::contains;
 use super::status::Level;
-
-const AMBER: Color = Color::Rgb(0xf0, 0xa0, 0x4b);
-const DIM: Color = Color::Rgb(0x9a, 0x8e, 0x80);
+use super::watch::{AMBER, DIM, FAINT, ME_BG};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Section {
@@ -48,30 +55,44 @@ impl Section {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum Next {
     Stay,
     Close,
 }
 
+/// One setting as its row shows it.
+struct Item {
+    section: Section,
+    /// Which one of its section: what `toggle` is told.
+    at: usize,
+    name: String,
+    value: &'static str,
+    /// What it does, said under the list while it is picked.
+    about: String,
+}
+
+/// What a click does.
+#[derive(Clone, Copy)]
+enum Target {
+    Tab(usize),
+    Row(usize),
+}
+
 pub struct Config {
     section: usize,
-    integrations: Integrations,
-    display: Display,
-}
-
-/// What the screens show. The setting lives in `settings.json`
-/// (providers/selection.rs), read again on open, never cached here.
-struct Display {
+    /// The row picked, of those shown.
+    sel: usize,
+    /// What is searched for. While there is any, every tab is searched.
+    search: Draft,
+    /// Said after a change, until another row is picked.
+    notice: Option<(String, Level)>,
     settings: Selection,
-    sel: usize,
-    notice: Option<(String, Level)>,
-}
-
-struct Integrations {
+    /// The folder the profile files live in.
     folder: PathBuf,
-    rows: Vec<Row>,
-    sel: usize,
-    notice: Option<(String, Level)>,
+    programs: Vec<Row>,
+    /// Where everything was drawn, for the mouse.
+    places: RefCell<Vec<(Rect, Target)>>,
 }
 
 impl Config {
@@ -79,214 +100,273 @@ impl Config {
     /// files live in. Both are parameters so tests need not touch the machine.
     pub fn open(dirs: &[PathBuf], agents: &Path, forge_dir: &Path) -> Self {
         Self {
-            display: Display {
-                settings: Selection::in_dir(forge_dir),
-                sel: 0,
-                notice: None,
-            },
             section: 0,
-            integrations: Integrations {
-                folder: agents.to_owned(),
-                rows: integrations::rows(discover(dirs), agents),
-                sel: 0,
-                notice: None,
-            },
+            sel: 0,
+            search: Draft::default(),
+            notice: None,
+            settings: Selection::in_dir(forge_dir),
+            folder: agents.to_owned(),
+            programs: integrations::rows(discover(dirs), agents),
+            places: RefCell::default(),
         }
     }
 
-    pub fn on_key(&mut self, key: KeyEvent) -> Next {
-        match key.code {
-            KeyCode::Esc => return Next::Close,
-            KeyCode::Tab => self.section = (self.section + 1) % SECTIONS.len(),
-            KeyCode::BackTab => {
-                self.section = (self.section + SECTIONS.len() - 1) % SECTIONS.len();
+    /// The rows to show: the open tab's, or every tab's that match the search.
+    fn items(&self) -> Vec<Item> {
+        let on = |on: bool| if on { "on" } else { "off" };
+        let mut items: Vec<Item> = self
+            .programs
+            .iter()
+            .enumerate()
+            .map(|(at, row)| Item {
+                section: Section::Integrations,
+                at,
+                name: row.found.harness.name.to_owned(),
+                value: match (row.state, &row.found.path) {
+                    (State::Customised, _) => "customised",
+                    (State::On, _) => "on",
+                    (State::Off, None) => "not found",
+                    (State::Off, Some(_)) => "off",
+                },
+                about: format!(
+                    "Another agent program that forge can hand a job to. On means that the model may ask to \
+                     run it; you still approve every launch. Once started, it {}.{}",
+                    row.found.harness.posture,
+                    match (&row.found.path, row.state) {
+                        (_, State::Customised) => " Its file was edited by hand, so it is left alone.".to_owned(),
+                        (Some(path), _) => format!(" Found at {}", path.display()),
+                        (None, _) => String::new(),
+                    }
+                ),
+            })
+            .collect();
+        let display = [
+            (
+                "Branch and directory",
+                self.settings.show_workspace(),
+                "Show the git branch and the directory in the header.",
+            ),
+            (
+                "Space between messages",
+                self.settings.message_spacing(),
+                "Leave a blank line between messages. For less than a whole line, use your terminal's own \
+                 line height (kitty cell_height, Alacritty offset.y, WezTerm line_height).",
+            ),
+            (
+                "Verbose output",
+                self.settings.verbose(),
+                "Show every step of the agent with all of its command and output. Off shows a few lines of \
+                 each; a click on a step shows the rest.",
+            ),
+        ];
+        items.extend(display.into_iter().enumerate().map(|(at, (name, value, about))| Item {
+            section: Section::Display,
+            at,
+            name: name.to_owned(),
+            value: on(value),
+            about: about.to_owned(),
+        }));
+        let wanted = self.search.expanded().trim().to_lowercase();
+        items.retain(|item| {
+            if wanted.is_empty() {
+                item.section == SECTIONS[self.section]
+            } else {
+                item.name.to_lowercase().contains(&wanted)
             }
-            _ => match SECTIONS[self.section] {
-                Section::Integrations => self.integrations.on_key(key),
-                Section::Display => self.display.on_key(key),
-            },
+        });
+        items
+    }
+
+    fn toggle(&mut self) {
+        let items = self.items();
+        let Some(item) = items.get(self.sel) else {
+            return;
+        };
+        let saved = match item.section {
+            Section::Integrations => integrations::toggle(&mut self.programs[item.at], &self.folder),
+            Section::Display => {
+                let now = item.value != "on";
+                let saved = match item.at {
+                    0 => self.settings.set_show_workspace(now),
+                    1 => self.settings.set_message_spacing(now),
+                    _ => self.settings.set_verbose(now),
+                };
+                saved
+                    .map(|()| format!("{} is {}", item.name, if now { "on" } else { "off" }))
+                    .map_err(|e| e.to_string())
+            }
+        };
+        self.notice = Some(match saved {
+            Ok(text) => (text, Level::Good),
+            Err(text) => (text, Level::Bad),
+        });
+    }
+
+    fn pick(&mut self, down: bool) {
+        let count = self.items().len().max(1);
+        self.sel = (self.sel + if down { 1 } else { count - 1 }) % count;
+        self.notice = None;
+    }
+
+    fn open_tab(&mut self, section: usize) {
+        self.section = section % SECTIONS.len();
+        self.search.clear();
+        self.sel = 0;
+        self.notice = None;
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent) -> Next {
+        let chord = key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            // Inside out, as everywhere: first the search, then the page.
+            KeyCode::Esc if !self.search.is_empty() => {
+                self.search.clear();
+                self.sel = 0;
+            }
+            KeyCode::Esc => return Next::Close,
+            KeyCode::Tab | KeyCode::Right => self.open_tab(self.section + 1),
+            KeyCode::BackTab | KeyCode::Left => self.open_tab(self.section + SECTIONS.len() - 1),
+            KeyCode::Up => self.pick(false),
+            KeyCode::Down => self.pick(true),
+            KeyCode::Char(' ') | KeyCode::Enter => self.toggle(),
+            KeyCode::Char(c) if !chord => {
+                self.search.push(c);
+                self.sel = 0;
+                self.notice = None;
+            }
+            KeyCode::Backspace => {
+                self.search.pop();
+                self.sel = 0;
+                self.notice = None;
+            }
+            _ => {}
         }
         Next::Stay
     }
 
-    /// Title, lines, and which line to keep on screen: what `draw_overlay` takes.
-    pub fn view(&self) -> (String, Vec<Line<'static>>, Option<usize>) {
-        let mut tabs = Vec::new();
+    pub fn on_wheel(&mut self, up: bool) {
+        self.pick(!up);
+    }
+
+    pub fn on_click(&mut self, at: (u16, u16)) {
+        let hit = self.places.borrow().iter().find(|(r, _)| contains(*r, at)).map(|p| p.1);
+        match hit {
+            Some(Target::Tab(section)) => self.open_tab(section),
+            Some(Target::Row(row)) => {
+                self.sel = row;
+                self.toggle();
+            }
+            None => {}
+        }
+    }
+
+    pub fn clickable(&self) -> Vec<Rect> {
+        self.places.borrow().iter().map(|p| p.0).collect()
+    }
+
+    /// `waiting`: the agent has a question open, which this page covers.
+    pub fn draw(&self, frame: &mut Frame, area: Rect, waiting: bool) {
+        let mut places = Vec::new();
+        frame.render_widget(Clear, area);
+        // Blank lines are the first to go on a short screen.
+        let gap = u16::from(area.height >= 14);
+        let [rule, tabs, _, search, _, body, hint] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(gap),
+            Constraint::Length(1),
+            Constraint::Length(gap),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        let dim = Style::new().fg(DIM);
+        let line = "─".repeat(rule.width as usize);
+        frame.render_widget(Paragraph::new(Line::styled(line, Style::new().fg(FAINT))), rule);
+
+        let searching = !self.search.is_empty();
+        let mut x = tabs.x + 1;
         for (i, section) in SECTIONS.iter().enumerate() {
-            let style = if i == self.section {
-                Style::new().fg(AMBER).add_modifier(Modifier::BOLD)
+            let title = format!(" {} ", section.title());
+            let place = Rect { x, width: title.chars().count() as u16, ..tabs }.intersection(tabs);
+            let style = if i == self.section && !searching {
+                Style::new().bg(AMBER).fg(super::status::INK).add_modifier(Modifier::BOLD)
             } else {
-                Style::new().fg(DIM)
+                dim
             };
-            tabs.push(Span::styled(format!(" {} ", section.title()), style));
+            frame.render_widget(Paragraph::new(Span::styled(title, style)), place);
+            x = place.x + place.width + 1;
+            places.push((place, Target::Tab(i)));
         }
-        let mut lines = vec![Line::from(tabs), Line::raw("")];
-        let (body, selected) = match SECTIONS[self.section] {
-            Section::Integrations => self.integrations.lines(),
-            Section::Display => self.display.lines(),
-        };
-        let selected = selected.map(|s| s + lines.len());
-        lines.extend(body);
-        let more = if SECTIONS.len() > 1 {
-            " · Tab section"
+
+        let sign = Span::styled(" ⌕ ", Style::new().fg(AMBER));
+        let typed = if searching {
+            let room = (search.width as usize).saturating_sub(4).max(1);
+            self.search.lines(room, 1, Style::new(), sign).remove(0)
         } else {
-            ""
+            // The cursor stands on the hint's first letter.
+            let cursor = Style::new().add_modifier(Modifier::REVERSED);
+            Line::from(vec![sign, Span::styled("S", cursor), Span::styled("earch settings…", dim)])
         };
-        let keys = match SECTIONS[self.section] {
-            Section::Integrations => "↑↓ pick · Space turn on or off",
-            Section::Display => "↑↓ pick · Space turn on or off",
+        frame.render_widget(Paragraph::new(typed), search);
+
+        let items = self.items();
+        let sel = self.sel.min(items.len().saturating_sub(1));
+        let room = (body.width as usize).saturating_sub(4).max(1);
+        let (about, style) = match (&self.notice, items.get(sel)) {
+            (Some((text, level)), _) => (text.as_str(), Style::new().fg(level.color())),
+            (None, Some(item)) => (item.about.as_str(), dim),
+            (None, None) => ("No setting has that in its name.", dim),
         };
-        (
-            format!(" settings · {keys}{more} · Esc close "),
-            lines,
-            selected,
-        )
-    }
-}
-
-impl Display {
-    fn on_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Up | KeyCode::Down => self.sel = 1 - self.sel,
-            KeyCode::Char(' ') | KeyCode::Enter => self.toggle(),
-            _ => {}
-        }
-    }
-
-    fn toggle(&mut self) {
-        let (what, now, saved) = if self.sel == 0 {
-            let now = !self.settings.show_workspace();
-            (
-                "branch and directory",
-                now,
-                self.settings.set_show_workspace(now),
-            )
-        } else {
-            let now = !self.settings.message_spacing();
-            (
-                "space between messages",
-                now,
-                self.settings.set_message_spacing(now),
-            )
-        };
-        self.notice = Some(match saved {
-            Ok(()) => (
-                format!("{what} {}", if now { "on" } else { "off" }),
-                Level::Good,
-            ),
-            Err(e) => (e.to_string(), Level::Bad),
-        });
-    }
-
-    fn lines(&self) -> (Vec<Line<'static>>, Option<usize>) {
-        let dim = Style::new().fg(DIM);
-        let row = |on: bool, text: &str, picked: bool| {
-            let line = format!(" {} {text}", if on { "[x]" } else { "[ ]" });
+        let about = super::ask::wrap(&crate::render::one_line(about, 600), room);
+        // The list keeps the picked row in sight above what is said about it.
+        let rows = (body.height as usize).saturating_sub(about.len() + 1).clamp(1, items.len().max(1));
+        let skip = (sel + 1).saturating_sub(rows);
+        let names = items.iter().map(|i| i.name.chars().count()).max().unwrap_or(0) + 4;
+        let names = names.max(28).min((body.width as usize * 2 / 3).max(1));
+        let mut lines = Vec::new();
+        for (n, item) in items.iter().enumerate().skip(skip).take(rows) {
+            let picked = n == sel;
+            let name: String = item.name.chars().take(names - 1).collect();
+            let value = match item.value {
+                "on" => Style::new(),
+                _ => dim,
+            };
+            let mut spans = vec![
+                Span::styled(if picked { " ❯ " } else { "   " }, Style::new().fg(AMBER)),
+                Span::raw(format!("{name:<names$}")),
+                Span::styled(item.value, value),
+            ];
+            if searching {
+                spans.push(Span::styled(format!("   {}", item.section.title()), Style::new().fg(FAINT)));
+            }
+            let mut line = Line::from(spans);
             if picked {
-                Line::styled(line, Style::new().add_modifier(Modifier::REVERSED))
-            } else {
-                Line::raw(line)
+                line = line.patch_style(Style::new().bg(ME_BG).add_modifier(Modifier::BOLD));
             }
+            let place = Rect { y: body.y + lines.len() as u16, height: 1, ..body }.intersection(body);
+            if place.height > 0 {
+                if picked {
+                    frame.buffer_mut().set_style(place, Style::new().bg(ME_BG));
+                }
+                places.push((place, Target::Row(n)));
+            }
+            lines.push(line);
+        }
+        if !items.is_empty() {
+            lines.push(Line::raw(""));
+        }
+        lines.extend(about.into_iter().map(|l| Line::styled(format!("   {l}"), style)));
+        frame.render_widget(Paragraph::new(lines), body);
+
+        let hints = if waiting {
+            Line::styled(" The agent is waiting for your answer · Esc goes back to it", Style::new().fg(AMBER))
+        } else {
+            let esc = if searching { "Esc clear search" } else { "Esc go back" };
+            Line::styled(format!(" ↑↓ pick · Space change · Tab switch tabs · {esc}"), dim)
         };
-        let mut lines = vec![
-            Line::styled(" What the screens show. Read again every second.", dim),
-            Line::styled(
-                " Less than a blank line is the terminal's own line-height setting",
-                dim,
-            ),
-            Line::styled(
-                " (kitty cell_height, Alacritty offset.y, WezTerm line_height).",
-                dim,
-            ),
-            Line::raw(""),
-            row(
-                self.settings.show_workspace(),
-                "Show git branch and directory in the header",
-                self.sel == 0,
-            ),
-            row(
-                self.settings.message_spacing(),
-                "Leave a blank line between messages",
-                self.sel == 1,
-            ),
-        ];
-        if let Some((text, level)) = &self.notice {
-            lines.push(Line::raw(""));
-            lines.push(Line::styled(
-                format!(" {}", crate::render::one_line(text, 200)),
-                Style::new().fg(level.color()),
-            ));
-        }
-        (lines, Some(4 + self.sel))
-    }
-}
-
-impl Integrations {
-    fn on_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Up => self.sel = (self.sel + self.rows.len() - 1) % self.rows.len().max(1),
-            KeyCode::Down => self.sel = (self.sel + 1) % self.rows.len().max(1),
-            KeyCode::Char(' ') | KeyCode::Enter => {
-                let Some(row) = self.rows.get_mut(self.sel) else {
-                    return;
-                };
-                self.notice = Some(match integrations::toggle(row, &self.folder) {
-                    Ok(text) => (text, Level::Good),
-                    Err(text) => (text, Level::Bad),
-                });
-            }
-            _ => {}
-        }
-    }
-
-    fn lines(&self) -> (Vec<Line<'static>>, Option<usize>) {
-        let dim = Style::new().fg(DIM);
-        let mut lines = vec![
-            Line::styled(
-                " Other agent programs forge can hand a job to. On means the model may",
-                dim,
-            ),
-            Line::styled(
-                " ask to run one; you still approve every launch. Nothing here is run.",
-                dim,
-            ),
-            Line::raw(""),
-        ];
-        let mut selected = None;
-        for (i, row) in self.rows.iter().enumerate() {
-            let harness = row.found.harness;
-            let (mark, tail) = match (&row.found.path, row.state) {
-                (_, State::Customised) => ("[~]", "customised: edited by hand, left alone".into()),
-                (Some(path), _) => (
-                    "[ ]",
-                    crate::render::one_line(&path.display().to_string(), 120),
-                ),
-                (None, _) => ("[ ]", "not found".to_owned()),
-            };
-            let mark = if row.state == State::On { "[x]" } else { mark };
-            let style = if i == self.sel {
-                selected = Some(lines.len());
-                Style::new().add_modifier(Modifier::REVERSED)
-            } else {
-                Style::new()
-            };
-            lines.push(Line::styled(
-                format!(" {mark} {:<12} {tail}", harness.name),
-                style,
-            ));
-            lines.push(Line::styled(
-                format!("     when run, {}", harness.posture),
-                dim,
-            ));
-        }
-        if let Some((text, level)) = &self.notice {
-            lines.push(Line::raw(""));
-            lines.push(Line::styled(
-                format!(" {}", crate::render::one_line(text, 200)),
-                Style::new().fg(level.color()),
-            ));
-        }
-        (lines, selected)
+        frame.render_widget(Paragraph::new(hints), hint);
+        *self.places.borrow_mut() = places;
     }
 }
 
@@ -326,9 +406,20 @@ mod tests {
     }
 
     fn text(config: &Config) -> String {
-        let (title, lines, _) = config.view();
-        let body: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-        format!("{title}\n{}", body.join("\n"))
+        sized(config, 100, 30)
+    }
+
+    fn sized(config: &Config, width: u16, height: u16) -> String {
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| config.draw(f, f.area(), false)).unwrap();
+        crate::tui::text(terminal.backend().buffer())
+    }
+
+    /// The value shown beside a setting.
+    fn value(config: &Config, name: &str) -> String {
+        let shown = text(config);
+        let line = shown.lines().find(|l| l.contains(name)).unwrap_or_else(|| panic!("{name}: {shown}"));
+        line.split(name).nth(1).unwrap().trim().to_owned()
     }
 
     #[test]
@@ -337,19 +428,18 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let agents = home.path().join("agents");
         let mut config = Config::open(&[bin.path().to_owned()], &agents, home.path());
-        let shown = text(&config);
-        assert!(shown.contains("[ ] Claude Code"), "{shown}");
-        assert!(shown.contains("not found"), "codex is not here: {shown}");
+        assert_eq!(value(&config, "Claude Code"), "off");
+        assert_eq!(value(&config, "Codex"), "not found");
 
         config.on_key(press(KeyCode::Char(' ')));
-        assert!(text(&config).contains("[x] Claude Code"));
+        assert_eq!(value(&config, "Claude Code"), "on");
         assert!(agents.join("claude.md").is_file());
         // A second screen, opened fresh, reads the same truth from disk.
         let again = Config::open(&[bin.path().to_owned()], &agents, home.path());
-        assert!(text(&again).contains("[x] Claude Code"));
+        assert_eq!(value(&again, "Claude Code"), "on");
 
         config.on_key(press(KeyCode::Char(' ')));
-        assert!(text(&config).contains("[ ] Claude Code"));
+        assert_eq!(value(&config, "Claude Code"), "off");
         assert!(!agents.join("claude.md").exists());
     }
 
@@ -396,56 +486,86 @@ mod tests {
         // Tab moves to the next section, and round again at the end.
         assert!(matches!(config.on_key(press(KeyCode::Tab)), Next::Stay));
         assert!(
-            text(&config).contains("Show git branch"),
+            text(&config).contains("Branch and directory"),
             "{}",
             text(&config)
         );
         config.on_key(press(KeyCode::Tab));
-        assert!(text(&config).contains("Other agent programs"));
+        assert!(text(&config).contains("Another agent program"));
         assert!(matches!(config.on_key(press(KeyCode::Esc)), Next::Close));
     }
 
     #[test]
-    fn the_second_display_toggle_is_message_spacing_off_by_default_and_saved_separately() {
+    fn each_display_setting_is_saved_by_itself_and_the_file_is_the_setting() {
         let home = tempfile::tempdir().unwrap();
         let mut config = Config::open(&[], &home.path().join("agents"), home.path());
+        let saved = || {
+            let s = Selection::in_dir(home.path());
+            (s.show_workspace(), s.message_spacing(), s.verbose())
+        };
         config.on_key(press(KeyCode::Tab));
-        config.on_key(press(KeyCode::Down));
-        assert!(
-            text(&config).contains("[ ] Leave a blank line"),
-            "{}",
-            text(&config)
-        );
+        assert_eq!(saved(), (true, false, false));
+        assert_eq!(value(&config, "Branch and directory"), "on");
         config.on_key(press(KeyCode::Char(' ')));
-        assert!(
-            text(&config).contains("[x] Leave a blank line"),
-            "{}",
-            text(&config)
-        );
-        let saved = Selection::in_dir(home.path());
-        assert!(saved.message_spacing());
-        assert!(saved.show_workspace(), "the other toggle is untouched");
+        assert_eq!(value(&config, "Branch and directory"), "off");
+        assert!(text(&config).contains("Branch and directory is off"));
+        config.on_key(press(KeyCode::Down));
+        config.on_key(press(KeyCode::Enter));
+        assert_eq!(value(&config, "Space between messages"), "on");
+        config.on_key(press(KeyCode::Down));
+        config.on_key(press(KeyCode::Enter));
+        assert_eq!(value(&config, "Verbose output"), "on");
+        assert_eq!(saved(), (false, true, true));
     }
 
     #[test]
-    fn the_display_toggle_is_on_by_default_and_the_file_is_the_setting() {
+    fn typing_searches_every_tab_and_esc_goes_back_one_step_at_a_time() {
+        let home = tempfile::tempdir().unwrap();
+        let mut config = Config::open(&[], &home.path().join("agents"), home.path());
+        for c in "VERB".chars() {
+            config.on_key(press(KeyCode::Char(c)));
+        }
+        let shown = text(&config);
+        println!("{shown}");
+        assert!(shown.contains("⌕ VERB") && !shown.contains("Claude Code"), "{shown}");
+        config.on_key(press(KeyCode::Enter));
+        assert!(Selection::in_dir(home.path()).verbose(), "from the other tab");
+        config.on_key(press(KeyCode::Char('x')));
+        assert!(text(&config).contains("No setting has that"));
+        config.on_key(press(KeyCode::Enter));
+        assert_eq!(config.on_key(press(KeyCode::Esc)), Next::Stay);
+        assert!(text(&config).contains("Search settings…") && text(&config).contains("Claude Code"));
+        assert_eq!(config.on_key(press(KeyCode::Esc)), Next::Close);
+    }
+
+    #[test]
+    fn a_click_opens_a_tab_and_changes_a_setting() {
+        let home = tempfile::tempdir().unwrap();
+        let mut config = Config::open(&[], &home.path().join("agents"), home.path());
+        let find = |config: &Config, what: &str| {
+            let shown = text(config);
+            let (y, line) = shown.lines().enumerate().find(|(_, l)| l.contains(what)).unwrap();
+            (line[..line.find(what).unwrap()].chars().count() as u16, y as u16)
+        };
+        config.on_click(find(&config, "Display"));
+        config.on_click(find(&config, "Verbose output"));
+        assert!(Selection::in_dir(home.path()).verbose());
+        config.on_click((50, 29));
+        assert!(Selection::in_dir(home.path()).verbose(), "beside everything");
+    }
+
+    #[test]
+    fn a_small_pane_keeps_the_picked_row_in_sight() {
         let home = tempfile::tempdir().unwrap();
         let mut config = Config::open(&[], &home.path().join("agents"), home.path());
         config.on_key(press(KeyCode::Tab));
-        assert!(
-            text(&config).contains("[x] Show git branch"),
-            "{}",
-            text(&config)
-        );
-        config.on_key(press(KeyCode::Char(' ')));
-        let shown = text(&config);
-        assert!(
-            shown.contains("[ ] Show git branch") && shown.contains("branch and directory off"),
-            "{shown}"
-        );
-        // Another handle on the same folder reads the same truth.
-        assert!(!Selection::in_dir(home.path()).show_workspace());
-        config.on_key(press(KeyCode::Enter));
-        assert!(Selection::in_dir(home.path()).show_workspace());
+        config.on_key(press(KeyCode::Up));
+        for (width, height) in [(40, 12), (60, 9), (30, 10)] {
+            let shown = sized(&config, width, height);
+            assert!(shown.contains("❯ Verbose"), "{width}x{height}\n{shown}");
+        }
+        for (width, height) in [(1, 1), (4, 3), (200, 2)] {
+            sized(&config, width, height);
+        }
     }
 }

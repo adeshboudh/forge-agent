@@ -338,7 +338,7 @@ fn clean(text: &str, max: usize) -> String {
 }
 
 /// Greedy word wrap by characters. A word longer than the line is cut.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut line = String::new();
     for word in text.split_whitespace() {

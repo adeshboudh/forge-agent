@@ -40,6 +40,7 @@ fn messages_and_results_are_persisted() {
         duration_ms: 3,
         truncated: false,
         site: None,
+        pictures: vec![],
     };
     assert!(result.is_durable());
 }
@@ -56,6 +57,7 @@ fn streamed_turn_collapses_to_durable_events() {
                 model: "fake-1".into(),
                 context_window: None,
                 mode: None,
+                effort: None,
             },
         ),
         ev(1, EventPayload::AssistantDelta { text: "he".into() }),
@@ -99,6 +101,7 @@ fn wire_format_is_stable() {
                 duration_ms: 7,
                 truncated: false,
                 site: None,
+                pictures: vec![],
             },
             json!({"type": "tool.result", "id": "t1", "ok": false, "error": "nope",
                    "durationMs": 7, "truncated": false}),
@@ -168,6 +171,7 @@ fn a_tool_result_carries_the_edit_site_and_older_logs_without_one_still_load() {
             before: vec!["fn f(".into()],
             after: vec![],
         }),
+        pictures: vec![],
     };
     let json = serde_json::to_string(&with).unwrap();
     assert!(

@@ -20,6 +20,7 @@ pub enum Cmd {
     Config,
     Connect,
     Model,
+    Thinking,
     New,
     Plugins,
     Questions,
@@ -28,6 +29,7 @@ pub enum Cmd {
     Skill,
     Skills,
     Subagents,
+    Tasks,
     Undo,
     Diff,
     Cancel,
@@ -156,6 +158,20 @@ pub const ALL: &[Command] = &[
         help: "the sub-agents this session started",
         cmd: Cmd::Subagents,
         in_session: true,
+    },
+    Command {
+        name: "tasks",
+        aliases: &["background", "bashes"],
+        help: "commands in the background: read a log, end one",
+        cmd: Cmd::Tasks,
+        in_session: false,
+    },
+    Command {
+        name: "thinking",
+        aliases: &["effort", "variants"],
+        help: "how hard the model thinks before it answers",
+        cmd: Cmd::Thinking,
+        in_session: false,
     },
     Command {
         name: "undo",
@@ -308,6 +324,8 @@ mod tests {
                 "skill",
                 "skills",
                 "subagents",
+                "tasks",
+                "thinking",
                 "undo"
             ]
         );
@@ -345,7 +363,9 @@ mod tests {
                 "plugins",
                 "sessions",
                 "skill",
-                "skills"
+                "skills",
+                "tasks",
+                "thinking"
             ]
         );
     }

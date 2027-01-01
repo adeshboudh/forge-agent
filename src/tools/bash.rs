@@ -10,7 +10,7 @@
 //! runs, and if forge itself is killed the command is left running.
 
 use std::collections::VecDeque;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -26,6 +26,8 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
+
+use crate::tasks::{State, Tasks, moved};
 
 use super::tool::{ToolContext, ToolOutcome, ToolRisk, TypedTool};
 
@@ -53,6 +55,193 @@ pub struct BashArgs {
 
 pub struct Bash;
 
+/// `bash` where a command may also go to the background: only for the agent a
+/// person is talking to, since somebody has to hear that it ended. A type of its
+/// own, so that the others never see an option they may not use.
+pub struct BashOrTask(pub Tasks);
+
+#[derive(Deserialize, JsonSchema)]
+pub struct BashOrTaskArgs {
+    /// Command line, run by `bash -c` in the workspace root.
+    command: String,
+    /// Seconds before the command is killed. Defaults to 120, at most 600. Not
+    /// together with `background`.
+    #[schemars(range(min = 1, max = 600))]
+    timeout_seconds: Option<u64>,
+    /// True: start it, return at once and let it run, with no time limit. For a
+    /// server, or for tests and builds that take minutes while you have other
+    /// work. All output goes to a file you can read at any time. You are told
+    /// when it ends, so never wait for it with `sleep`. If you have nothing else
+    /// to do, say what you wait for and end your answer: you are called again.
+    #[serde(default)]
+    background: Option<bool>,
+    /// Leave this out, unless a result said the command was confined and the
+    /// task cannot be done inside those limits. Then: one sentence for the
+    /// user on why this command needs to run outside them. They are asked.
+    unconfined_because: Option<String>,
+}
+
+impl TypedTool for BashOrTask {
+    type Args = BashOrTaskArgs;
+
+    fn name(&self) -> &'static str {
+        "bash"
+    }
+
+    fn description(&self) -> &'static str {
+        TypedTool::description(&Bash)
+    }
+
+    fn risk(&self) -> ToolRisk {
+        TypedTool::risk(&Bash)
+    }
+
+    fn validate(&self, args: &BashOrTaskArgs) -> Result<(), String> {
+        if args.background == Some(true) && args.timeout_seconds.is_some() {
+            return Err("timeout_seconds: a background command has no time limit, so leave it out".into());
+        }
+        check(&args.command, args.timeout_seconds, args.unconfined_because.as_deref())
+    }
+
+    fn command(args: &BashOrTaskArgs) -> Option<&str> {
+        Some(&args.command)
+    }
+
+    fn unconfined(args: &BashOrTaskArgs) -> Option<&str> {
+        args.unconfined_because.as_deref()
+    }
+
+    async fn run(&self, args: BashOrTaskArgs, ctx: ToolContext) -> ToolOutcome {
+        let BashOrTaskArgs { command, timeout_seconds, background, unconfined_because } = args;
+        if background != Some(true) {
+            let args = BashArgs { command, timeout_seconds, unconfined_because };
+            // Forge was updated while it ran: then without a runner, and so
+            // without the way to the background.
+            if !self.0.can_start() {
+                return TypedTool::run(&Bash, args, ctx).await;
+            }
+            return wait_for(&self.0, args, ctx).await.unwrap_or_else(ToolOutcome::fail);
+        }
+        let (program, line) = invocation(&command, unconfined_because.is_some(), &ctx);
+        let line = match as_text(line) {
+            Ok(line) => line,
+            Err(why) => return ToolOutcome::fail(why),
+        };
+        match self.0.start(&command, &program, line, &ctx.workspace_root).await {
+            Ok(task) => ToolOutcome::success(format!(
+                "Started in the background as {}. Its output goes to {}. You are told when it ends.",
+                task.id,
+                task.log().display()
+            )),
+            Err(why) => ToolOutcome::fail(why),
+        }
+    }
+}
+
+/// `task.json` is JSON, which cannot hold every path a system allows.
+fn as_text(line: Vec<OsString>) -> Result<Vec<String>, String> {
+    let line: Option<Vec<String>> = line.into_iter().map(|a| a.into_string().ok()).collect();
+    line.ok_or_else(|| "Cannot run this: a path is not valid text".into())
+}
+
+/// Between looks at the files of a command that a call waits for.
+const LOOK: Duration = Duration::from_millis(10);
+
+/// What `Bash` does, with the command in a runner from the start: a process
+/// cannot be given to another parent later, when the person presses Ctrl+B.
+async fn wait_for(tasks: &Tasks, args: BashArgs, ctx: ToolContext) -> Result<ToolOutcome, String> {
+    let leave = args.unconfined_because.is_some();
+    let (program, line) = invocation(&args.command, leave, &ctx);
+    let seconds = args.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT);
+    let (mut task, _line) = tasks
+        .start_attached(&args.command, &program, as_text(line)?, &ctx.workspace_root, &ctx.call_id)
+        .await?;
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let mut stopped = None;
+    while task.is_running() {
+        // `_line` is dropped on return; the runner then sees that it was moved.
+        if !task.is_attached() {
+            return Ok(ToolOutcome::success(format!(
+                "{}. It goes on without a time limit. You are told when it ends, so do not wait for it.",
+                moved(&task)
+            )));
+        }
+        stopped = if ctx.cancel.is_cancelled() {
+            Some(Stopped::Cancelled)
+        } else if Instant::now() >= deadline {
+            Some(Stopped::TimedOut)
+        } else {
+            None
+        };
+        if stopped.is_some() {
+            task = tasks.kill(&task.id).await?;
+            break;
+        }
+        tokio::time::sleep(LOOK).await;
+        task = tasks.find(&task.id).ok_or("the files of the command are gone")?;
+    }
+    let (code, by_person, error) = match &task.state {
+        State::Ended(end) => (end.exit_code, end.stopped, end.error.clone()),
+        _ => (None, false, None),
+    };
+    if let Some(why) = error {
+        return Err(format!("Cannot run the command: {why}"));
+    }
+    let target = ctx.artifacts_dir.clone().map(|dir| (dir, ctx.call_id.clone()));
+    let mut capture = Capture::new(target);
+    for name in ["output.1.log", "output.log"] {
+        let Ok(mut file) = File::open(task.dir.join(name)) else { continue };
+        let mut buffer = [0; 8192];
+        while let Ok(n @ 1..) = file.read(&mut buffer) {
+            capture.push(&buffer[..n]);
+        }
+    }
+    // The result has it all, and a long output has a file of its own.
+    let _ = std::fs::remove_dir_all(&task.dir);
+    let ending = match (&stopped, by_person, code) {
+        (Some(why), ..) => why.words(seconds),
+        (None, true, _) => "stopped by the user".into(),
+        (None, false, Some(code)) => format!("exit code {code}"),
+        (None, false, None) => "killed by a signal".into(),
+    };
+    let ok = stopped.is_none() && !by_person && code == Some(0);
+    let confine = ctx.confine.as_ref().filter(|_| !leave);
+    Ok(outcome(&ending, ok, code, capture, confine.map(|c| c.note())))
+}
+
+fn check(command: &str, timeout: Option<u64>, unconfined: Option<&str>) -> Result<(), String> {
+    if command.trim().is_empty() {
+        return Err("command: must not be empty".into());
+    }
+    if unconfined.is_some_and(|why| why.trim().is_empty()) {
+        return Err("unconfined_because: say why, or leave it out".into());
+    }
+    match timeout {
+        Some(0) => Err("timeout_seconds: must be at least 1".into()),
+        Some(t) if t > MAX_TIMEOUT => Err(format!("timeout_seconds: must be at most {MAX_TIMEOUT}")),
+        _ => Ok(()),
+    }
+}
+
+/// The program and its arguments that run `command`, inside the person's limits
+/// unless it may leave them.
+fn invocation(command: &str, leave: bool, ctx: &ToolContext) -> (PathBuf, Vec<OsString>) {
+    let shell = platform::shell();
+    let mut args = Vec::new();
+    // Leaving is safe to honour here: this runs only after the dispatcher has
+    // turned the request into a question and a person has said yes.
+    let program = match ctx.confine.as_ref().filter(|_| !leave) {
+        Some(confine) => {
+            args.extend(confine.args(&ctx.workspace_root).into_iter().map(OsString::from));
+            args.push(shell.program().into());
+            PathBuf::from(confine.program())
+        }
+        None => shell.program().into(),
+    };
+    args.extend(shell.args(command));
+    (program, args)
+}
+
 impl TypedTool for Bash {
     type Args = BashArgs;
 
@@ -63,7 +252,9 @@ impl TypedTool for Bash {
     fn description(&self) -> &'static str {
         const BASE: &str = "Run a shell command in the workspace. No stdin, no state between calls, \
              and background processes are killed when the command ends. Long output \
-             is cut in the middle and saved to a file you can read or grep.";
+             is cut in the middle and saved to a file you can read or grep. What needs \
+             administrator rights (sudo) or a terminal (ssh, a login) is for the user \
+             to run: ask them to type `!` and the command in forge.";
         // Say which shell this is when it is not bash, so the command written
         // is one it understands (PowerShell has no `&&`-style idioms of bash).
         static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -79,23 +270,7 @@ impl TypedTool for Bash {
     }
 
     fn validate(&self, args: &BashArgs) -> Result<(), String> {
-        if args.command.trim().is_empty() {
-            return Err("command: must not be empty".into());
-        }
-        if args
-            .unconfined_because
-            .as_deref()
-            .is_some_and(|why| why.trim().is_empty())
-        {
-            return Err("unconfined_because: say why, or leave it out".into());
-        }
-        match args.timeout_seconds {
-            Some(0) => Err("timeout_seconds: must be at least 1".into()),
-            Some(t) if t > MAX_TIMEOUT => {
-                Err(format!("timeout_seconds: must be at most {MAX_TIMEOUT}"))
-            }
-            _ => Ok(()),
-        }
+        check(&args.command, args.timeout_seconds, args.unconfined_because.as_deref())
     }
 
     fn command(args: &BashArgs) -> Option<&str> {
@@ -167,7 +342,7 @@ impl Capture {
         if self.total + chunk.len() > 2 * HALF
             && let Some((dir, id)) = self.target.take()
         {
-            match create_artifact(&dir, &id) {
+            match create_artifact(&dir, &id, "log") {
                 Ok((mut file, path)) => {
                     let (a, b) = self.tail.as_slices();
                     if [&self.head, a, b].iter().all(|p| file.write_all(p).is_ok()) {
@@ -222,7 +397,11 @@ impl Capture {
 
 /// An owner-only file that did not exist before. The call id comes from the
 /// provider, so only harmless characters of it become part of the name.
-fn create_artifact(dir: &Path, call_id: &str) -> std::io::Result<(File, PathBuf)> {
+pub(crate) fn create_artifact(
+    dir: &Path,
+    call_id: &str,
+    extension: &str,
+) -> std::io::Result<(File, PathBuf)> {
     create_private_dir(dir)?;
     let mut name: String = call_id
         .chars()
@@ -235,8 +414,8 @@ fn create_artifact(dir: &Path, call_id: &str) -> std::io::Result<(File, PathBuf)
     // Some providers reuse ids between turns.
     for attempt in 1..1000 {
         let path = match attempt {
-            1 => dir.join(format!("{name}.log")),
-            n => dir.join(format!("{name}-{n}.log")),
+            1 => dir.join(format!("{name}.{extension}")),
+            n => dir.join(format!("{name}-{n}.{extension}")),
         };
         let opened = private_file(OpenOptions::new().write(true).create_new(true)).open(&path);
         match opened {
@@ -250,6 +429,15 @@ fn create_artifact(dir: &Path, call_id: &str) -> std::io::Result<(File, PathBuf)
 pub(crate) enum Stopped {
     TimedOut,
     Cancelled,
+}
+
+impl Stopped {
+    fn words(&self, seconds: u64) -> String {
+        match self {
+            Self::TimedOut => format!("timed out after {seconds}s and was killed"),
+            Self::Cancelled => "cancelled and killed".into(),
+        }
+    }
 }
 
 pub(crate) struct Finished {
@@ -266,26 +454,11 @@ pub(crate) fn clean_env(command: &mut Command) {
 }
 
 async fn run(args: BashArgs, ctx: ToolContext) -> std::io::Result<ToolOutcome> {
-    let shell = platform::shell();
-    // Leaving is safe to honour here: this runs only after the dispatcher has
-    // turned the request into a question and a person has said yes.
-    let confine = ctx
-        .confine
-        .as_ref()
-        .filter(|_| args.unconfined_because.is_none());
-    let mut command = match confine {
-        Some(confine) => {
-            let mut command = Command::new(confine.program());
-            command
-                .args(confine.args(&ctx.workspace_root))
-                .arg(shell.program());
-            command
-        }
-        None => Command::new(shell.program()),
-    };
-    command
-        .args(shell.args(&args.command))
-        .current_dir(&ctx.workspace_root);
+    let leave = args.unconfined_because.is_some();
+    let confine = ctx.confine.as_ref().filter(|_| !leave);
+    let (program, line) = invocation(&args.command, leave, &ctx);
+    let mut command = Command::new(program);
+    command.args(line).current_dir(&ctx.workspace_root);
     clean_env(&mut command);
     let seconds = args.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT);
     let target = ctx
@@ -306,33 +479,37 @@ async fn run(args: BashArgs, ctx: ToolContext) -> std::io::Result<ToolOutcome> {
     .await?;
 
     let ending = match (&stopped, status.code()) {
-        (Some(Stopped::TimedOut), _) => format!("timed out after {seconds}s and was killed"),
-        (Some(Stopped::Cancelled), _) => "cancelled and killed".into(),
+        (Some(why), _) => why.words(seconds),
         (None, Some(code)) => format!("exit code {code}"),
         (None, None) => "killed by a signal".into(),
     };
     let ok = stopped.is_none() && status.success();
+    Ok(outcome(&ending, ok, status.code(), capture, confine.map(|c| c.note())))
+}
+
+/// `note`: what to say of the limits if the command failed inside them.
+fn outcome(ending: &str, ok: bool, code: Option<i32>, capture: Capture, note: Option<String>) -> ToolOutcome {
     let path = capture.file.as_ref().map(|(_, p)| p.clone());
     let total = capture.total;
     let mut text = format!("{ending}\n{}", capture.render());
-    if let Some(confine) = confine
+    if let Some(note) = note
         && !ok
     {
-        text = format!("{text}\n\n{}", confine.note());
+        text = format!("{text}\n\n{note}");
     }
     let outcome = if ok {
         ToolOutcome::success(text)
     } else {
         ToolOutcome::fail(text)
     };
-    Ok(ToolOutcome {
+    ToolOutcome {
         metadata: Some(json!({
-            "exitCode": status.code(),
+            "exitCode": code,
             "totalBytes": total,
             "artifact": path,
         })),
         ..outcome
-    })
+    }
 }
 
 /// Run `command` to its end, its timeout or a cancellation, and leave nothing

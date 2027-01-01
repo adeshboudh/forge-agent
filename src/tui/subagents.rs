@@ -93,21 +93,27 @@ impl Subs {
                 kid.watch = Watch::new(&self.sessions, &kid.info.session).ok();
             }
             if let Some(watch) = &mut kid.watch {
+                watch.shape = parent.shape;
+                watch.keys = parent.keys.clone();
                 let _ = watch.poll();
                 watch.state = session_state(&self.sessions, &kid.info.session).ok();
             }
         }
     }
 
+    /// The selected worker's chat.
+    pub fn chat(&self) -> Option<&Watch> {
+        self.kids.get(self.sel)?.watch.as_ref()
+    }
+
+    pub fn chat_mut(&mut self) -> Option<&mut Watch> {
+        self.kids.get_mut(self.sel)?.watch.as_mut()
+    }
+
     /// Where the selected worker's transcript was drawn: the only place text
     /// can be selected with the mouse here.
     pub fn transcript(&self) -> Option<Rect> {
-        self.kids
-            .get(self.sel)?
-            .watch
-            .as_ref()?
-            .transcript
-            .get()
+        self.chat()?.transcript.get()
     }
 
     /// Say something at the right of the header (a copy was made).
@@ -116,6 +122,15 @@ impl Subs {
     }
 
     /// A click: on a back button, leave; on a number or an arrow, switch.
+    /// Everything `on_click` does something to.
+    pub(super) fn clickable(&self) -> Vec<Rect> {
+        let [left, right] = self.arrows.get();
+        let buttons = [self.back.get(), self.leave.get(), left, right];
+        let tabs = self.tabs.borrow();
+        let fixed = buttons.into_iter().flatten().chain(tabs.iter().map(|t| t.1));
+        fixed.chain(self.chat().into_iter().flat_map(Watch::in_chat)).collect()
+    }
+
     pub fn on_click(&mut self, column: u16, row: u16) -> Next {
         let inside = |r: Rect| {
             column >= r.x && column < r.x + r.width && row >= r.y && row < r.y + r.height
@@ -494,6 +509,7 @@ mod tests {
             model: "m".into(),
             context_window: None,
             mode: Some("work".into()),
+            effort: None,
         }
     }
 
@@ -527,6 +543,7 @@ mod tests {
                     duration_ms: 5,
                     truncated: false,
                     site: None,
+                    pictures: vec![],
                 },
                 call("c2"),
                 began("c2", 2, "reviewer", "review the diff"),

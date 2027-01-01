@@ -20,6 +20,7 @@ fn start(input: &str) -> EventPayload {
         model: "fake-1".into(),
         context_window: None,
         mode: None,
+        effort: None,
     }
 }
 

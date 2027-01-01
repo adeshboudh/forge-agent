@@ -6,7 +6,9 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -23,6 +25,65 @@ pub struct ModelToolCall {
     /// that is not valid JSON, the adapter passes it as a JSON string, so it
     /// fails validation and the model is told.
     pub args: Value,
+}
+
+/// The picture formats forge passes on, by the names they have in a log and on
+/// the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImageKind {
+    #[serde(rename = "image/png")]
+    Png,
+    #[serde(rename = "image/jpeg")]
+    Jpeg,
+    #[serde(rename = "image/webp")]
+    Webp,
+}
+
+impl ImageKind {
+    /// From the first bytes, which every format has its own of.
+    pub fn of(data: &[u8]) -> Option<Self> {
+        if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+            Some(Self::Png)
+        } else if data.starts_with(b"\xff\xd8\xff") {
+            Some(Self::Jpeg)
+        } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+            Some(Self::Webp)
+        } else {
+            None
+        }
+    }
+
+    pub fn mime(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Webp => "image/webp",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Webp => "webp",
+        }
+    }
+}
+
+/// A picture for the model to look at. It holds the bytes, so an adapter never
+/// reads a session's files. `Arc`: a retry clones the whole request, and that
+/// must not copy every picture in it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Image {
+    pub kind: ImageKind,
+    pub data: Arc<[u8]>,
+}
+
+/// By hand: the derived one would print every byte into a log or a failed test.
+impl fmt::Debug for Image {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Image({}, {} bytes)", self.kind.mime(), self.data.len())
+    }
 }
 
 /// The normalized conversation.
@@ -49,6 +110,10 @@ pub enum ModelMessage {
         content: String,
         /// Adapters with no error channel prefix the text instead.
         ok: bool,
+        /// What the tool returned to look at. Each adapter puts it where its
+        /// API allows. Empty for a model that takes no pictures: the caller
+        /// checks (`PriceBook::sees_images`), the adapter does not.
+        images: Vec<Image>,
     },
 }
 
@@ -58,6 +123,9 @@ pub struct ModelRequest {
     pub tools: Vec<ToolSchema>,
     pub model: String,
     pub max_tokens: Option<u32>,
+    /// How hard to think, in the provider's own word ("low", "xhigh"). `None`
+    /// leaves it to the model.
+    pub effort: Option<String>,
 }
 
 /// Why one API response ended. Not the run's `StopReason`: "the model wants
@@ -132,6 +200,10 @@ pub trait LlmProvider: Send + Sync {
     /// to make. Only the `Switchboard` answers: `/connect` picks the model
     /// together with the provider, after the run was configured.
     fn model(&self) -> Option<String> {
+        None
+    }
+    /// How hard that model is to think, chosen in the same place.
+    fn effort(&self) -> Option<String> {
         None
     }
     /// Must return `ProviderError::Cancelled` promptly once `cancel` fires.

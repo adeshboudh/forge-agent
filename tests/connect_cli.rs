@@ -79,19 +79,19 @@ async fn connecting_hides_the_key_stores_it_privately_and_keeps_it_out_of_the_lo
         &["--plain"],
     );
     tty.wait_for("> ").await;
-    tty.line("/connect openai");
+    tty.line("/connect deepseek");
     tty.wait_for("hidden").await;
     // Sent at once, as a paste would be.
     tty.line(KEY);
     tty.wait_for("model (number").await;
     // The list is sorted, so gpt-test is second.
     tty.line("2");
-    tty.wait_for("connected OpenAI").await;
+    tty.wait_for("connected DeepSeek").await;
 
     // The control: this terminal does echo what it is typed, so the absence
     // below means something. The command line was typed in the open.
     let screen = tty.screen();
-    assert!(screen.contains("/connect openai"), "{screen}");
+    assert!(screen.contains("/connect deepseek"), "{screen}");
     assert!(
         !screen.contains(KEY),
         "the key was echoed to the screen:\n{screen}"
@@ -100,15 +100,15 @@ async fn connecting_hides_the_key_stores_it_privately_and_keeps_it_out_of_the_lo
     // Stored, and readable by this user only.
     let dir = home.path().join(".forge-agent");
     assert_eq!(mode(&dir.join("credentials.json")), 0o600);
-    let stored = Credentials::in_dir(&dir).get("openai").unwrap().unwrap();
+    let stored = Credentials::in_dir(&dir).get("deepseek").unwrap().unwrap();
     assert_eq!(stored.expose(), KEY);
     let chosen = Selection::in_dir(&dir).selected().unwrap().unwrap();
     assert_eq!(
         (chosen.provider.as_str(), chosen.model.as_str()),
-        ("openai", "gpt-test")
+        ("deepseek", "gpt-test")
     );
     assert_eq!(
-        Selection::in_dir(&dir).verified("openai").unwrap(),
+        Selection::in_dir(&dir).verified("deepseek").unwrap(),
         ["gpt-test"]
     );
 
@@ -147,7 +147,7 @@ async fn a_model_that_fails_the_probe_leaves_nothing_behind() {
         &["--plain"],
     );
     tty.wait_for("> ").await;
-    tty.line("/connect openai");
+    tty.line("/connect deepseek");
     tty.wait_for("hidden").await;
     tty.line(KEY);
     tty.wait_for("model (number").await;
@@ -169,9 +169,9 @@ async fn a_model_that_fails_the_probe_leaves_nothing_behind() {
 async fn a_new_session_uses_the_provider_key_and_model_that_were_chosen() {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join(".forge-agent");
-    Credentials::in_dir(&dir).set("openai", KEY).unwrap();
+    Credentials::in_dir(&dir).set("deepseek", KEY).unwrap();
     Selection::in_dir(&dir)
-        .select("openai", "gpt-test")
+        .select("deepseek", "gpt-test")
         .unwrap();
 
     let mock = support::serve(vec![answers("hello from the chosen model")]).await;
@@ -188,16 +188,16 @@ async fn a_new_session_uses_the_provider_key_and_model_that_were_chosen() {
             .contains(&format!("authorization: bearer {KEY}"))
     );
     // And the log says which provider answered.
-    assert!(everything_under(&dir.join("sessions")).contains("\"provider\":\"openai\""));
+    assert!(everything_under(&dir.join("sessions")).contains("\"provider\":\"deepseek\""));
 }
 
 #[tokio::test]
 async fn logout_removes_the_key_and_the_next_session_has_none() {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join(".forge-agent");
-    Credentials::in_dir(&dir).set("openai", KEY).unwrap();
+    Credentials::in_dir(&dir).set("deepseek", KEY).unwrap();
     Selection::in_dir(&dir)
-        .select("openai", "gpt-test")
+        .select("deepseek", "gpt-test")
         .unwrap();
 
     let mock = support::serve(vec![]).await;
@@ -205,18 +205,18 @@ async fn logout_removes_the_key_and_the_next_session_has_none() {
         home.path(),
         &[
             ("FORGE_BASE_URL", &mock.url),
-            ("OPENAI_API_KEY", "from-env"),
+            ("DEEPSEEK_API_KEY", "from-env"),
         ],
         &["--plain"],
     );
     tty.wait_for("> ").await;
     tty.line("/logout");
-    tty.wait_for("removed the stored key for openai").await;
+    tty.wait_for("removed the stored key for deepseek").await;
     // The environment still provides one, and the user is told.
-    tty.wait_for("OPENAI_API_KEY is still set").await;
+    tty.wait_for("DEEPSEEK_API_KEY is still set").await;
     tty.line("/exit");
     assert_eq!(tty.exit_code().await, 0);
-    assert_eq!(Credentials::in_dir(&dir).get("openai").unwrap(), None);
+    assert_eq!(Credentials::in_dir(&dir).get("deepseek").unwrap(), None);
     assert_eq!(Selection::in_dir(&dir).selected().unwrap(), None);
 }
 
@@ -242,13 +242,13 @@ async fn a_first_run_with_no_key_opens_the_chat_and_connect_makes_it_usable_at_o
         .await;
     assert_eq!(mock.seen.lock().unwrap().len(), 0);
 
-    tty.line("/connect openai");
+    tty.line("/connect deepseek");
     tty.wait_for("hidden").await;
     tty.line(KEY);
     tty.wait_for("model (number").await;
     tty.line("2");
     // Same chat, no restart.
-    tty.wait_for("now using openai / gpt-test").await;
+    tty.wait_for("now using deepseek / gpt-test").await;
     tty.wait_for("> ").await;
     tty.line("say hi");
     tty.wait_for("hello after connecting").await;
@@ -264,7 +264,7 @@ async fn a_first_run_with_no_key_opens_the_chat_and_connect_makes_it_usable_at_o
     assert_eq!(tty.exit_code().await, 0);
     // The log says what answered, not what was configured when forge started.
     let sessions = everything_under(&dir.join("sessions"));
-    assert!(sessions.contains("\"provider\":\"openai\""), "{sessions}");
+    assert!(sessions.contains("\"provider\":\"deepseek\""), "{sessions}");
     assert!(sessions.contains("\"model\":\"gpt-test\""), "{sessions}");
 }
 
@@ -272,9 +272,9 @@ async fn a_first_run_with_no_key_opens_the_chat_and_connect_makes_it_usable_at_o
 async fn logging_out_of_the_provider_in_use_disconnects_it_at_once() {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join(".forge-agent");
-    Credentials::in_dir(&dir).set("openai", KEY).unwrap();
+    Credentials::in_dir(&dir).set("deepseek", KEY).unwrap();
     Selection::in_dir(&dir)
-        .select("openai", "gpt-test")
+        .select("deepseek", "gpt-test")
         .unwrap();
     let mock = support::serve(vec![answers("first reply")]).await;
     let mut tty = Tty::forge(home.path(), &[("FORGE_BASE_URL", &mock.url)], &["--plain"],);

@@ -84,6 +84,10 @@ fn transcript(events: &[Event]) -> String {
                 cut(&restored.join(", ")),
                 cut(&removed.join(", "))
             )),
+            EventPayload::TaskEnd { task, command, outcome, tail, .. } => out.push_str(&format!(
+                "[Background task {task} ended]: `{command}`: {outcome}\n{}\n",
+                cut(tail)
+            )),
             EventPayload::HookRun {
                 call_id: None,
                 told: true,
@@ -225,6 +229,7 @@ pub async fn write_checkpoint(
         tools: Vec::new(),
         model: model.into(),
         max_tokens: None,
+        effort: None,
     };
     let response = provider.generate(request, cancel).await?;
 

@@ -14,6 +14,7 @@ fn request() -> ModelRequest {
         tools: vec![],
         model: "fake-1".into(),
         max_tokens: None,
+        effort: None,
     }
 }
 

@@ -1,18 +1,24 @@
 //! Providers forge knows how to reach: data, not code.
 //!
-//! Every entry here speaks the OpenAI-style Chat Completions protocol, which
-//! the one existing adapter handles, so adding a provider adds a line and
-//! changes no behaviour. Providers with their own protocol (Anthropic's and
+//! Every entry speaks one of the protocols that we have an adapter for, so adding
+//! a provider adds a line and changes no behaviour. Providers with their own protocol (Anthropic's and
 //! Gemini's native APIs) need an adapter first; they are not listed.
 //!
-//! NAIVE and deliberately thin. There is no model list: ids and context sizes
-//! change faster than this file, and a wrong entry would pass for knowledge.
-//! What a model can do is learned by `qualify`, and the models that passed are
-//! remembered per machine (the login step), not shipped here.
+//! Being here means that forge can talk to it, not that a person is offered it:
+//! `released` decides that, by the models we tested ourselves.
 //!
 //! The base URLs are from each provider's documentation as recalled, and are
 //! not yet exercised against a live server. A wrong one shows up as a failed
 //! probe at login, which is the point of probing.
+
+/// What its server understands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    /// OpenAI's older format, which most others copied.
+    Chat,
+    /// OpenAI's own newer one.
+    Responses,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderInfo {
@@ -20,6 +26,7 @@ pub struct ProviderInfo {
     pub id: &'static str,
     pub name: &'static str,
     pub base_url: &'static str,
+    pub protocol: Protocol,
     /// The environment variable that overrides a stored key. `None` for a
     /// server that needs no key (a local Ollama).
     pub key_env: Option<&'static str>,
@@ -34,8 +41,9 @@ pub const CATALOG: &[ProviderInfo] = &[
         id: "meta",
         name: "Meta Model API",
         base_url: "https://api.meta.ai/v1",
+        protocol: Protocol::Chat,
         key_env: Some("MODEL_API_KEY"),
-        default_model: Some("muse-spark-1.3-contributor"),
+        default_model: Some("muse-ember-1.1"),
         note: Some(
             "Models ending in -contributor let Meta train on your prompts, files and replies.",
         ),
@@ -44,6 +52,7 @@ pub const CATALOG: &[ProviderInfo] = &[
         id: "openai",
         name: "OpenAI",
         base_url: "https://api.openai.com/v1",
+        protocol: Protocol::Responses,
         key_env: Some("OPENAI_API_KEY"),
         default_model: None,
         note: None,
@@ -52,6 +61,7 @@ pub const CATALOG: &[ProviderInfo] = &[
         id: "openrouter",
         name: "OpenRouter",
         base_url: "https://openrouter.ai/api/v1",
+        protocol: Protocol::Chat,
         key_env: Some("OPENROUTER_API_KEY"),
         default_model: None,
         note: Some("One key for many vendors' models; ids look like vendor/model."),
@@ -60,6 +70,7 @@ pub const CATALOG: &[ProviderInfo] = &[
         id: "deepseek",
         name: "DeepSeek",
         base_url: "https://api.deepseek.com/v1",
+        protocol: Protocol::Chat,
         key_env: Some("DEEPSEEK_API_KEY"),
         default_model: None,
         note: None,
@@ -68,6 +79,7 @@ pub const CATALOG: &[ProviderInfo] = &[
         id: "groq",
         name: "Groq",
         base_url: "https://api.groq.com/openai/v1",
+        protocol: Protocol::Chat,
         key_env: Some("GROQ_API_KEY"),
         default_model: None,
         note: None,
@@ -76,9 +88,20 @@ pub const CATALOG: &[ProviderInfo] = &[
         id: "ollama",
         name: "Ollama (local)",
         base_url: "http://localhost:11434/v1",
+        protocol: Protocol::Chat,
         key_env: None,
         default_model: None,
         note: Some("Runs on this machine; nothing is sent elsewhere. No key."),
+    },
+    // Not to be mixed up with Groq above, which hosts other makers' models.
+    ProviderInfo {
+        id: "xai",
+        name: "xAI (Grok)",
+        base_url: "https://api.x.ai/v1",
+        protocol: Protocol::Chat,
+        key_env: Some("XAI_API_KEY"),
+        default_model: None,
+        note: None,
     },
 ];
 

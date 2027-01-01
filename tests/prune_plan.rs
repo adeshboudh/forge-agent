@@ -1,7 +1,8 @@
 //! Which tool results tier 1 compaction removes (ARCHITECTURE.md section 12.2).
 
-use forge::agent::compaction::{PrunePolicy, plan_prune};
-use forge::agent::events::EventPayload;
+use forge::agent::compaction::{PrunePolicy, plan_picture_prune, plan_prune};
+use forge::agent::events::{EventPayload, Picture};
+use forge::providers::provider::ImageKind;
 use forge::session::{EventLog, MemoryLog};
 use serde_json::json;
 
@@ -39,6 +40,7 @@ fn call(log: &mut MemoryLog, turn: u32, id: &str, tool: &str, ok: bool, tokens: 
             duration_ms: 1,
             truncated: false,
             site: None,
+            pictures: vec![],
         },
     )
     .unwrap();
@@ -128,4 +130,78 @@ fn a_prune_that_would_save_little_is_not_worth_breaking_the_cache() {
         clear_at_least: 5000,
     };
     assert!(plan_prune(log.events(), &worth_it).is_empty());
+}
+
+/// One screenshot result with `count` pictures and almost no text.
+fn shot(log: &mut MemoryLog, turn: u32, id: &str, count: usize) {
+    let picture = Picture {
+        file: format!("{id}.png"),
+        kind: ImageKind::Png,
+        bytes: 1,
+    };
+    log.append(
+        turn,
+        EventPayload::ToolResult {
+            id: id.into(),
+            ok: true,
+            output: Some("shot".into()),
+            error: None,
+            duration_ms: 1,
+            truncated: false,
+            site: None,
+            pictures: vec![picture; count],
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn pictures_go_in_batches_and_the_newest_four_stay() {
+    let mut log = start();
+    let mut pruned_at = Vec::new();
+    for turn in 1..=30 {
+        shot(&mut log, turn, &format!("s{turn}"), 1);
+        let ids = plan_picture_prune(log.events());
+        if !ids.is_empty() {
+            pruned_at.push((turn, ids.len(), ids[0].clone()));
+            log.append(turn + 1, EventPayload::ContextPruned { ids }).unwrap();
+        }
+    }
+    // Nine at a time, so the cache is lost once in nine screenshots.
+    let expected = [(13, 9, "s1"), (22, 9, "s10")].map(|(t, n, id)| (t, n, id.to_owned()));
+    assert_eq!(pruned_at, expected);
+}
+
+#[test]
+fn pictures_the_model_has_not_seen_yet_are_never_dropped() {
+    let mut log = start();
+    shot(&mut log, 1, "old", 1);
+    for id in ["a", "b", "c", "d"] {
+        shot(&mut log, 2, id, 4);
+    }
+    assert_eq!(plan_picture_prune(log.events()), ["old"]);
+}
+
+#[test]
+fn pictures_behind_a_summary_are_not_counted() {
+    let mut log = start();
+    for turn in 1..=12 {
+        shot(&mut log, turn, &format!("s{turn}"), 1);
+    }
+    let checkpoint = EventPayload::ContextCheckpoint {
+        summary: "earlier".into(),
+        first_kept_seq: log.events()[8].seq,
+    };
+    log.append(13, checkpoint).unwrap();
+    shot(&mut log, 13, "s13", 1);
+    assert!(plan_picture_prune(log.events()).is_empty());
+}
+
+#[test]
+fn a_picture_counts_toward_the_budget_though_its_text_is_short() {
+    let mut log = start();
+    shot(&mut log, 1, "s1", 1);
+    shot(&mut log, 2, "s2", 1);
+    shot(&mut log, 3, "s3", 1);
+    assert_eq!(plan_prune(log.events(), &policy(2000)), ["s1"]);
 }

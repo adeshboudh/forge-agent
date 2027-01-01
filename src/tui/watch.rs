@@ -13,7 +13,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use forge::agent::events::{ApprovalChoice, EventPayload, StopReason};
+use forge::tasks::Task;
+use forge::agent::events::{Event, ApprovalChoice, EventPayload, StopReason};
 use forge::brand::{Mood, orbit, spark};
 use forge::session::SessionError;
 use forge::session::follow::Follower;
@@ -37,18 +38,20 @@ use serde_json::Value;
 use super::changes::{Changes, FileChange, Hunk, Kind};
 use super::commands::{self, Command};
 use super::draft::Draft;
+use super::question::Asked;
 use super::metrics::{Reading, format_cpu, format_ram};
+use super::scroll::{Bar, Glide, Heights};
+use super::select::contains;
 use super::status::Level;
+use super::steps::Step;
 use super::workspace::Place;
 use crate::attach::keep_latest_run;
-use crate::render::{describe, one_line, preview};
+use crate::render::{describe, one_line};
 
-/// The approval dialog has a fixed size, so whether a request fits is a plain
-/// question with a plain answer.
+/// The approval dialog's text is at most this wide, so that it can be read.
 const DIALOG_WIDTH: u16 = 72;
-const DIALOG_ROWS: usize = 14;
-/// Columns left for the text after the dialog's border and padding.
-const DIALOG_TEXT: usize = DIALOG_WIDTH as usize - 4;
+/// Narrower than this, a question can only be denied.
+const DIALOG_MIN: usize = 40;
 /// The sidebar is a share of the screen, as in the Stitch mocks: about 30%
 /// normally, and 5 of 12 columns while a diff is open (the diff mock's
 /// `col-span-5`). Never narrower than the floor, so its rows still read.
@@ -75,9 +78,13 @@ pub(super) const GLOW: Color = Color::Rgb(0xff, 0xb3, 0x47);
 pub(super) const BLUE: Color = Color::Rgb(0x7f, 0xb0, 0xd6);
 pub(super) const GREEN: Color = Color::Rgb(0x8f, 0xbf, 0x7f);
 pub(super) const RED: Color = Color::Rgb(0xe0, 0x6c, 0x5a);
+/// Shell mode: a color nothing else has.
+pub(super) const SHELL: Color = Color::Rgb(0xff, 0x6b, 0x9d);
 pub(super) const DIM: Color = Color::Rgb(0x9a, 0x8e, 0x80);
 pub(super) const FAINT: Color = Color::Rgb(0x6f, 0x65, 0x5a);
 /// The mock's raised surface, for the input box.
+/// Under a button's words in the dialog, so it reads as one.
+const BUTTON: Color = Color::Rgb(0x2a, 0x24, 0x20);
 pub(super) const RAISED: Color = Color::Rgb(0x1c, 0x18, 0x15);
 pub(super) const ME_BG: Color = Color::Rgb(0x2a, 0x24, 0x1f);
 const ADD_BG: Color = Color::Rgb(0x1f, 0x33, 0x20);
@@ -107,16 +114,42 @@ struct Row {
     call: Option<Call>,
     /// The person allowed this call when asked. Shown beside the result.
     allowed: bool,
-    /// The last lines a command printed, drawn as a block under its row.
-    out: Vec<String>,
-    /// How many earlier lines were left out of `out`.
-    out_more: usize,
     /// The first line of its message. A message with line breaks is several
     /// rows; only its first starts something the spacing can go before.
     begins: bool,
     /// What kind of line it is, for an agent message (markdown); `Text` for
     /// everything else.
     block: Md,
+    /// For a tool call: all of it, drawn as a block under its row.
+    step: Option<Step>,
+    /// In which mode the row is there at all.
+    when: When,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum When {
+    Always,
+    /// A step too small to mention otherwise.
+    Verbose,
+}
+
+/// How the transcript is laid out: the settings that decide which rows there
+/// are and how tall they are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Shape {
+    /// A blank line between messages.
+    pub spaced: bool,
+    /// Every step, with all of what it ran and what came back.
+    pub verbose: bool,
+}
+
+impl Shape {
+    fn shows(self, row: &Row) -> bool {
+        match row.when {
+            When::Always => true,
+            When::Verbose => self.verbose,
+        }
+    }
 }
 
 /// A tool call split into what the line draws separately.
@@ -131,23 +164,34 @@ struct Call {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mark {
     None,
-    /// Sent, not answered: shows a spinner.
+    /// Sent, not answered: its result has not come.
     Running,
     Done(bool),
+}
+
+/// What a button of an open question does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    Allow,
+    Always,
+    Deny,
+}
+
+#[derive(Debug, Clone)]
+struct Button {
+    choice: Choice,
+    /// The question it was drawn for.
+    id: String,
+    at: Rect,
 }
 
 #[derive(Debug)]
 struct Question {
     id: String,
-    tool: String,
-    reason: String,
-    /// Everything the call would do, wrapped to the dialog.
-    body: Vec<String>,
+    /// Everything the call would do, and why it is a question.
+    asked: Asked,
     /// When it opened, for the allow guard.
     shown: Instant,
-    /// For a file edit: the path and (added, removed). The diff itself is in
-    /// `Changes`, drawn in the side panel, so the dialog only summarises it.
-    change: Option<(String, usize, usize)>,
     /// "Always" may be answered.
     can_remember: bool,
     /// What "always" covers, when it is a website or an app.
@@ -179,6 +223,12 @@ pub enum Action {
     SetMode {
         mode: String,
     },
+    /// Run this in the person's own shell.
+    Shell {
+        command: String,
+    },
+    /// Open `/tasks`.
+    OpenTasks,
     /// Open the sub-agents screen (Enter on the selected button).
     OpenSubagents,
 }
@@ -190,6 +240,13 @@ pub(super) fn tail_chars(text: &str, n: usize) -> String {
     let mut tail: Vec<char> = text.chars().rev().take(n).collect();
     tail.reverse();
     tail.into_iter().collect()
+}
+
+/// A button under the box.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Manage {
+    Shells,
+    Agents,
 }
 
 /// A sub-agent this session started, from `subagent.start` and the result of
@@ -253,8 +310,22 @@ pub struct Watch {
     /// The diff panel: which file, which of its hunks, how far scrolled.
     diff_open: bool,
     sel_file: usize,
-    /// A blank line between messages (a setting, read each second).
-    pub(super) spaced: bool,
+    /// From the settings, read each second.
+    pub(super) shape: Shape,
+    /// Where each step was last drawn and its row, for the click that opens
+    /// it.
+    steps: std::cell::RefCell<Vec<(Rect, usize)>>,
+    /// Everything left of the side panel, as last drawn: a page such as the
+    /// settings takes its place.
+    pub(super) pane: std::cell::Cell<Rect>,
+    /// How many lines the message kept at the top covered when last drawn.
+    stuck: std::cell::Cell<usize>,
+    /// What the wheel has still to scroll, the height of each row, the bar as
+    /// last drawn, and where on its thumb it is being held.
+    glide: Glide,
+    heights: std::cell::RefCell<Heights>,
+    bar: std::cell::Cell<Option<Bar>>,
+    held: Option<usize>,
     /// How far the person has moved the sidebar from its automatic width, in
     /// columns (Alt+Left widens, Alt+Right narrows). Kept for this screen only.
     pub(super) side_delta: i16,
@@ -268,15 +339,19 @@ pub struct Watch {
     /// forgotten when a file is edited, because the result is then stale. A
     /// command's text is the key, as in the freshness rule (reminders.rs).
     runs: HashMap<String, bool>,
+    /// Commands that went to the background since the last edit.
+    started: std::collections::HashSet<String>,
+    /// How many tasks of this session are running. Read by the app.
+    pub(super) background: usize,
     run_calls: HashMap<String, (bool, String)>,
     /// The row a call's one-line summary is on, so its result can finish it.
     call_rows: HashMap<String, usize>,
-    /// Numbers for the sidebar, all counted from the log.
-    turn: u64,
     calls: usize,
     asked: usize,
     denied: usize,
     model: Option<String>,
+    /// How hard it was told to think; `None` leaves that to the model.
+    effort: Option<String>,
     /// The permission mode the latest run started in, for the header.
     mode: Option<String>,
     /// When Esc was last pressed, for telling a double-Esc from two single ones.
@@ -287,8 +362,14 @@ pub struct Watch {
     pub(super) subagents: Vec<Sub>,
     /// Where the sub-agents button was drawn this frame, for a click to find.
     pub(super) button: std::cell::Cell<Option<Rect>>,
+    /// Where the button that counts the running tasks is; it opens `/tasks`.
+    tasks_line: std::cell::Cell<Option<Rect>>,
+    /// The person's commands that were moved to the background from here, by row.
+    moved: std::collections::HashSet<String>,
     /// Where the "jump to latest" button was drawn, while scrolled back.
     pub(super) jump: std::cell::Cell<Option<Rect>>,
+    /// The buttons of the open question as drawn this frame.
+    choices: std::cell::RefCell<Vec<Button>>,
     /// Where the transcript was drawn this frame: the only place text can be
     /// selected with the mouse, and the size that scrolling counts lines in.
     pub(super) transcript: std::cell::Cell<Option<Rect>>,
@@ -299,8 +380,9 @@ pub struct Watch {
     hist_at: Option<usize>,
     /// What was typed before browsing began, for Down to give back.
     hist_stash: String,
-    /// The sub-agents button is selected (Down from the box): Enter opens it.
-    pub(super) button_focus: bool,
+    /// The button under the box that is selected (Down from the box): Enter
+    /// opens it. Ask `managing`, as what it stands for may be gone.
+    manage: Option<Manage>,
     /// Where the latest run works, from the log. The app reads the branch
     /// for it on its refresh timer and hands the result back as `place`.
     cwd: Option<String>,
@@ -347,20 +429,29 @@ impl Watch {
             changes: Changes::default(),
             diff_open: false,
             sel_file: 0,
-            spaced: false,
+            shape: Shape::default(),
+            steps: Default::default(),
+            pane: Default::default(),
+            stuck: Default::default(),
+            glide: Default::default(),
+            heights: Default::default(),
+            bar: Default::default(),
+            held: None,
             side_delta: 0,
             sel_hunk: 0,
             diff_scroll: 0,
             todos: Vec::new(),
             todo_call: None,
             runs: HashMap::new(),
+            started: Default::default(),
+            background: 0,
             run_calls: HashMap::new(),
             call_rows: HashMap::new(),
-            turn: 0,
             calls: 0,
             asked: 0,
             denied: 0,
             model: None,
+            effort: None,
             mode: None,
             last_esc: None,
             keys: Keymap::default(),
@@ -368,10 +459,13 @@ impl Watch {
             history: Vec::new(),
             hist_at: None,
             hist_stash: String::new(),
-            button_focus: false,
+            manage: None,
             button: std::cell::Cell::new(None),
+            tasks_line: Default::default(),
+            moved: Default::default(),
             transcript: std::cell::Cell::new(None),
             jump: std::cell::Cell::new(None),
+            choices: Default::default(),
             cwd: None,
             place: None,
             window: None,
@@ -391,10 +485,14 @@ impl Watch {
     pub fn poll(&mut self) -> Result<(), SessionError> {
         let mut batch = self.follower.poll()?;
         if std::mem::take(&mut self.first_poll) {
-            keep_latest_run(&mut batch);
+            keep_latest_message(&mut batch);
         }
         for event in &batch {
-            self.turn = u64::from(event.turn);
+            // A run is one message and the work on it, so the clock starts
+            // again with each.
+            if matches!(event.payload, EventPayload::RunStart { .. }) {
+                self.first_ts = None;
+            }
             self.first_ts.get_or_insert_with(|| event.ts.clone());
             self.last_ts = Some(event.ts.clone());
             self.apply(&event.payload);
@@ -435,12 +533,14 @@ impl Watch {
                 context_window,
                 mode,
                 cwd,
+                effort,
                 ..
             } => {
                 // A resumed session starts a new run in the same log.
                 self.ended = None;
                 self.cwd = Some(cwd.clone());
                 self.model = Some(one_line(model, 60));
+                self.effort = effort.as_deref().map(|e| one_line(e, 16));
                 self.mode = mode.as_deref().map(|m| one_line(m, 12));
                 self.window = *context_window;
             }
@@ -464,9 +564,14 @@ impl Watch {
                 self.todo_call = serde_json::from_value(args["items"].clone())
                     .ok()
                     .map(|items| (id.clone(), items));
+                // But it is a step, so verbose mode has it.
+                self.push_call(id, tool, args, When::Verbose);
             }
             EventPayload::ToolCall { id, tool, args } => {
                 match tool.as_str() {
+                    "bash" if args["background"] == true => {
+                        self.started.insert(args["command"].as_str().unwrap_or("").trim().to_owned());
+                    }
                     "bash" => {
                         let command = args["command"].as_str().unwrap_or("").trim().to_owned();
                         self.run_calls.insert(id.clone(), (false, command));
@@ -478,19 +583,7 @@ impl Watch {
                 }
                 self.calls += 1;
                 self.changes.called(id, tool, args);
-                self.push(
-                    Tone::Tool,
-                    &format!("▸ {} {}", one_line(tool, 40), target(args)),
-                );
-                let last = self.rows.len() - 1;
-                let (shown, is_path) = target_kind(args);
-                self.rows[last].call = Some(Call {
-                    tool: one_line(tool, 40),
-                    target: shown,
-                    is_path,
-                });
-                self.rows[last].mark = Mark::Running;
-                self.call_rows.insert(id.clone(), last);
+                self.push_call(id, tool, args, When::Always);
             }
             EventPayload::SubagentStart {
                 call_id,
@@ -519,6 +612,7 @@ impl Watch {
                 id,
                 ok,
                 output,
+                error,
                 site,
                 ..
             } => {
@@ -538,16 +632,28 @@ impl Watch {
                     if is_edit {
                         if *ok {
                             self.runs.clear();
+                            self.started.clear();
+                        }
+                    } else if output.as_ref().is_some_and(|o| o.starts_with(forge::tasks::MOVED)) {
+                        self.started.insert(command);
+                    } else if *ok {
+                        // The same rule as for completing the step.
+                        for shown in forge::agent::reminders::shown_by(&command) {
+                            self.runs.insert(shown.to_owned(), true);
                         }
                     } else {
-                        self.runs.insert(command, *ok);
+                        self.runs.insert(command, false);
                     }
                 }
                 let counts = self.changes.finished(id, *ok, site.as_ref());
                 if let Some(&i) = self.call_rows.get(id) {
+                    self.heights.borrow_mut().forget(i);
                     let row = &mut self.rows[i];
                     row.mark = Mark::Done(*ok);
                     row.since = Instant::now();
+                    if let Some(step) = &mut row.step {
+                        step.finished(output.as_ref().or(error.as_ref()).map_or("", |t| t));
+                    }
                     // What came back, in a few words: an edit's own counts if
                     // it made a change, else a count read from the output.
                     let found = match (ok, counts) {
@@ -558,11 +664,6 @@ impl Watch {
                             .and_then(|c| summary(&c.tool, output.as_deref())),
                         (false, _) => None,
                     };
-                    if let (true, Some(call), Some(text)) = (*ok, &row.call, output.as_deref())
-                        && call.tool == "bash"
-                    {
-                        (row.out, row.out_more) = command_tail(text);
-                    }
                     let said = ok
                         .then_some(row.allowed)
                         .filter(|a| *a)
@@ -573,12 +674,59 @@ impl Watch {
                         .collect::<Vec<_>>()
                         .join(" · ");
                 }
-                // A failure still says why, below its line.
-                if !ok {
+                // A failure says why in its step's block; one without a step,
+                // on a line of its own.
+                if !ok && !self.call_rows.contains_key(id) {
                     for text in describe(payload) {
                         self.push(Tone::Error, &text);
                     }
                 }
+            }
+            // Its row says that it was moved, so its end is a line of its own.
+            EventPayload::TaskEnd { task, exit_code, person: true, .. } if self.moved.remove(&shell_row(task)) => {
+                let from = self.rows.len();
+                for text in describe(payload) {
+                    self.push(Tone::Tool, &text);
+                }
+                if let Some(row) = self.rows.get_mut(from) {
+                    row.mark = Mark::Done(*exit_code == Some(0));
+                }
+            }
+            EventPayload::TaskEnd { task, command, person: true, .. } => {
+                if !self.call_rows.contains_key(&shell_row(task)) {
+                    self.shell_started(task, command);
+                }
+                self.shell_ended(payload);
+            }
+            EventPayload::TaskEnd { command, exit_code, .. } => {
+                let passed = *exit_code == Some(0);
+                // Only if no file changed while it ran (`reminders::stale_check`).
+                if exit_code.is_some() && self.started.contains(command.trim()) {
+                    for shown in forge::agent::reminders::shown_by(command).filter(|_| passed) {
+                        self.runs.insert(shown.to_owned(), true);
+                    }
+                    if !passed {
+                        self.runs.insert(command.trim().to_owned(), false);
+                    }
+                }
+                let from = self.rows.len();
+                for text in describe(payload) {
+                    self.push(Tone::Tool, &text);
+                }
+                if let Some(row) = self.rows.get_mut(from) {
+                    row.mark = Mark::Done(passed);
+                }
+            }
+            // Silence is success, except to someone who asked for every step.
+            EventPayload::HookRun {
+                hook,
+                exit_code: Some(0),
+                error: None,
+                ..
+            } => {
+                let from = self.rows.len();
+                self.push(Tone::Note, &format!("hook {hook}: passed"));
+                self.rows[from..].iter_mut().for_each(|row| row.when = When::Verbose);
             }
             EventPayload::ApprovalRequired {
                 id,
@@ -595,11 +743,9 @@ impl Watch {
                 });
                 self.asking.push(Question {
                     id: id.clone(),
-                    tool: one_line(tool, 60),
-                    reason: one_line(reason, 200),
-                    body: wrap_all(&preview(args), DIALOG_TEXT),
+                    asked: Asked::new(tool, args, reason, change)
+                        .covering(covers.as_deref(), *can_remember),
                     shown: Instant::now(),
-                    change,
                     can_remember: *can_remember,
                     covers: covers.as_deref().map(|c| one_line(c, 160)),
                 });
@@ -664,6 +810,116 @@ impl Watch {
         }
     }
 
+    /// A tool call's row. Its result finds it again through `call_rows`.
+    fn push_call(&mut self, id: &str, tool: &str, args: &Value, when: When) {
+        self.push(
+            Tone::Tool,
+            &format!("▸ {} {}", one_line(tool, 40), target(args)),
+        );
+        let last = self.rows.len() - 1;
+        let (shown, is_path) = target_kind(args);
+        let row = &mut self.rows[last];
+        row.call = Some(Call {
+            tool: one_line(tool, 40),
+            target: shown,
+            is_path,
+        });
+        row.mark = Mark::Running;
+        row.step = Some(Step::new(tool, args));
+        row.when = when;
+        self.call_rows.insert(id.to_owned(), last);
+    }
+
+    /// The person's command `task` was started: a row like a step of the agent's.
+    pub(super) fn shell_started(&mut self, task: &str, command: &str) {
+        let entry = format!("!{command}");
+        if self.history.last() != Some(&entry) {
+            self.history.push(entry);
+        }
+        let args = serde_json::json!({ "command": command });
+        self.push_call(&shell_row(task), "bash", &args, When::Always);
+        if let Some(call) = self.rows.last_mut().and_then(|row| row.call.as_mut()) {
+            call.tool = "!".into();
+        }
+    }
+
+    /// The row of a task that the chat waits for.
+    fn waited_for(&self, task: &Task) -> Option<(String, usize)> {
+        let key = match &task.spec.call {
+            Some(call) if task.is_attached() => call.clone(),
+            None if task.spec.person => shell_row(&task.id),
+            _ => return None,
+        };
+        let &row = self.call_rows.get(&key)?;
+        (self.rows[row].mark == Mark::Running).then_some((key, row))
+    }
+
+    pub(super) fn is_waited_for(&self, task: &Task) -> bool {
+        self.waited_for(task).is_some()
+    }
+
+    /// Something may be running whose output belongs in the chat.
+    pub(super) fn may_have_output(&self) -> bool {
+        self.ended.is_none() && !self.run_calls.is_empty()
+    }
+
+    /// Show what `task` has printed by now.
+    pub(super) fn goes_on(&mut self, task: &Task) {
+        let Some((_, i)) = self.waited_for(task) else {
+            return;
+        };
+        let mut lines: Vec<String> = task.tail(OUT_LINES).lines().map(|l| one_line(l, 400)).collect();
+        // Most commands are over before this is of use.
+        if task.took() >= Duration::from_secs(1) {
+            let key = self.keys.label(Bind::Background);
+            lines.push(format!("({} · {key} to run in background)", forge::tasks::words(task.took())));
+        }
+        if self.rows[i].step.as_mut().is_some_and(|step| step.goes_on(lines)) {
+            self.heights.borrow_mut().forget(i);
+        }
+    }
+
+    /// The person's command goes on without the chat. An agent's gets its words
+    /// from the result of the call.
+    pub(super) fn shell_moved(&mut self, task: &Task) {
+        let Some((key, i)) = self.waited_for(task).filter(|_| task.spec.person) else {
+            return;
+        };
+        self.heights.borrow_mut().forget(i);
+        let row = &mut self.rows[i];
+        row.mark = Mark::Done(true);
+        row.since = Instant::now();
+        if let Some(step) = &mut row.step {
+            step.finished(&forge::tasks::moved(task));
+        }
+        self.moved.insert(key);
+    }
+
+    /// Shown as soon as it is over, and once more when the log has it.
+    pub(super) fn shell_ended(&mut self, end: &EventPayload) {
+        let EventPayload::TaskEnd { task, exit_code, outcome, tail, .. } = end else {
+            return;
+        };
+        let Some(&i) = self.call_rows.get(&shell_row(task)) else {
+            return;
+        };
+        if self.rows[i].mark != Mark::Running {
+            return;
+        }
+        self.heights.borrow_mut().forget(i);
+        let row = &mut self.rows[i];
+        row.mark = Mark::Done(*exit_code == Some(0));
+        row.since = Instant::now();
+        if let Some(step) = &mut row.step {
+            // The form `bash` answers in, which the block knows how to shorten.
+            let code = exit_code.map_or("none".to_owned(), |c| c.to_string());
+            step.finished(&format!("exit code {code}\n{tail}"));
+        }
+        if exit_code.is_none() {
+            row.tail = one_line(outcome, 80);
+        }
+    }
+
     /// Text from a model or a tool is untrusted on a screen that interprets
     /// escape sequences, so it goes through the same filter as `forge ps`.
     fn push(&mut self, tone: Tone, text: &str) {
@@ -686,19 +942,89 @@ impl Watch {
                 since: Instant::now(),
                 call: None,
                 allowed: false,
-                out: Vec::new(),
-                out_more: 0,
+                step: None,
+                when: When::Always,
             });
         }
     }
 
-    /// The wheel: three screen lines a notch.
-    pub(super) fn scroll_wheel(&mut self, up: bool) {
-        self.scroll(up, 3);
+    /// The wheel turned a notch: three screen lines, over the next frames.
+    pub(super) fn wheel(&mut self, up: bool) {
+        self.glide.notch(up);
+    }
+
+    /// How long until the glide wants its next frame.
+    pub(super) fn gliding(&self) -> Option<Duration> {
+        self.glide.due(Instant::now())
+    }
+
+    /// How long until the chat stands still after a scroll; `None` if it does.
+    pub(super) fn resting(&self) -> Option<Duration> {
+        self.glide.resting(Instant::now())
+    }
+
+    /// The mouse moved: a scroll that has come to its end is over.
+    pub(super) fn moved(&mut self) {
+        if self.gliding().is_none() {
+            self.glide.stop();
+        }
+    }
+
+    pub(super) fn stop_gliding(&mut self) {
+        self.glide.stop();
+    }
+
+    /// Take the glide's next step, if it is time.
+    pub(super) fn glide(&mut self) {
+        if let Some((up, lines)) = self.glide.step(Instant::now()) {
+            let before = self.view.get();
+            self.scroll(up, lines);
+            if self.view.get() == before {
+                // An end: nothing to push against.
+                self.glide.stop();
+            }
+        }
+    }
+
+    /// The button went down: take hold of the scroll bar if it was there.
+    pub(super) fn hold_bar(&mut self, (x, y): (u16, u16)) -> bool {
+        let Some(bar) = self.bar.get().filter(|bar| contains(bar.track, (x, y))) else {
+            return false;
+        };
+        self.held = Some(bar.grab(y));
+        self.drag_bar(y);
+        true
+    }
+
+    /// The mouse moved with the bar held: show that part of the chat. Whether
+    /// it is held.
+    pub(super) fn drag_bar(&mut self, y: u16) -> bool {
+        let (Some(grab), Some(bar), Some(area)) = (self.held, self.bar.get(), self.transcript.get()) else {
+            return false;
+        };
+        self.glide.stop();
+        // From the lines above the pane to the lowest line in it.
+        let mut left = bar.above(y, grab) + self.room(area.height).1;
+        for row in 0..self.rows.len() {
+            let height = self.height(row, area.width);
+            if height >= left {
+                self.view.set(Some(Bottom { row, line: left }));
+                self.settle(area);
+                return true;
+            }
+            left -= height;
+        }
+        self.view.set(None);
+        true
+    }
+
+    pub(super) fn drop_bar(&mut self) -> bool {
+        self.held.take().is_some()
     }
 
     /// Back to the newest line, and following it again.
     pub(super) fn jump_to_latest(&mut self) {
+        self.glide.stop();
         self.view.set(None);
     }
 
@@ -740,12 +1066,14 @@ impl Watch {
 
     /// How many screen lines a row takes, its blank line above included.
     fn height(&self, row: usize, width: u16) -> usize {
-        row_lines(&self.rows, row, width as usize, 0, self.spaced).len()
+        let measure = || row_lines(&self.rows, row, width as usize, self.shape).len();
+        self.heights.borrow_mut().get(row, width, self.shape, measure)
     }
 
     /// The very last line, or `None` with nothing to show.
     fn end(&self) -> Option<Bottom> {
-        let row = self.rows.len().checked_sub(1)?;
+        // The last one that is there in this mode.
+        let row = self.rows.iter().rposition(|row| self.shape.shows(row))?;
         let width = self.transcript.get()?.width;
         Some(Bottom {
             row,
@@ -804,14 +1132,13 @@ impl Watch {
     /// and the button is no longer what the keys are on.
     fn edited(&mut self) {
         self.hist_at = None;
-        self.button_focus = false;
+        self.manage = None;
     }
 
     /// Up: an older message from history, but only into an empty box or one
     /// already showing history, so Up never throws away what is half-typed.
     fn history_back(&mut self) {
-        if self.button_focus {
-            self.button_focus = false;
+        if self.manage.take().is_some() {
             return;
         }
         if self.history.is_empty() || !(self.draft.is_empty() || self.hist_at.is_some()) {
@@ -825,29 +1152,43 @@ impl Watch {
             Some(i) => i.saturating_sub(1),
         };
         self.hist_at = Some(at);
-        self.draft.set(self.history[at].clone());
+        self.draft.recall(&self.history[at]);
     }
 
     /// Down: a newer message; past the newest, what was being typed; and from
-    /// an empty box, onto the sub-agents button.
+    /// an empty box, onto the buttons under it.
     fn history_forward(&mut self) {
         match self.hist_at {
             Some(i) if i + 1 < self.history.len() => {
                 self.hist_at = Some(i + 1);
-                self.draft.set(self.history[i + 1].clone());
+                self.draft.recall(&self.history[i + 1]);
             }
             Some(_) => {
                 self.hist_at = None;
                 self.draft.set(std::mem::take(&mut self.hist_stash));
             }
-            None if self.draft.is_empty() && !self.subagents.is_empty() => {
-                self.button_focus = true;
-            }
+            None if self.draft.is_empty() => self.manage = self.buttons().first().copied(),
             None => {}
         }
     }
 
+    /// The buttons under the box, from the left.
+    fn buttons(&self) -> Vec<Manage> {
+        let shells = (self.background > 0).then_some(Manage::Shells);
+        shells.into_iter().chain((!self.subagents.is_empty()).then_some(Manage::Agents)).collect()
+    }
+
+    fn managing(&self) -> Option<Manage> {
+        self.manage.filter(|m| self.buttons().contains(m))
+    }
+
     /// The directory the latest run works in, for the app to look up.
+    /// Done, with nothing asked and nothing failed. Only then may forge itself
+    /// start the next run: after an interruption it is the person's turn.
+    pub fn is_content(&self) -> bool {
+        self.ended == Some(StopReason::FinalResponse)
+    }
+
     pub fn cwd(&self) -> Option<&str> {
         self.cwd.as_deref()
     }
@@ -912,6 +1253,10 @@ impl Watch {
         self.draft.raw()
     }
 
+    pub(super) fn draft(&self) -> &Draft {
+        &self.draft
+    }
+
     pub(super) fn draft_mut(&mut self) -> &mut Draft {
         &mut self.draft
     }
@@ -933,6 +1278,81 @@ impl Watch {
 
     /// The loop calls this once the answer is on its way, so the dialog closes
     /// now rather than when the log catches up.
+    /// Everything a click does something to, on this screen.
+    pub(super) fn clickable(&self) -> Vec<Rect> {
+        let buttons = [self.button.get(), self.tasks_line.get()];
+        let choices = self.choices.borrow();
+        let fixed = buttons.into_iter().flatten().chain(choices.iter().map(|b| b.at));
+        fixed.chain(self.in_chat()).collect()
+    }
+
+    /// Of those, the ones in the chat itself, which a sub-agent's has too.
+    pub(super) fn in_chat(&self) -> Vec<Rect> {
+        let steps = self.steps.borrow();
+        self.jump.get().into_iter().chain(steps.iter().map(|s| s.0)).collect()
+    }
+
+    /// The step drawn at this cell.
+    pub(super) fn step_at(&self, at: (u16, u16)) -> Option<usize> {
+        self.steps.borrow().iter().find(|(r, _)| contains(*r, at)).map(|s| s.1)
+    }
+
+    /// Show all of a step, or its few lines again. Its own line stays where it
+    /// is on the screen, or comes back to the top when it had scrolled away:
+    /// what was clicked must not jump, and closing a long output must not leave
+    /// you somewhere else in the chat.
+    pub(super) fn toggle_step(&mut self, row: usize) {
+        let (Some(area), Some(step)) = (self.transcript.get(), self.rows[row].step.as_mut()) else {
+            return;
+        };
+        step.toggle(self.shape.verbose);
+        self.heights.borrow_mut().forget(row);
+        self.glide.stop();
+        let room = self.room(area.height).1;
+        let drawn = self.steps.borrow().iter().find(|s| s.1 == row).map_or(0, |s| s.0.y - area.y);
+        // Not under the message that stays at the top.
+        let y = (drawn as usize).max(STUCK_LINES).min(room.saturating_sub(1));
+        let title = 1 + usize::from(blank_above(&self.rows, row, self.shape));
+        self.view.set(Some(Bottom { row, line: title }));
+        self.scroll(false, room.saturating_sub(1 + y));
+    }
+
+    /// A click on one of the open question's buttons.
+    pub(super) fn on_click(&mut self, at: (u16, u16)) -> Action {
+        let hit = self.choices.borrow().iter().find(|b| contains(b.at, at)).cloned();
+        let Some(Button { choice, id, .. }) = hit else {
+            if self.tasks_line.get().is_some_and(|line| contains(line, at)) {
+                return Action::OpenTasks;
+            }
+            return Action::None;
+        };
+        // A question can close and the next one open between the drawing and
+        // the click: the yes is for the one that was on the screen.
+        if self.asking.first().is_none_or(|q| q.id != id) {
+            return Action::None;
+        }
+        match choice {
+            // With a reason typed, as Enter does. The double-Esc clock is left
+            // alone: this was no Esc.
+            Choice::Deny if !self.draft.is_shell() && !self.draft.expanded().trim().is_empty() => Action::Deny {
+                id,
+                reason: self.draft.expanded(),
+            },
+            Choice::Deny => Action::Answer { id, allow: false, always: false },
+            // The pause protects from a click that was meant for what was
+            // there before, as it does from an Enter. Unlike Enter, a click on
+            // "allow" says yes also with something typed, which stays there.
+            _ if !self.can_allow_now() => Action::None,
+            Choice::Allow => Action::Answer { id, allow: true, always: false },
+            Choice::Always => Action::Answer { id, allow: true, always: true },
+        }
+    }
+
+    /// A question is open, for the person to answer.
+    pub(super) fn is_asking(&self) -> bool {
+        !self.asking.is_empty()
+    }
+
     pub fn answered(&mut self, id: &str) {
         self.asking.retain(|q| q.id != id);
     }
@@ -944,13 +1364,23 @@ impl Watch {
     /// else is read in the dialog, so it needs the dialog's room.
     fn fits(&self, screen: Size) -> bool {
         self.asking.first().is_some_and(|q| {
-            if q.change.is_some() {
+            if q.asked.is_change() {
                 return screen.width >= SIDEBAR_MIN_SCREEN && screen.height >= 14;
             }
-            q.body.len() <= DIALOG_ROWS
-                && screen.width >= DIALOG_WIDTH + 2
-                && screen.height as usize >= DIALOG_ROWS + 8
+            let width = self.dialog_width(screen);
+            let left = (width + 6) as u16;
+            // Its buttons and border; above it the header and the figures, and
+            // below it the input, which grows with what is typed, and the mode.
+            let rows = q.asked.lines(width).len() + 3;
+            width >= DIALOG_MIN && rows + 4 + input_height(self, left) as usize <= screen.height as usize
         })
+    }
+
+    /// Columns for the dialog's text: what the sidebar leaves, without the
+    /// border and a column of space on each side.
+    fn dialog_width(&self, screen: Size) -> usize {
+        let left = screen.width.saturating_sub(self.sidebar_width(screen.width));
+        (DIALOG_WIDTH + 4).min(left.saturating_sub(2)).saturating_sub(4) as usize
     }
 
     /// What the side panel is showing, if anything: the proposed change of the
@@ -1057,28 +1487,34 @@ impl Watch {
                 self.step_hunk(1);
                 Action::None
             }
-            // Esc stops things; Ctrl-C leaves (above). From the innermost
-            // thing out: an open question is denied (the safe answer, and
-            // never delayed), an open diff closes, and otherwise a live run is
+            // Esc stops things; Ctrl-C leaves (above). Text in the box comes
+            // first: while there is any, one Esc does nothing and two quick
+            // ones clear it, so a message half typed is never the reason an
+            // agent was stopped. With the box empty, from the innermost thing
+            // out: an open question is denied (the safe answer, and never
+            // delayed), an open diff closes, and otherwise a live run is
             // interrupted. Leaving never stops the session: it keeps running
-            // without this screen. Pressed twice quickly, the second Esc
-            // clears what is typed instead, so discarding a half-typed
-            // message does not cost a second interrupt.
+            // without this screen.
             //
-            // The trade-off, said plainly: mid-run, the first Esc of a
-            // double-Esc has already interrupted. Clearing the message while
-            // the agent works therefore also stops it. (Claude Code behaves
-            // the same way, from its docs, not its source.)
+            // The trade-off, said plainly: stopping the agent with text in the
+            // box takes three presses, or the cancel key, which always stops.
             _ if self.keys.is(Bind::Interrupt, &key) => {
-                let now = Instant::now();
-                let double = self
-                    .last_esc
-                    .is_some_and(|before| now.duration_since(before) < DOUBLE_ESC);
-                self.last_esc = Some(now);
-                if double && !self.draft.is_empty() {
+                let before = self.last_esc.take();
+                // Back to the box; the agent is not what was meant.
+                if self.managing().is_some() {
+                    self.manage = None;
+                    return Action::None;
+                }
+                if !self.draft.is_empty() {
+                    if before.is_some_and(|at| at.elapsed() < DOUBLE_ESC) {
+                        self.edited();
+                        self.draft.clear();
+                    } else {
+                        self.last_esc = Some(Instant::now());
+                    }
+                    Action::None
+                } else if self.draft.is_shell() {
                     self.draft.clear();
-                    // Used up: a third Esc is the first of the next pair.
-                    self.last_esc = None;
                     Action::None
                 } else if let Some(question) = self.asking.first() {
                     Action::Answer {
@@ -1127,12 +1563,22 @@ impl Watch {
                 self.draft.newline();
                 Action::None
             }
-            KeyCode::Enter if self.button_focus => {
-                self.button_focus = false;
-                Action::OpenSubagents
+            KeyCode::Left | KeyCode::Right if self.managing().is_some() => {
+                let buttons = self.buttons();
+                let other = if key.code == KeyCode::Left { buttons.first() } else { buttons.last() };
+                self.manage = other.copied();
+                Action::None
             }
+            KeyCode::Enter if self.managing().is_some() => match self.manage.take() {
+                Some(Manage::Shells) => Action::OpenTasks,
+                _ => Action::OpenSubagents,
+            },
             KeyCode::Enter => {
                 self.hist_at = None;
+                if self.draft.is_shell() {
+                    let command = self.draft.expanded().trim().to_owned();
+                    return if command.is_empty() { Action::None } else { Action::Shell { command } };
+                }
                 if !self.draft.expanded().trim().is_empty() {
                     // With a question open, what is typed is the reason for
                     // refusing it.
@@ -1172,7 +1618,12 @@ impl Watch {
             }
             KeyCode::Char(c) if !ctrl && !alt && !c.is_control() => {
                 self.edited();
-                self.draft.push(c);
+                // With a question open, it is the start of a reason.
+                if c == '!' && self.draft.is_empty() && !self.draft.is_shell() && self.asking.is_empty() {
+                    self.draft.enter_shell();
+                } else {
+                    self.draft.push(c);
+                }
                 Action::None
             }
             _ if self.keys.is(Bind::Cancel, &key) => Action::Cancel,
@@ -1205,12 +1656,16 @@ impl Watch {
                 Action::None
             }
             KeyCode::PageUp | KeyCode::PageDown => {
+                self.glide.stop();
                 // A pane less one line, so the line read last stays in sight.
+                // The lines under the message kept at the top were not read.
                 let room = self.transcript.get().map_or(0, |a| self.room(a.height).1);
-                self.scroll(key.code == KeyCode::PageUp, room.saturating_sub(1).max(1));
+                let read = room.saturating_sub(1 + self.stuck.get()).max(1);
+                self.scroll(key.code == KeyCode::PageUp, read);
                 Action::None
             }
             KeyCode::Home => {
+                self.glide.stop();
                 self.view.set(Some(Bottom { row: 0, line: 0 }));
                 if let Some(area) = self.transcript.get() {
                     self.settle(area);
@@ -1226,13 +1681,8 @@ impl Watch {
     }
 }
 
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// How long a fresh result takes to settle from bright into its colour.
 const SETTLE: Duration = Duration::from_millis(1500);
-
-pub fn spinner(tick: u64) -> &'static str {
-    SPINNER[(tick % SPINNER.len() as u64) as usize]
-}
 
 fn lerp(a: Color, b: Color, t: f32) -> Color {
     let (Color::Rgb(ar, ag, ab), Color::Rgb(br, bg, bb)) = (a, b) else {
@@ -1260,17 +1710,17 @@ fn shimmer(text: &str, tick: u64) -> Vec<Span<'static>> {
 }
 
 /// How many of a command's last lines are kept for its block.
-const OUT_LINES: usize = 6;
+pub(super) const OUT_LINES: usize = 6;
 
 /// The raised ground of a command's output block (the design's surface-container).
-const OUT_BG: Color = Color::Rgb(0x1c, 0x18, 0x15);
+pub(super) const OUT_BG: Color = Color::Rgb(0x1c, 0x18, 0x15);
 
 /// A command's output without the `exit code N` line the tool puts first, cut
 /// to its last `OUT_LINES` lines, and how many came before them. Blank edges
 /// are dropped: a command that prints nothing has no block.
 /// NAIVE: only a finished command, whole. A running one shows no output until
 /// it ends; streaming it needs the deltas the log does not carry yet.
-fn command_tail(output: &str) -> (Vec<String>, usize) {
+pub(super) fn command_tail(output: &str) -> (Vec<String>, usize) {
     let body = output.split_once('\n').map_or("", |(_, rest)| rest);
     let lines: Vec<&str> = body.lines().map(str::trim_end).collect();
     let first = lines.iter().position(|l| !l.is_empty());
@@ -1288,7 +1738,7 @@ fn command_tail(output: &str) -> (Vec<String>, usize) {
 
 /// One line of the block. A trailing `ok` is green and a `FAILED` red, as in
 /// `cargo test`'s output in the design; everything else is plain.
-fn output_line(prefix: &str, text: &str, width: usize) -> Line<'static> {
+pub(super) fn output_line(prefix: &str, text: &str, width: usize) -> Line<'static> {
     let room = width.saturating_sub(prefix.chars().count()).max(1);
     let shown: String = text.chars().take(room).collect();
     let pad = " ".repeat(room.saturating_sub(shown.chars().count()));
@@ -1319,23 +1769,30 @@ fn output_line(prefix: &str, text: &str, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-/// The block under a command's row, top to bottom. Under a call that is not
-/// last in its tree the tree's line carries on beside it.
-fn output_block(row: &Row, last: bool, width: usize) -> Vec<Line<'static>> {
-    if row.out.is_empty() {
-        return Vec::new();
-    }
-    let prefix = if last { "   " } else { "│  " };
-    let mut lines = Vec::new();
-    if row.out_more > 0 {
-        lines.push(output_line(
-            prefix,
-            &format!("… {} earlier lines", row.out_more),
-            width,
-        ));
-    }
-    lines.extend(row.out.iter().map(|l| output_line(prefix, l, width)));
-    lines
+/// The ordinary text colour, for the dot of a step that is neither news.
+const WHITE: Color = Color::Rgb(0xe8, 0xe0, 0xd4);
+
+/// Tools that read or ask and change nothing. Matched at the end, as a tool
+/// from a server has the server's name in front. NAIVE: a list kept by hand, so
+/// a new reading tool is green until it is added; the log does not say which
+/// calls were read-only.
+fn only_looks(tool: &str) -> bool {
+    const LOOKING: [&str; 13] = [
+        "read_file",
+        "grep",
+        "find_files",
+        "list_directory",
+        "load_skill",
+        "todo_write",
+        "ask_user",
+        "ask_manager",
+        "browser_snapshot",
+        "browser_take_screenshot",
+        "browser_wait_for",
+        "browser_console_messages",
+        "browser_network_requests",
+    ];
+    LOOKING.iter().any(|name| tool.ends_with(name))
 }
 
 /// The tool-name column. `list_directory` is 14, so it runs past; the rest line up.
@@ -1344,19 +1801,21 @@ const NAME_WIDTH: usize = 12;
 /// A tool call as one line of columns, after the design (watching session):
 ///
 /// ```text
-/// ├─ ▸ grep        session_table                      ✓ 4 matches
-/// ╰─ ▸ read_file   src/render.rs                     ✓ 212 lines
+/// ├─ ● grep        session_table                        4 matches
+/// ╰─ ● read_file   src/render.rs                       212 lines
 /// ```
 ///
-/// The tree glyph shows which calls came from one message. A spinner stands in
-/// for the mark while it runs; the mark then starts bright and settles into
-/// green or red. What came back is right-aligned, so results line up in a column.
-fn tool_line(row: &Row, last: bool, width: usize, tick: u64) -> Line<'static> {
-    let (mark, color) = match row.mark {
-        Mark::Running => (spinner(tick).to_owned(), AMBER),
-        Mark::Done(true) => ("✓".to_owned(), GREEN),
-        Mark::Done(false) => ("✗".to_owned(), RED),
-        Mark::None => (String::new(), DIM),
+/// The tree glyph shows which calls came from one message. The dot says how the
+/// call went: green for one that did something, white for one that only looked,
+/// red for any that failed. It starts bright and settles into its colour. While
+/// the call runs it is white, and `blink` makes it go on and off. What came back
+/// is right-aligned, so results line up in a column.
+fn tool_line(row: &Row, last: bool, width: usize) -> Line<'static> {
+    let looked = row.call.as_ref().is_some_and(|c| only_looks(&c.tool));
+    let color = match row.mark {
+        Mark::Done(false) => RED,
+        Mark::Done(true) if !looked => GREEN,
+        _ => WHITE,
     };
     let flash = Color::Rgb(0xff, 0xf2, 0xd0);
     let settled = (row.since.elapsed().as_secs_f32() / SETTLE.as_secs_f32()).min(1.0);
@@ -1369,14 +1828,10 @@ fn tool_line(row: &Row, last: bool, width: usize, tick: u64) -> Line<'static> {
         Some(c) => (c.tool.as_str(), c.target.as_str(), c.is_path),
         None => (row.text.as_str(), "", false),
     };
-    let glyph = if last { "╰─ ▸ " } else { "├─ ▸ " };
+    let glyph = if last { "╰─ " } else { "├─ " };
     let name = format!("{tool:<NAME_WIDTH$} ");
-    let right = if row.tail.is_empty() {
-        mark.clone()
-    } else {
-        format!("{mark} {}", row.tail)
-    };
-    let left_used = glyph.chars().count() + name.chars().count();
+    let right = row.tail.as_str();
+    let left_used = glyph.chars().count() + 2 + name.chars().count();
     // Never let the target crowd out the result.
     let room = width
         .saturating_sub(left_used + right.chars().count() + 1)
@@ -1393,18 +1848,17 @@ fn tool_line(row: &Row, last: bool, width: usize, tick: u64) -> Line<'static> {
     } else {
         Color::Reset
     };
-    let tail_color = if failed { RED } else { GREEN };
     let mut spans = vec![
         Span::styled(glyph, Style::new().fg(FAINT)),
+        Span::styled("● ", Style::new().fg(color)),
         Span::styled(name, Style::new().fg(name_color)),
         Span::styled(shown, Style::new().fg(target_color)),
-        Span::raw(" ".repeat(gap)),
-        Span::styled(mark, Style::new().fg(color)),
     ];
     if !row.tail.is_empty() {
+        spans.push(Span::raw(" ".repeat(gap)));
         spans.push(Span::styled(
-            format!(" {}", row.tail),
-            Style::new().fg(tail_color),
+            row.tail.clone(),
+            Style::new().fg(if failed { RED } else { DIM }),
         ));
     }
     Line::from(spans)
@@ -1413,7 +1867,7 @@ fn tool_line(row: &Row, last: bool, width: usize, tick: u64) -> Line<'static> {
 /// Character chunks, not words, and by `char` count, not display width.
 /// NAIVE: a double-width character (CJK, emoji) overruns its row by a cell.
 /// A width-aware wrap (the `unicode-width` crate) replaces this.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
     let text = text.replace('\t', "    ");
     let chars: Vec<char> = text.chars().collect();
     if chars.is_empty() {
@@ -1425,7 +1879,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
         .collect()
 }
 
-fn wrap_all(text: &str, width: usize) -> Vec<String> {
+pub(super) fn wrap_all(text: &str, width: usize) -> Vec<String> {
     text.split('\n')
         // `preview` escapes what it can, but argument *names* are the model's.
         .flat_map(|line| wrap(&one_line(line, 4000), width))
@@ -1455,7 +1909,39 @@ fn target_kind(args: &Value) -> (String, bool) {
             return (one_line(text, 80), key == "path");
         }
     }
-    (String::new(), false)
+    (one_line(&steps(args), 120), false)
+}
+
+/// A browser batch in a few words: `type "Galio", press_key Enter, snapshot`.
+fn steps(args: &Value) -> String {
+    let steps = args.get("steps").and_then(Value::as_array);
+    let words = steps.into_iter().flatten().filter_map(|step| {
+        let tool = step.get("tool")?.as_str()?;
+        let tool = tool.rsplit("browser_").next().unwrap_or(tool);
+        let with = |key: &str| step.get("args")?.get(key)?.as_str();
+        Some(match (with("text"), with("key").or(with("url"))) {
+            (Some(text), _) => format!("{tool} \"{text}\""),
+            (None, Some(value)) => format!("{tool} {value}"),
+            (None, None) => tool.to_owned(),
+        })
+    });
+    words.collect::<Vec<_>>().join(", ")
+}
+
+/// The name of a shell command's row among those of the calls.
+fn shell_row(task: &str) -> String {
+    format!("shell:{task}")
+}
+
+/// What to show of a session that is opened: from the run that holds the last
+/// message. Runs that forge started after it, because a task ended, belong to it.
+fn keep_latest_message(batch: &mut Vec<Event>) {
+    let said = batch.iter().rposition(|e| matches!(e.payload, EventPayload::UserMessage { .. }));
+    let is_start = |e: &Event| matches!(e.payload, EventPayload::RunStart { .. });
+    match said.and_then(|at| batch[..at].iter().rposition(is_start)) {
+        Some(start) => drop(batch.drain(..start)),
+        None => keep_latest_run(batch),
+    }
 }
 
 /// What a finished call found, in a few words (`4 matches`, `212 lines`).
@@ -1583,22 +2069,22 @@ pub(super) fn inline_spans(
 }
 
 /// The `height` screen lines that end at `bottom`, built from there upwards so
-/// a long log costs the same as a short one.
+/// a long log costs the same as a short one. Each comes with its row and which
+/// of the row's lines it is.
 fn tail(
     rows: &[Row],
     bottom: Bottom,
     width: usize,
     height: usize,
-    tick: u64,
-    spaced: bool,
-) -> Vec<Line<'static>> {
-    let mut out: Vec<Line<'static>> = Vec::new();
+    shape: Shape,
+) -> Vec<(usize, usize, Line<'static>)> {
+    let mut out = Vec::new();
     for i in (0..=bottom.row).rev() {
-        let mut lines = row_lines(rows, i, width, tick, spaced);
+        let mut lines = row_lines(rows, i, width, shape);
         if i == bottom.row {
             lines.truncate(bottom.line);
         }
-        out.extend(lines.into_iter().rev());
+        out.extend(lines.into_iter().enumerate().rev().map(|(n, line)| (i, n, line)));
         if out.len() >= height {
             break;
         }
@@ -1613,26 +2099,24 @@ fn tail(
 /// block, what the agent did is plain text, tool calls are dim one-liners.
 /// The only place that decides how tall a row is: scrolling counts these same
 /// lines, so it cannot disagree with what is drawn.
-fn row_lines(rows: &[Row], i: usize, width: usize, tick: u64, spaced: bool) -> Vec<Line<'static>> {
+fn row_lines(rows: &[Row], i: usize, width: usize, shape: Shape) -> Vec<Line<'static>> {
     let row = &rows[i];
-    let call = row.mark != Mark::None;
-    // A run of calls is one block: the blank goes above its first. Otherwise
-    // above the first line of a message, never inside one. Notes and errors
-    // are asides and stay close to what they are about.
-    let gap = if call {
-        i > 0 && rows[i - 1].mark == Mark::None
-    } else {
-        i > 0 && row.begins && matches!(row.tone, Tone::You | Tone::Agent)
-    };
+    if !shape.shows(row) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
-    if spaced && gap {
+    if blank_above(rows, i, shape) {
         out.push(Line::raw(""));
     }
-    if call {
+    if row.mark != Mark::None {
         // The last call of a run of calls closes the tree.
-        let last = rows.get(i + 1).is_none_or(|next| next.mark == Mark::None);
-        out.push(tool_line(row, last, width, tick));
-        out.extend(output_block(row, last, width));
+        let next = rows[i + 1..].iter().find(|r| shape.shows(r));
+        let last = next.is_none_or(|next| next.mark == Mark::None);
+        let title = tool_line(row, last, width);
+        let prefix = if last { "   " } else { "│  " };
+        let block = row.step.as_ref().map(|s| s.block(&title, prefix, width, shape.verbose));
+        out.push(title);
+        out.extend(block.unwrap_or_default());
         return out;
     }
     // The agent's words: markdown, drawn by its own module.
@@ -1661,6 +2145,23 @@ fn row_lines(rows: &[Row], i: usize, width: usize, tick: u64, spaced: bool) -> V
         });
     }
     out
+}
+
+/// Whether the row has a blank line above it. A run of calls is one block: the
+/// blank goes above its first. Otherwise above the first line of a message,
+/// never inside one. Notes and errors are asides and stay close to what they
+/// are about.
+fn blank_above(rows: &[Row], i: usize, shape: Shape) -> bool {
+    let row = &rows[i];
+    let above = rows[..i].iter().rev().find(|r| shape.shows(r));
+    shape.spaced
+        && above.is_some_and(|above| {
+            if row.mark == Mark::None {
+                row.begins && matches!(row.tone, Tone::You | Tone::Agent)
+            } else {
+                above.mark == Mark::None
+            }
+        })
 }
 
 enum View<'a> {
@@ -1834,8 +2335,9 @@ pub(super) fn kmg(n: u64) -> String {
     }
 }
 
-/// `mm:ss`, from the log's own timestamps: a finished session's elapsed time
-/// stops at its last event instead of growing while you look at it.
+/// How long the newest message has been worked on, `8s` or `2m 5s`, from the
+/// log's own timestamps: once the run is over it stops at its last event instead
+/// of growing while you look at it. Waiting for an answer counts as well.
 fn elapsed(watch: &Watch) -> Option<String> {
     let first: jiff::Timestamp = watch.first_ts.as_deref()?.parse().ok()?;
     let end = match watch.ended {
@@ -1843,10 +2345,10 @@ fn elapsed(watch: &Watch) -> Option<String> {
         None => jiff::Timestamp::now(),
     };
     let secs = (end.as_second() - first.as_second()).max(0);
-    Some(if secs >= 3600 {
-        format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
-    } else {
-        format!("{:02}:{:02}", secs / 60, secs % 60)
+    Some(match (secs / 3600, secs / 60 % 60, secs % 60) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, s) => format!("{m}m {s}s"),
+        (h, m, s) => format!("{h}h {m}m {s}s"),
     })
 }
 
@@ -1955,15 +2457,20 @@ pub(super) fn draw_transcript(frame: &mut Frame, inner: Rect, watch: &Watch, tic
     let working = watch.working() && view.is_none() && inner.height > 1;
     let (following, scrolled) = watch.room(inner.height);
     let room = if view.is_some() { scrolled } else { following };
-    let mut lines = view.or_else(|| watch.end()).map_or_else(Vec::new, |at| {
-        tail(&watch.rows, at, inner.width as usize, room, tick, watch.spaced)
+    let lines = view.or_else(|| watch.end()).map_or_else(Vec::new, |at| {
+        tail(&watch.rows, at, inner.width as usize, room, watch.shape)
     });
+    let places: Vec<(usize, usize)> = lines.iter().map(|l| (l.0, l.1)).collect();
+    let mut lines: Vec<Line> = lines.into_iter().map(|l| l.2).collect();
     if working {
         let mut cue = vec![Span::styled(
             format!("{} ", orbit(tick)),
             Style::new().fg(GREEN),
         )];
         cue.extend(shimmer("working", tick));
+        if let Some(time) = elapsed(watch) {
+            cue.push(Span::styled(format!(" {time}"), Style::new().fg(DIM)));
+        }
         lines.push(Line::from(cue));
     }
     // Anchored to the bottom, next to the input box, like a chat: a short
@@ -1974,10 +2481,131 @@ pub(super) fn draw_transcript(frame: &mut Frame, inner: Rect, watch: &Watch, tic
     let blank = (inner.height as usize).saturating_sub(lines.len());
     lines.splice(0..0, std::iter::repeat_n(Line::raw(""), blank));
     frame.render_widget(Paragraph::new(lines), inner);
+    if watch.working() {
+        blink(frame, inner, watch, tick, blank, &places);
+    }
+    let stuck = if watch.shape.verbose && view.is_some() {
+        draw_stuck(frame, inner, watch, &places)
+    } else {
+        0
+    };
+    watch.stuck.set(stuck);
+    *watch.steps.borrow_mut() = step_places(watch, inner, blank, stuck, &places);
     watch.jump.set(None);
     if view.is_some() && inner.height > 1 {
         draw_jump(frame, inner, watch);
     }
+    draw_bar(frame, inner, watch);
+}
+
+/// The scroll bar: a thin line in the column of space right of the chat, as long
+/// as the part that shows and only there when there is more than that.
+fn draw_bar(frame: &mut Frame, inner: Rect, watch: &Watch) {
+    let lines = |rows: usize| (0..rows).map(|row| watch.height(row, inner.width)).sum::<usize>();
+    let total = lines(watch.rows.len());
+    let (following, scrolled) = watch.room(inner.height);
+    let (room, above) = match watch.view.get() {
+        None => (following, total.saturating_sub(following)),
+        Some(at) => (scrolled, (lines(at.row) + at.line).saturating_sub(scrolled)),
+    };
+    let track = Rect { x: inner.x + inner.width, width: 1, ..inner }.intersection(frame.area());
+    let bar = Bar::new(track, total, room, above);
+    watch.bar.set(bar);
+    if let Some(bar) = bar {
+        let color = if watch.held.is_some() { AMBER } else { FAINT };
+        for y in bar.at..bar.at + bar.len {
+            frame.buffer_mut()[(track.x, track.y + y as u16)].set_symbol("┃").set_fg(color);
+        }
+    }
+}
+
+/// The dots of the calls that are running go on and off, about once a second.
+/// Painted over the drawn rows, so that a row's lines do not depend on the time.
+/// Only while the agent works: waiting for an answer, or cut off, is not running.
+fn blink(
+    frame: &mut Frame,
+    inner: Rect,
+    watch: &Watch,
+    tick: u64,
+    blank: usize,
+    places: &[(usize, usize)],
+) {
+    if (tick / 6).is_multiple_of(2) {
+        return;
+    }
+    for (n, &(row, line)) in places.iter().enumerate() {
+        let title = line == usize::from(blank_above(&watch.rows, row, watch.shape));
+        if title && watch.rows[row].mark == Mark::Running {
+            // After the tree, which is three cells.
+            let dot = Rect { x: inner.x + 3, y: inner.y + (blank + n) as u16, width: 1, height: 1 };
+            frame.render_widget(Clear, dot.intersection(inner));
+        }
+    }
+}
+
+/// The most lines of a message kept at the top.
+const STUCK_LINES: usize = 2;
+
+/// While scrolled back in verbose mode, the message that the steps on screen
+/// belong to stays at the top, over the first lines. Returns how many it took.
+/// It is the last message that starts above the screen, so it is the newest one
+/// until you scroll past that. When the next message comes up to it, it makes
+/// room, and with its own first line on screen it is not needed.
+fn draw_stuck(frame: &mut Frame, inner: Rect, watch: &Watch, places: &[(usize, usize)]) -> usize {
+    let rows = &watch.rows;
+    let starts = |row: usize| rows[row].tone == Tone::You && rows[row].begins;
+    let first = |row: usize| usize::from(blank_above(rows, row, watch.shape));
+    let Some(&(top, line)) = places.first() else {
+        return 0;
+    };
+    // The first message that starts on screen, and how far down.
+    let next = places.iter().position(|&(row, n)| starts(row) && n == first(row));
+    let above = (0..=top).rev().find(|&row| starts(row) && (row < top || line > first(row)));
+    let Some(from) = above else {
+        return 0;
+    };
+    let message = (from..rows.len()).take_while(|&r| r == from || (rows[r].tone == Tone::You && !rows[r].begins));
+    let mut lines: Vec<Line> = message
+        // No more than can be shown, and one to know whether there is more.
+        .take(STUCK_LINES + 1)
+        .flat_map(|row| row_lines(rows, row, inner.width as usize, watch.shape).into_iter().skip(first(row)))
+        .collect();
+    let whole = lines.len();
+    lines.truncate(STUCK_LINES.min(next.unwrap_or(STUCK_LINES)).min(inner.height as usize / 4));
+    let taken = lines.len();
+    if taken == 0 {
+        return 0;
+    }
+    let area = Rect { height: taken as u16, ..inner };
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines), area);
+    if whole > taken && inner.width > 1 {
+        let corner = (inner.x + inner.width - 1, inner.y + taken as u16 - 1);
+        frame.buffer_mut()[corner].set_symbol("…");
+    }
+    taken
+}
+
+/// Where each step is on the screen, its line and its block as one.
+fn step_places(
+    watch: &Watch,
+    inner: Rect,
+    blank: usize,
+    stuck: usize,
+    places: &[(usize, usize)],
+) -> Vec<(Rect, usize)> {
+    let mut out: Vec<(Rect, usize)> = Vec::new();
+    for (n, &(row, line)) in places.iter().enumerate().skip(stuck) {
+        // The blank line above the step is not part of it.
+        if watch.rows[row].step.is_none() || (line == 0 && blank_above(&watch.rows, row, watch.shape)) {
+            continue;
+        }
+        match out.last_mut() {
+            Some((area, last)) if *last == row => area.height += 1,
+            _ => out.push((Rect { y: inner.y + (blank + n) as u16, height: 1, ..inner }, row)),
+        }
+    }
+    out
 }
 
 /// The "jump to latest" button, on the pane's last line while scrolled back.
@@ -2020,28 +2648,34 @@ fn subagent_label(watch: &Watch) -> Option<String> {
     ))
 }
 
-/// The sub-agents button, at the left end of the mode row: click it to open
-/// the helpers. Its place is kept for the click (a mouse event has only a
-/// position), by the caller.
-fn draw_subagent_button(frame: &mut Frame, rect: Rect, watch: &Watch, label: String) {
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            label,
-            if watch.button_focus {
-                // Selected: reversed, so it is plain that Enter will open it.
-                Style::new()
-                    .fg(Color::Rgb(0x14, 0x11, 0x0f))
-                    .bg(AMBER)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::new()
-                    .fg(AMBER)
-                    .bg(RAISED)
-                    .add_modifier(Modifier::BOLD)
-            },
-        )),
-        rect,
-    );
+/// The button that counts the commands in the background.
+fn shells_label(watch: &Watch) -> String {
+    format!(" ● {} shell{} ▸ ", watch.background, if watch.background == 1 { "" } else { "s" })
+}
+
+/// What is going on beside the chat, at the left end of the mode row: a button
+/// for each, and which key gets there. Their places are kept for a click (a
+/// mouse event has only a position).
+fn draw_buttons(frame: &mut Frame, row: Rect, buttons: &[(Manage, String)], hint: &'static str, watch: &Watch) {
+    let mut x = row.x;
+    for (what, label) in buttons {
+        let rect = Rect { x, width: Span::raw(label).width() as u16, height: 1, ..row };
+        x = rect.right() + 1;
+        // Selected: reversed, so it is plain that Enter will open it.
+        let style = if watch.managing() == Some(*what) {
+            Style::new().fg(Color::Rgb(0x14, 0x11, 0x0f)).bg(AMBER)
+        } else {
+            Style::new().fg(if *what == Manage::Shells { BLUE } else { AMBER }).bg(RAISED)
+        };
+        let button = Span::styled(label.clone(), style.add_modifier(Modifier::BOLD));
+        frame.render_widget(Paragraph::new(button), rect);
+        match what {
+            Manage::Shells => watch.tasks_line.set(Some(rect)),
+            Manage::Agents => watch.button.set(Some(rect)),
+        }
+    }
+    let rest = Rect { x, width: row.right().saturating_sub(x), height: 1, ..row };
+    frame.render_widget(Paragraph::new(Span::styled(hint, Style::new().fg(DIM))), rest);
 }
 
 pub fn draw(
@@ -2072,6 +2706,7 @@ pub fn draw(
     let side_w = watch.sidebar_width(main.width);
     let [left, side] =
         Layout::horizontal([Constraint::Min(0), Constraint::Length(side_w)]).areas(main);
+    watch.pane.set(left);
 
     // The agent's questions sit under the input box, in the rows between it
     // and the mode line: no frame, and the same height on every tab. They
@@ -2087,7 +2722,7 @@ pub fn draw(
         Constraint::Length(1),
     ])
     .areas(left);
-    draw_input(frame, input, watch, look.tick);
+    draw_input(frame, input, watch);
     if let Some(form) = ask {
         let inner = Rect {
             x: ask_area.x + 1,
@@ -2103,29 +2738,41 @@ pub fn draw(
         );
     }
     let label = watch.mode().unwrap_or(crate::DEFAULT_MODE);
-    let button = subagent_label(watch);
-    let full = mode_line(label);
-    // The mode is at the right end; the button, when there is one, takes the
-    // left. The mode's sentence gives way first, then the button.
-    let button_width = button.as_ref().map_or(0, |b| b.chars().count() as u16);
-    let room = (mode_row.width).saturating_sub(button_width + 2);
-    let line = if full.width() as u16 <= room {
-        full
+    let mut buttons: Vec<(Manage, String)> = watch
+        .buttons()
+        .into_iter()
+        .filter_map(|what| match what {
+            Manage::Shells => Some((what, shells_label(watch))),
+            Manage::Agents => Some((what, subagent_label(watch)?)),
+        })
+        .collect();
+    let (full, short) = if watch.draft.is_shell() {
+        (shell_line(), shell_line_short())
     } else {
-        mode_line_with(label, false)
+        (mode_line(label), mode_line_with(label, false))
     };
-    watch.button.set(None);
-    if let Some(text) = button
-        && line.width() as u16 <= room
-    {
-        let rect = Rect {
-            width: button_width,
-            height: 1,
-            ..mode_row
-        };
-        watch.button.set(Some(rect));
-        draw_subagent_button(frame, rect, watch, text);
+    let mut hint = match watch.managing() {
+        _ if buttons.is_empty() => "",
+        None => "↓ to manage",
+        Some(_) if buttons.len() > 1 => "← → · Enter to open",
+        Some(_) => "Enter to open",
+    };
+    // The mode is at the right end, the buttons take the left. Short of room,
+    // the mode's sentence gives way first, then the hint, then a button.
+    let fits = |buttons: &[(Manage, String)], hint: &str, mode: &Line| {
+        let taken: usize = buttons.iter().map(|(_, text)| Span::raw(text).width() + 1).sum();
+        taken + Span::raw(hint).width() + 1 + mode.width() <= usize::from(mode_row.width)
+    };
+    let line = if buttons.is_empty() || fits(&buttons, hint, &full) { full } else { short };
+    if !fits(&buttons, hint, &line) {
+        hint = "";
     }
+    while !buttons.is_empty() && !fits(&buttons, hint, &line) {
+        buttons.pop();
+    }
+    watch.button.set(None);
+    watch.tasks_line.set(None);
+    draw_buttons(frame, mode_row, &buttons, hint, watch);
     frame.render_widget(Paragraph::new(line).alignment(Alignment::Right), mode_row);
     // A column of space each side, as the design has it.
     let inner = Rect {
@@ -2134,11 +2781,18 @@ pub fn draw(
         width: body.width.saturating_sub(2),
         height: body.height,
     };
+    watch.choices.borrow_mut().clear();
     // With a question open the transcript ends above its dialog, not under it:
     // the newest rows are at the bottom now, exactly where the dialog goes.
     let dialog = watch.asking.first().map(|question| {
-        let lines = dialog_lines(frame.area().as_size(), watch, question);
-        (dialog_rect(left, input, &lines), lines)
+        let (lines, places) = dialog_lines(frame.area().as_size(), watch, question);
+        let rect = dialog_rect(left, input, &lines);
+        // The list of commands is drawn over the dialog, so there is nothing
+        // to click under it.
+        if popup.is_none() {
+            *watch.choices.borrow_mut() = place_buttons(rect, lines.len(), &places, &question.id);
+        }
+        (rect, lines)
     });
     let inner = match &dialog {
         Some((rect, _)) => Rect {
@@ -2152,7 +2806,7 @@ pub fn draw(
         draw_sidebar(frame, side, watch);
     }
     if let Some((rect, lines)) = dialog {
-        draw_dialog(frame, rect, lines);
+        draw_dialog(frame, rect, lines, watch.asking.len());
     }
     if let Some((found, selected)) = popup {
         commands::draw_popup(frame, left, input, found, selected);
@@ -2163,8 +2817,12 @@ pub fn draw(
 /// the context in use, what it has cost and the machine's load. Cut at the
 /// right edge rather than wrapped, so it is always exactly one row.
 fn metrics_line(watch: &Watch, reading: &Reading, width: u16) -> Line<'static> {
+    let model = watch.model.as_ref().map(|model| match &watch.effort {
+        Some(effort) => format!("{model} {effort}"),
+        None => model.clone(),
+    });
     figures_line(
-        watch.model.as_deref(),
+        model.as_deref(),
         &context(watch),
         &money(watch.cost, watch.unpriced),
         reading,
@@ -2237,7 +2895,7 @@ pub(super) fn draw_sidebar(frame: &mut Frame, area: Rect, watch: &Watch) {
     // Rows of figures, as in the Stitch mock. The model is first here (not in the header)
     // and the machine's load is in the footer, so it is not repeated.
     //
-    // Row 1: what it has done. What it is doing (forging, done, waiting for
+    // Row 1: what it has done. What it is doing (working, done, waiting for
     // you, and for how long) is on the input box, where you act on it.
     let done = vec![
         Span::styled(watch.calls.to_string(), hi),
@@ -2250,10 +2908,11 @@ pub(super) fn draw_sidebar(frame: &mut Frame, area: Rect, watch: &Watch) {
     let mut stats = Vec::new();
     // The model first: what everything below was spent on. It can change
     // mid-session with /model, which is why it is read from the log.
-    if let Some(model) = &watch.model {
+    if let Some(model) = watch.model.as_ref().filter(|m| !m.is_empty()) {
         stats.push(Line::from(vec![
             Span::styled("◆ ", Style::new().fg(AMBER)),
             Span::styled(one_line(model, width.saturating_sub(10)), hi),
+            Span::styled(watch.effort.as_ref().map_or(String::new(), |e| format!(" {e}")), dim),
         ]));
     }
     stats.push(Line::from(done));
@@ -2612,35 +3271,21 @@ fn draw_diff(frame: &mut Frame, area: Rect, watch: &Watch, view: &View) {
     );
 }
 
-/// What the session is doing, as one short line: `● forging · 04:12 · turn 3`.
-/// It sits on the top edge of the input box, next to where you answer it.
-fn status_line(watch: &Watch, tick: u64) -> Line<'static> {
-    let dim = Style::new().fg(DIM);
-    let (state, color) = status(watch);
-    let word = if watch.working() {
-        "forging".to_owned()
-    } else {
-        state
-    };
-    let mut spans = vec![
-        Span::raw(" "),
-        // The dot spins while the agent works, so the box shows life too.
-        Span::styled(
-            if watch.working() {
-                format!("{} ", spinner(tick))
-            } else {
-                "● ".to_owned()
-            },
-            Style::new().fg(color),
-        ),
-    ];
-    if !word.is_empty() {
-        spans.push(Span::raw(word));
-        spans.push(Span::styled(" · ", dim));
+/// Where the session stands, as one short line on the top edge of the input box,
+/// next to where you answer it: `● done · 2m 5s`. Nothing while the agent works:
+/// the "working" line has the time then.
+fn status_line(watch: &Watch) -> Line<'static> {
+    if watch.working() {
+        return Line::default();
     }
-    spans.push(Span::raw(elapsed(watch).unwrap_or_else(|| "--:--".into())));
-    spans.push(Span::styled(" · turn ", dim));
-    spans.push(Span::raw(format!("{} ", watch.turn)));
+    let (state, color) = status(watch);
+    let mut spans = vec![Span::raw(" "), Span::styled("● ", Style::new().fg(color)), Span::raw(state)];
+    if watch.ended.is_some()
+        && let Some(time) = elapsed(watch)
+    {
+        spans.push(Span::styled(format!(" · {time}"), Style::new().fg(DIM)));
+    }
+    spans.push(Span::raw(" "));
     Line::from(spans)
 }
 
@@ -2714,6 +3359,27 @@ fn mode_line_with(label: &str, about: bool) -> Line<'static> {
     Line::from(spans)
 }
 
+/// What stands before the text in the box: `!` while it is a shell command.
+pub(super) fn prompt_sign(draft: &Draft, surface: Style) -> Span<'static> {
+    if draft.is_shell() {
+        Span::styled("! ", surface.fg(SHELL).add_modifier(Modifier::BOLD))
+    } else {
+        Span::styled("› ", surface.fg(AMBER))
+    }
+}
+
+/// The row under the box in shell mode, in the place of the permission mode,
+/// which has no say over what the person runs.
+pub(super) fn shell_line() -> Line<'static> {
+    let mut line = shell_line_short();
+    line.push_span(Span::styled("  Enter runs it · Esc leaves", Style::new().fg(DIM)));
+    line
+}
+
+pub(super) fn shell_line_short() -> Line<'static> {
+    Line::from(Span::styled("! shell mode", Style::new().fg(SHELL).add_modifier(Modifier::BOLD)))
+}
+
 /// The input box's text, right of its two-cell prompt.
 pub(super) fn text_area(inner: Rect) -> Rect {
     Rect {
@@ -2723,7 +3389,7 @@ pub(super) fn text_area(inner: Rect) -> Rect {
     }
 }
 
-fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch, tick: u64) {
+fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch) {
     // The raised surface of the mock (#1c1815): the box is a filled block, not
     // only an outline.
     let surface = Style::new().bg(RAISED);
@@ -2731,21 +3397,27 @@ fn draw_input(frame: &mut Frame, area: Rect, watch: &Watch, tick: u64) {
         Block::bordered()
             .title(title)
             .style(surface)
-            .border_style(Style::new().fg(mode_color(watch.mode().unwrap_or(crate::DEFAULT_MODE))))
+            .border_style(Style::new().fg(if watch.draft.is_shell() {
+                SHELL
+            } else {
+                mode_color(watch.mode().unwrap_or(crate::DEFAULT_MODE))
+            }))
     };
-    let hint = if watch.has_question() {
+    let hint = if watch.draft.is_shell() {
+        "run a command yourself"
+    } else if watch.has_question() {
         "type a reason to deny with it"
     } else {
         "message the agent while it works"
     };
     // Status sits on the top edge at the right, clear of the typing.
-    let block = block(status_line(watch, tick).right_aligned());
+    let block = block(status_line(watch).right_aligned());
     let inner = block.inner(area);
     let mut lines = watch.draft.lines(
         (inner.width as usize).saturating_sub(2),
         INPUT_MAX_ROWS,
         surface,
-        Span::styled("› ", surface.fg(AMBER)),
+        prompt_sign(&watch.draft, surface),
     );
     if watch.draft.is_empty()
         && let Some(first) = lines.first_mut()
@@ -2843,70 +3515,74 @@ fn draw_header(frame: &mut Frame, area: Rect, watch: &Watch, level: Level, tick:
 /// The approval, as a pop-up sitting just above the input it is answered in.
 /// The question's text, as the dialog shows it. Its own function because `draw`
 /// needs the dialog's height before drawing it, to end the transcript above it.
-fn dialog_lines(screen: Size, watch: &Watch, question: &Question) -> Vec<Line<'static>> {
+///
+/// The last line holds the buttons; the second value says which, and where on
+/// that line.
+fn dialog_lines(
+    screen: Size,
+    watch: &Watch,
+    question: &Question,
+) -> (Vec<Line<'static>>, Vec<(Choice, u16, u16)>) {
     let fits = watch.fits(screen);
-    let body: Vec<Line> = if !fits {
-        vec![
-            // Short on purpose: the dialog sits in the space beside the sidebar,
-            // and a sentence that gets cut there hides the one fact that matters.
-            Line::raw("Too big for this screen: it can only be denied."),
-            Line::raw(format!(
-                "Read it with: forge attach {}",
-                one_line(&watch.id, 40)
-            )),
-        ]
-    } else if let Some((path, a, d)) = &question.change {
-        vec![Line::from(vec![
-            Span::raw(format!("{path}  ")),
-            Span::styled(format!("+{a}"), Style::new().fg(GREEN)),
-            Span::raw(" "),
-            Span::styled(format!("−{d}"), Style::new().fg(RED)),
-            Span::styled(
-                "  the change is in the panel on the right",
-                Style::new().fg(DIM),
-            ),
-        ])]
+    let mut lines = if fits {
+        question.asked.lines(watch.dialog_width(screen))
     } else {
-        question.body.iter().cloned().map(Line::raw).collect()
+        vec![
+            // Short on purpose: a sentence that is cut by the box would hide
+            // the one fact that matters.
+            Line::raw("Too big for this screen: it can only be denied."),
+            Line::raw(format!("Read it with: forge attach {}", one_line(&watch.id, 40))),
+            Line::default(),
+        ]
     };
     let key = Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);
-    let mut lines = vec![Line::from(vec![
-        Span::styled(
-            question.tool.clone(),
-            Style::new().fg(AMBER).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" wants to run: "),
-        Span::raw(question.reason.clone()),
-    ])];
-    lines.extend(body);
-    if fits && let Some(place) = &question.covers {
-        lines.push(Line::styled(
-            format!("Always would cover: {place}"),
-            Style::new().fg(DIM),
-        ));
-    }
-    let mut choices = Vec::new();
+    let mut choices = Line::default();
+    let mut places = Vec::new();
+    // The key and the word are one button.
+    let mut button = |choice, chord: &str, color, word: &str| {
+        let from = choices.width();
+        choices.push_span(Span::styled(format!(" {chord} "), key.fg(color)));
+        choices.push_span(Span::styled(format!(" {word} "), Style::new().bg(BUTTON)));
+        places.push((choice, from as u16, (choices.width() - from) as u16));
+        choices.push_span(Span::raw("  "));
+    };
+    // With text typed, Enter denies with it and Esc is about the text.
+    let typed = !watch.draft.expanded().trim().is_empty();
     if fits {
-        choices.push(Span::styled(" Enter ", key.fg(GREEN)));
-        choices.push(Span::raw(" allow   "));
+        button(Choice::Allow, if typed { "Click" } else { "Enter" }, GREEN, "allow");
         if question.can_remember {
-            let chord = watch.keys.label(Bind::Always);
-            choices.push(Span::styled(format!(" {chord} "), key.fg(GREEN)));
-            choices.push(Span::raw(if question.covers.is_some() {
-                " always this session   "
-            } else {
-                " always here   "
-            }));
+            button(Choice::Always, &watch.keys.label(Bind::Always), GREEN, "always");
         }
     }
-    choices.push(Span::styled(" Esc ", key.fg(RED)));
-    choices.push(Span::raw(" deny   "));
-    choices.push(Span::styled(
-        "or type why below, then Enter",
-        Style::new().fg(DIM),
-    ));
-    lines.push(Line::from(choices));
-    lines
+    button(Choice::Deny, if typed { "Enter" } else { "Esc" }, RED, "deny");
+    lines.push(choices);
+    (lines, places)
+}
+
+/// Where the buttons of `dialog_lines` are on the screen: on the last row in
+/// the box, if the box has room for it.
+fn place_buttons(
+    dialog: Rect,
+    lines: usize,
+    places: &[(Choice, u16, u16)],
+    id: &str,
+) -> Vec<Button> {
+    if (dialog.height as usize) < lines + 2 {
+        return Vec::new();
+    }
+    // Inside the border and the column of space beside it.
+    let row = Rect {
+        x: dialog.x + 2,
+        y: dialog.y + dialog.height - 2,
+        width: dialog.width.saturating_sub(4),
+        height: 1,
+    };
+    let button = |&(choice, from, width): &(Choice, u16, u16)| Button {
+        choice,
+        id: id.to_owned(),
+        at: Rect { x: row.x + from, width, ..row }.intersection(row),
+    };
+    places.iter().map(button).filter(|b| b.at.width > 0).collect()
 }
 
 /// The dialog's box: right above the input, as tall as its text.
@@ -2921,12 +3597,19 @@ fn dialog_rect(left: Rect, input: Rect, lines: &[Line]) -> Rect {
     }
 }
 
-fn draw_dialog(frame: &mut Frame, dialog: Rect, lines: Vec<Line<'static>>) {
+fn draw_dialog(frame: &mut Frame, dialog: Rect, lines: Vec<Line<'static>>, waiting: usize) {
+    let title = if waiting > 1 {
+        format!(" Permission · 1 of {waiting} ")
+    } else {
+        " Permission ".to_owned()
+    };
     frame.render_widget(Clear, dialog);
     frame.render_widget(
         Paragraph::new(lines).block(
             Block::bordered()
                 .border_style(Style::new().fg(AMBER))
+                .title(title)
+                .title_bottom(Line::styled(" or type why not, then Enter ", Style::new().fg(DIM)).right_aligned())
                 .padding(ratatui::widgets::Padding::horizontal(1)),
         ),
         dialog,
@@ -2958,20 +3641,29 @@ mod tests {
             changes: Changes::default(),
             diff_open: false,
             sel_file: 0,
-            spaced: false,
+            shape: Shape::default(),
+            steps: Default::default(),
+            pane: Default::default(),
+            stuck: Default::default(),
+            glide: Default::default(),
+            heights: Default::default(),
+            bar: Default::default(),
+            held: None,
             side_delta: 0,
             sel_hunk: 0,
             diff_scroll: 0,
             todos: Vec::new(),
             todo_call: None,
             runs: HashMap::new(),
+            started: Default::default(),
+            background: 0,
             run_calls: HashMap::new(),
             call_rows: HashMap::new(),
-            turn: 0,
             calls: 0,
             asked: 0,
             denied: 0,
             model: None,
+            effort: None,
             mode: None,
             last_esc: None,
             keys: Keymap::default(),
@@ -2979,10 +3671,13 @@ mod tests {
             history: Vec::new(),
             hist_at: None,
             hist_stash: String::new(),
-            button_focus: false,
+            manage: None,
             button: std::cell::Cell::new(None),
+            tasks_line: Default::default(),
+            moved: Default::default(),
             transcript: std::cell::Cell::new(None),
             jump: std::cell::Cell::new(None),
+            choices: Default::default(),
             cwd: None,
             place: None,
             window: None,
@@ -2996,6 +3691,13 @@ mod tests {
             last_ts: None,
             state: None,
             notice: None,
+        }
+    }
+
+    impl Watch {
+        /// A notch of the wheel with its glide at an end.
+        fn scroll_wheel(&mut self, up: bool) {
+            self.scroll(up, 3);
         }
     }
 
@@ -3091,7 +3793,7 @@ mod tests {
         let mut w = ask(true);
         assert_eq!(w.on_key(always, BIG), Action::None, "not in the first instant");
         aged(&mut w);
-        assert!(screen(&w, 100, 30).contains("Ctrl+Y  always here"));
+        assert!(screen(&w, 100, 30).contains("Ctrl+Y  always "));
         assert_eq!(
             w.on_key(always, BIG),
             Action::Answer {
@@ -3108,6 +3810,145 @@ mod tests {
         aged(&mut w);
         assert!(!screen(&w, 100, 30).contains("always"));
         assert_eq!(w.on_key(always, BIG), Action::None);
+    }
+
+    #[test]
+    fn a_batch_names_its_steps() {
+        let args = json!({"steps": [
+            {"tool": "browser_type", "args": {"target": "e1", "text": "Galio", "risk": "low"}},
+            {"tool": "browser_press_key", "args": {"key": "Enter", "risk": "low"}},
+            {"tool": "browser_snapshot", "args": {}},
+        ]});
+        assert_eq!(target(&args), "type \"Galio\", press_key Enter, snapshot");
+        assert_eq!(target(&json!({"steps": "x"})), "");
+    }
+
+    #[test]
+    fn a_yes_that_covers_a_website_says_so_and_offers_no_always() {
+        let mut w = watch();
+        w.apply(&EventPayload::ApprovalRequired {
+            id: "c1".into(),
+            tool: "t".into(),
+            args: json!({}),
+            reason: "open https://a.example".into(),
+            can_remember: false,
+            covers: Some("open, click and type on https://a.example".into()),
+        });
+        aged(&mut w);
+        let shown = screen(&w, 100, 30);
+        assert!(
+            shown.contains("Covers this session: open, click and type on")
+                && shown.contains(" https://a.example "),
+            "{shown}"
+        );
+        assert!(!shown.to_lowercase().contains("always"), "{shown}");
+    }
+
+    /// Beside the sidebar the box is narrower than its text used to be, and the
+    /// input grows upwards over it: both hid words that Enter still allowed.
+    #[test]
+    fn what_can_be_allowed_can_be_read_to_its_last_word() {
+        for (width, height) in [(80, 24), (100, 30), (160, 40)] {
+            for rows in 1..40 {
+                let mut w = watch();
+                let command = format!("{} last{}", "x".repeat(90), "\ny".repeat(rows));
+                require(&mut w, "c1", json!({"command": format!("{command} end")}));
+                type_text(&mut w, &"why ".repeat(60));
+                let shown = screen(&w, width, height);
+                let readable = shown.contains("last") && shown.contains("y end") && shown.contains("  deny");
+                let can_allow = shown.contains("Click  allow");
+                assert_eq!(can_allow, w.fits(Size { width, height }), "{rows}\n{shown}");
+                assert!(readable || !can_allow, "{width}x{height}, {rows} rows\n{shown}");
+                assert!(rows > 3 || can_allow, "{width}x{height}, {rows} rows\n{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_risk_is_shown_whole_however_long_the_step_is() {
+        let mut w = watch();
+        let button = "Pay now and start your plan";
+        w.apply(&EventPayload::ApprovalRequired {
+            id: "c1".into(),
+            tool: "mcp__browser__browser_click".into(),
+            args: json!({"target": "e2", "risk": "high"}),
+            reason: format!(
+                "click button \"{button}\" on https://shop.example. Risk: may spend money; \
+                 the agent says: starts a paid yearly plan for the user"
+            ),
+            can_remember: false,
+            covers: None,
+        });
+        aged(&mut w);
+        let shown = screen(&w, 100, 30);
+        println!("{shown}");
+        assert!(shown.contains("Risk     May spend money"), "{shown}");
+        assert!(shown.contains("for the user”"), "{shown}");
+        assert!(shown.contains("Pay now and start") && shown.contains("│ https://shop.example "), "{shown}");
+    }
+
+    /// The middle of the button that holds `word`, as drawn on `BIG`.
+    fn middle(w: &Watch, word: &str) -> (u16, u16) {
+        let shown = screen(w, BIG.width, BIG.height);
+        let (y, line) = shown
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains("Esc  deny"))
+            .unwrap_or_else(|| panic!("{shown}"));
+        let at = line.find(word).unwrap_or_else(|| panic!("no {word}: {shown}"));
+        (line[..at].chars().count() as u16 + 1, y as u16)
+    }
+
+    #[test]
+    fn the_buttons_of_a_question_do_what_their_keys_do() {
+        let answer = |allow, always| Action::Answer { id: "c1".into(), allow, always };
+        let mut w = watch();
+        w.apply(&EventPayload::ApprovalRequired {
+            id: "c1".into(),
+            tool: "bash".into(),
+            args: json!({"command": "make"}),
+            reason: "r".into(),
+            can_remember: true,
+            covers: None,
+        });
+        let (allow, always) = (middle(&w, "allow"), middle(&w, "always"));
+        let deny = middle(&w, "deny");
+        // The first instant protects from a click meant for what was there.
+        assert_eq!(w.on_click(allow), Action::None);
+        assert_eq!(w.on_click(always), Action::None);
+        assert_eq!(w.on_click(deny), answer(false, false));
+        aged(&mut w);
+        assert_eq!(w.on_click(allow), answer(true, false));
+        assert_eq!(w.on_click(middle(&w, "Enter")), answer(true, false), "the key's name too");
+        assert_eq!(w.on_click(always), answer(true, true));
+        assert_eq!(w.on_click((allow.0, allow.1 - 1)), Action::None, "the row above");
+        assert_eq!(w.on_click((allow.0 + 5, allow.1)), Action::None, "between two");
+
+        // What is typed is the reason, as with Enter.
+        w.paste("use make test");
+        assert_eq!(
+            w.on_click(deny),
+            Action::Deny { id: "c1".into(), reason: "use make test".into() }
+        );
+
+        // The next question is not answered by a click on this one's buttons.
+        require(&mut w, "c2", json!({"command": "rm x"}));
+        w.answered("c1");
+        aged(&mut w);
+        assert_eq!(w.on_click(allow), Action::None);
+        w.answered("c2");
+        screen(&w, BIG.width, BIG.height);
+        assert!(w.clickable().is_empty());
+    }
+
+    #[test]
+    fn a_question_that_cannot_be_read_has_no_button_to_allow_it() {
+        let mut w = watch();
+        require(&mut w, "c1", json!({"command": "x\n".repeat(200)}));
+        aged(&mut w);
+        screen(&w, BIG.width, BIG.height);
+        let choices: Vec<_> = w.choices.borrow().iter().map(|b| b.choice).collect();
+        assert_eq!(choices, [Choice::Deny]);
     }
 
     #[test]
@@ -3205,30 +4046,169 @@ mod tests {
         ));
         w.answered("c1");
         w.diff_open = true;
-        w.last_esc = None;
         assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::None);
         assert!(!w.diff_open, "closed, and the run was not stopped by it");
-        w.last_esc = None;
         assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::Cancel);
     }
 
     #[test]
-    fn a_double_esc_clears_the_message_and_does_not_interrupt_twice() {
+    fn with_text_typed_esc_never_stops_the_agent_and_two_clear_the_box() {
         let mut w = watch();
         w.state = Some(SessionState::Running);
         type_text(&mut w, "steer left");
-        // The first Esc interrupts (it cannot know a second is coming) and
-        // keeps the text.
-        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::Cancel);
+        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::None);
+        assert_eq!(w.draft, "steer left", "one does nothing");
+        // Two far apart are two single ones.
+        w.last_esc = Instant::now().checked_sub(Duration::from_secs(2));
+        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::None);
         assert_eq!(w.draft, "steer left");
-        // The second, right after, clears it and sends nothing.
+        // Two quick ones clear it, and stop nothing either.
         assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::None);
         assert!(w.draft.is_empty());
-        // Two Escs far apart are two single ones: the text stays.
-        type_text(&mut w, "again");
-        w.last_esc = Instant::now().checked_sub(Duration::from_secs(2));
+        // Now the box is empty, so Esc is for the agent.
         assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::Cancel);
+        // That one is not the first half of a pair.
+        type_text(&mut w, "again");
+        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::None);
         assert_eq!(w.draft, "again");
+        // An open question is not denied by it either, and the buttons say so.
+        require(&mut w, "c1", json!({"command": "ls"}));
+        w.last_esc = None;
+        assert_eq!(w.on_key(press(KeyCode::Esc), SCREEN), Action::None);
+        let shown = screen(&w, 100, 30);
+        assert!(shown.contains("Click  allow") && shown.contains("Enter  deny"), "{shown}");
+    }
+
+    /// A session with long and short output, a failure and a to-do list.
+    fn steps() -> Watch {
+        let mut w = watch();
+        w.push(Tone::You, "the older question");
+        w.push(Tone::Agent, "the older answer");
+        w.push(Tone::You, "fix the build\nand then\nrun every test");
+        let mut step = |id: &str, tool: &str, args: Value, out: Result<String, String>| {
+            w.apply(&EventPayload::ToolCall { id: id.into(), tool: tool.into(), args });
+            w.apply(&EventPayload::ToolResult {
+                id: id.into(),
+                ok: out.is_ok(),
+                output: out.clone().ok(),
+                error: out.err(),
+                duration_ms: 1,
+                truncated: false,
+                site: None,
+                pictures: vec![],
+            });
+        };
+        let many = |word: &str| (1..=40).map(|i| format!("{word} {i}")).collect::<Vec<_>>().join("\n");
+        step("a", "todo_write", json!({"items": []}), Ok("the list".into()));
+        step("b", "read_file", json!({"path": "src/main.rs", "offset": 3}), Ok(many("source")));
+        step("c", "bash", json!({"command": "cd web\nnpm ci\nnpm run build\nnpm test"}), Ok(format!("exit code 0\n{}", many("log"))));
+        step("d", "bash", json!({"command": "false"}), Err("exit code 1\nbroken pipe".into()));
+        w
+    }
+
+    #[test]
+    fn a_step_shows_a_few_lines_of_its_output_and_verbose_mode_all_of_it() {
+        let mut w = steps();
+        let shown = screen(&w, 100, 60);
+        assert_eq!(w.clickable().len(), 3);
+        for part in [
+            "offset: 3", "source 6", "… 34 more lines · click",
+            "$ cd web", "npm run build", "… 34 earlier lines · click", "log 40", "exit code 1", "broken pipe",
+        ] {
+            assert!(shown.contains(part), "{part}: {shown}");
+        }
+        assert!(!shown.contains("source 7") && !shown.contains("log 34 "), "{shown}");
+        assert!(!shown.contains("todo_write"), "{shown}");
+        // Said by the block, so not a second time, nor a command that is whole
+        // on its own line.
+        assert!(!shown.contains("failed:") && shown.matches("false").count() == 1, "{shown}");
+
+        w.shape.verbose = true;
+        let all = screen(&w, 100, 140);
+        for part in ["todo_write", "the list", "source 40", "npm test", "log 1 ", "log 40", "broken pipe"] {
+            assert!(all.contains(part), "{part}: {all}");
+        }
+        assert!(!all.contains("click to"), "{all}");
+        // A click makes one short, and it stays so in either mode.
+        let y = all.lines().position(|l| l.contains("● read_file")).unwrap() as u16;
+        w.toggle_step(w.step_at((10, y)).unwrap());
+        let one = screen(&w, 100, 140);
+        assert!(one.contains("34 more lines") && one.contains("log 1 "), "{one}");
+        w.shape.verbose = false;
+        assert!(screen(&w, 100, 140).contains("34 more lines"));
+    }
+
+    #[test]
+    fn an_opened_step_has_all_of_it_and_closes_to_what_it_was() {
+        let mut w = steps();
+        let before = screen(&w, 100, 60);
+        let row = |w: &Watch, what: &str| {
+            let shown = screen(w, 100, 60);
+            let y = shown.lines().position(|l| l.contains(what)).unwrap() as u16;
+            w.step_at((10, y)).unwrap()
+        };
+        let (read, build) = (row(&w, "● read_file"), row(&w, "$ cd web"));
+        w.toggle_step(build);
+        w.toggle_step(read);
+        // Tall enough for both at once.
+        let all = screen(&w, 100, 140);
+        for part in ["| 3", "source 1 ", "source 40", "npm test", "exit code 0", "log 1 ", "log 40", "▴ click to close"] {
+            assert!(all.contains(part), "{part}: {all}");
+        }
+        assert!(!all.contains("earlier lines") && !all.contains("more lines"), "{all}");
+        w.toggle_step(read);
+        w.toggle_step(build);
+        w.jump_to_latest();
+        assert_eq!(screen(&w, 100, 60), before);
+    }
+
+    #[test]
+    fn scrolled_back_in_verbose_mode_the_message_stays_at_the_top() {
+        let mut w = steps();
+        let size = Size::new(100, 20);
+        let top = |w: &Watch| {
+            let shown = screen(w, 100, 20);
+            let area = w.transcript.get().unwrap();
+            let pane: Vec<String> = shown.lines().skip(area.y as usize).take(2).map(str::to_owned).collect();
+            pane.join("\n")
+        };
+        w.shape.verbose = true;
+        assert!(!top(&w).contains("fix the build"), "following: {}", top(&w));
+        w.scroll(true, 1);
+        let stuck = top(&w);
+        println!("{}", screen(&w, 100, 20));
+        assert!(stuck.contains("› fix the build") && stuck.contains("and then") && stuck.contains('…'), "{stuck}");
+        // No step is under it to be clicked.
+        let area = w.transcript.get().unwrap();
+        assert_eq!(w.step_at((area.x, area.y)), None);
+        // At the top the message itself is there, once.
+        w.on_key(press(KeyCode::Home), size);
+        let shown = screen(&w, 100, 20);
+        assert_eq!(shown.matches("fix the build").count(), 1, "{shown}");
+        assert!(top(&w).contains("the older question"), "{}", top(&w));
+        // One line past the older message, that one is the one.
+        w.scroll(false, 1);
+        assert!(top(&w).contains("the older question"), "{}", top(&w));
+        // Not without verbose mode.
+        w.shape.verbose = false;
+        w.scroll(true, 1);
+        screen(&w, 100, 20);
+        assert_eq!(w.stuck.get(), 0);
+    }
+
+    #[test]
+    fn page_up_in_verbose_mode_leaves_no_line_unread() {
+        let mut w = steps();
+        w.shape.verbose = true;
+        let size = Size::new(100, 20);
+        let mut seen = screen(&w, 100, 20);
+        for _ in 0..10 {
+            w.on_key(press(KeyCode::PageUp), size);
+            seen += &screen(&w, 100, 20);
+        }
+        for part in ["source 1 ", "source 6", "source 40", "$ cd web", "log 35", "log 40", "the list"] {
+            assert!(seen.contains(part), "{part}: {seen}");
+        }
     }
 
     #[test]
@@ -3264,6 +4244,7 @@ mod tests {
                     model: "m".into(),
                     context_window: None,
                     mode: None,
+                    effort: None,
                 },
                 0,
             ),
@@ -3348,7 +4329,7 @@ mod tests {
         let mut w = watch();
         require(&mut w, "c1", json!({"command": "rm -r build"}));
         let shown = screen(&w, 100, 30);
-        assert!(shown.contains("or type why below"), "{shown}");
+        assert!(shown.contains("or type why not, then Enter"), "{shown}");
         assert!(shown.contains("type a reason to deny with it"), "{shown}");
         type_text(&mut w, "use make clean");
         assert_eq!(
@@ -3457,10 +4438,10 @@ mod tests {
         w.on_key(press(KeyCode::Down), size);
         assert_eq!(w.draft, "second");
         w.on_key(press(KeyCode::Down), size);
-        assert!(w.draft.is_empty() && !w.button_focus);
+        assert!(w.draft.is_empty() && w.manage.is_none());
         // No sub-agents: Down does nothing more.
         w.on_key(press(KeyCode::Down), size);
-        assert!(!w.button_focus);
+        assert!(w.manage.is_none());
         // Half-typed text is never replaced by history.
         w.on_key(press(KeyCode::Char('x')), size);
         w.on_key(press(KeyCode::Up), size);
@@ -3476,10 +4457,10 @@ mod tests {
             locked: Vec::new(),
         });
         w.on_key(press(KeyCode::Down), size);
-        assert!(w.button_focus);
+        assert!(w.manage.is_some());
         // Typing leaves the button; Up does too; Enter on it opens the screen.
         w.on_key(press(KeyCode::Up), size);
-        assert!(!w.button_focus && w.draft.is_empty());
+        assert!(w.manage.is_none() && w.draft.is_empty());
         w.on_key(press(KeyCode::Down), size);
         assert!(matches!(
             w.on_key(press(KeyCode::Enter), size),
@@ -3487,7 +4468,7 @@ mod tests {
         ));
         w.on_key(press(KeyCode::Down), size);
         w.on_key(press(KeyCode::Char('h')), size);
-        assert!(!w.button_focus && w.draft == "h");
+        assert!(w.manage.is_none() && w.draft == "h");
         // A recalled message that is then edited is an ordinary draft.
         w.draft.clear();
         w.on_key(press(KeyCode::Up), size);
@@ -3605,14 +4586,16 @@ mod tests {
         for spaced in [false, true] {
             for (width, height) in [(40, 9), (60, 12), (110, 24)] {
                 let mut w = watch();
-                w.spaced = spaced;
+                w.shape.spaced = spaced;
                 for i in 0..12 {
                     w.push(Tone::You, &format!("ask {i}"));
                     w.push(Tone::Agent, &format!("# head {i}\n\n- {}", "long ".repeat(40)));
                     w.push(Tone::Tool, &format!("call {i}"));
                     let last = w.rows.len() - 1;
                     w.rows[last].mark = Mark::Done(true);
-                    w.rows[last].out = vec!["a".into(), "b".into()];
+                    let mut step = Step::new("bash", &json!({}));
+                    step.finished("a\nb");
+                    w.rows[last].step = Some(step);
                 }
                 screen(&w, width, height);
                 let area = w.transcript.get().unwrap();
@@ -3707,7 +4690,7 @@ mod tests {
         require(&mut w, "c1", json!({"command": "rm -rf build && make"}));
         let shown = screen(&w, 100, 30);
         println!("{shown}");
-        assert!(shown.contains("bash wants to run: can run anything"));
+        assert!(shown.contains("Run this command?") && shown.contains("Why ask  Can run anything"));
         assert!(shown.contains("rm -rf build && make"));
         assert!(shown.contains("deny"));
     }
@@ -3808,6 +4791,7 @@ mod tests {
             duration_ms: 1,
             truncated: false,
             site: None,
+            pictures: vec![],
         });
     }
 
@@ -3863,20 +4847,20 @@ mod tests {
         let shown = screen_tick(&w, 0);
         let rows: Vec<&str> = shown
             .lines()
-            .filter(|l| l.contains("▸"))
+            .filter(|l| l.contains("├─ ●") || l.contains("╰─ ●"))
             .map(str::trim_end)
             .collect();
         assert_eq!(rows.len(), 2, "{shown}");
         assert!(
-            rows[0].contains("├─ ▸ grep") && rows[0].contains("session_table"),
+            rows[0].contains("├─ ● grep") && rows[0].contains("session_table"),
             "{shown}"
         );
         assert!(
-            rows[1].contains("╰─ ▸ read_file") && rows[1].contains("src/render.rs"),
+            rows[1].contains("╰─ ● read_file") && rows[1].contains("src/render.rs"),
             "{shown}"
         );
         assert!(
-            rows[0].contains("✓ 2 matches") && rows[1].contains("✓ 3 lines"),
+            rows[0].contains(" 2 matches") && rows[1].contains(" 3 lines"),
             "{shown}"
         );
         // Names start in one column, results end in one column.
@@ -3909,7 +4893,7 @@ mod tests {
             remembered: false,
         });
         result(&mut w, "c1", true);
-        assert!(screen_tick(&w, 0).contains("✓ allowed by you"));
+        assert!(screen_tick(&w, 0).contains(" allowed by you"));
     }
 
     #[test]
@@ -4005,6 +4989,7 @@ mod tests {
             duration_ms: 1,
             truncated: false,
             site: None,
+            pictures: vec![],
         });
         let shown = screen_tick(&w, 0);
         assert_eq!(shown.matches("boom").count(), 1, "{shown}");
@@ -4027,6 +5012,7 @@ mod tests {
             duration_ms: 1,
             truncated: false,
             site: None,
+            pictures: vec![],
         });
     }
 
@@ -4262,6 +5248,7 @@ mod tests {
             error: None,
             duration_ms: 1,
             truncated: false,
+            pictures: vec![],
             site: Some(EditSite {
                 line: 42,
                 before: vec!["fn f() {".into(), "let a = 0;".into()],
@@ -4302,6 +5289,7 @@ mod tests {
             mode: None,
             cwd: "/repo".into(),
             input: "two".into(),
+            effort: None,
         });
         assert!(!w.over(), "a new run in the same log is live again");
     }
@@ -4629,7 +5617,7 @@ mod tests {
         };
         let build = |spaced: bool| {
             let mut w = watch();
-            w.spaced = spaced;
+            w.shape.spaced = spaced;
             w.apply(&EventPayload::UserMessage {
                 text: "do it".into(),
             });
@@ -4702,15 +5690,84 @@ mod tests {
     }
 
     #[test]
-    fn a_running_tool_shows_a_spinner_that_moves_and_then_a_settled_mark() {
+    fn the_bar_shows_the_place_and_can_be_dragged_to_any_other() {
+        let mut w = numbered(300);
+        let size = Size::new(60, 20);
+        let thumb = |w: &Watch| {
+            let shown = screen(w, 60, 20);
+            let rows = shown.lines().enumerate().filter(|(_, l)| l.contains('┃'));
+            rows.map(|(y, _)| y as u16).collect::<Vec<_>>()
+        };
+        let end = thumb(&w);
+        let track = w.bar.get().unwrap().track;
+        assert_eq!(end.last(), Some(&(track.y + track.height - 1)), "following: at the end");
+        w.on_key(press(KeyCode::Home), size);
+        assert_eq!(thumb(&w)[0], track.y);
+        // Take hold of it and pull it down, past the end.
+        assert!(!w.hold_bar((track.x - 1, track.y)));
+        assert!(w.hold_bar((track.x, track.y)));
+        assert!(w.drag_bar(track.y + track.height / 2));
+        let middle = screen(&w, 60, 20);
+        assert!(middle.contains("> call 1"), "{middle}");
+        assert_eq!(thumb(&w)[0], track.y + track.height / 2);
+        assert!(w.drag_bar(90));
+        assert_eq!(w.view.get(), None, "following again");
+        assert!(w.drop_bar() && !w.drag_bar(track.y), "let go");
+        // Nothing hidden, no bar.
+        let few = numbered(3);
+        assert!(thumb(&few).is_empty() && few.bar.get().is_none());
+    }
+
+    #[test]
+    fn the_kept_heights_are_the_real_ones_whatever_changes() {
+        let mut w = steps();
+        let check = |w: &Watch| {
+            screen(w, 100, 30);
+            let width = w.transcript.get().unwrap().width;
+            for row in 0..w.rows.len() {
+                let real = row_lines(&w.rows, row, width as usize, w.shape).len();
+                assert_eq!(w.height(row, width), real, "row {row}");
+            }
+        };
+        check(&w);
+        w.shape.verbose = true;
+        check(&w);
+        let row = w.rows.iter().position(|r| r.step.is_some()).unwrap();
+        w.toggle_step(row);
+        check(&w);
+        call(&mut w, "late");
+        check(&w);
+        w.apply(&EventPayload::ToolResult {
+            id: "late".into(),
+            ok: true,
+            output: Some("exit code 0\none\ntwo".into()),
+            error: None,
+            duration_ms: 1,
+            truncated: false,
+            site: None,
+            pictures: vec![],
+        });
+        check(&w);
+    }
+
+    #[test]
+    fn the_dot_of_a_running_call_blinks_and_stands_still_once_it_ends() {
         let mut w = watch();
+        w.state = Some(SessionState::Running);
         call(&mut w, "c1");
-        let a = screen_tick(&w, 0);
-        let b = screen_tick(&w, 3);
-        assert!(a.contains(SPINNER[0]) && b.contains(SPINNER[3]), "{a}\n{b}");
+        let row = |w: &Watch, tick| {
+            let shown = screen_tick(w, tick);
+            shown.lines().find(|l| l.contains("╰─ ")).unwrap().to_owned()
+        };
+        assert!(row(&w, 0).contains("╰─ ● bash") && row(&w, 6).contains("╰─   bash"), "{}", row(&w, 6));
+        assert_eq!(styled_at(&w, 0, 100, 20, "●"), Some(WHITE));
+        // Waiting for a person is not running.
+        require(&mut w, "c1", json!({"command": "make"}));
+        assert!(row(&w, 6).contains("╰─ ● bash"));
+        w.answered("c1");
         result(&mut w, "c1", true);
-        let done = screen_tick(&w, 0);
-        assert!(done.contains("✓") && !done.contains(SPINNER[0]), "{done}");
+        assert_eq!(row(&w, 0), row(&w, 6));
+        assert!(row(&w, 0).contains("╰─ ● bash") && !row(&w, 0).contains('✓'));
     }
 
     /// The header's first characters: Spark in whichever character set this
@@ -4730,6 +5787,7 @@ mod tests {
             model: "muse-spark-1.3".into(),
             context_window: Some(128_000),
             mode: Some("work".into()),
+            effort: None,
         });
         w.apply(&EventPayload::Usage {
             input_tokens: 12_000,
@@ -4957,10 +6015,9 @@ mod tests {
     }
 
     #[test]
-    fn the_input_box_carries_the_status_and_it_moves_while_working() {
+    fn the_input_box_carries_the_status_and_keeps_still_while_working() {
         let mut w = watch();
         w.state = Some(SessionState::Running);
-        w.turn = 3;
         let wide = |w: &Watch, tick| screen_sized(w, tick, 120, 20);
         let (a, b) = (wide(&w, 0), wide(&w, 2));
         // The box's top edge, the row above the line you type on.
@@ -4968,19 +6025,64 @@ mod tests {
             let at = shown.lines().position(|l| l.contains("› ")).unwrap();
             shown.lines().nth(at - 1).unwrap().to_owned()
         };
-        assert!(edge(&a).contains("forging · "), "{}", edge(&a));
-        assert!(edge(&a).contains("· turn 3"), "{}", edge(&a));
-        assert_ne!(edge(&a), edge(&b), "the dot spins");
-        // Said once: not in the header, not in the sidebar.
-        assert!(!a.lines().next().unwrap().contains("forging"), "{a}");
-        assert_eq!(a.matches("forging").count(), 1, "{a}");
+        assert!(!edge(&a).contains('●'), "{}", edge(&a));
+        assert_eq!(edge(&a), edge(&b), "nothing on the edge moves");
+        // Said once, by the line above the box.
+        assert!(!a.contains("forging"), "{a}");
+        assert_eq!(a.matches("working").count(), 1, "{a}");
         // Waiting on a person, and finished.
         w.state = Some(SessionState::WaitingApproval);
         assert!(edge(&wide(&w, 0)).contains("waiting for you"));
         w.state = Some(SessionState::Completed);
         w.ended = Some(StopReason::FinalResponse);
         let done = wide(&w, 0);
-        assert!(edge(&done).contains("done ·"), "{}", edge(&done));
+        assert!(edge(&done).contains("● done ─") || edge(&done).contains("● done ┐"), "{}", edge(&done));
+    }
+
+    #[test]
+    fn the_time_is_beside_working_and_is_this_messages_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let mut w = watch();
+        w.follower = Follower::new(path.clone());
+        let now = jiff::Timestamp::now();
+        let mut seq = 0;
+        let mut log = |ago: i64, payload: EventPayload| {
+            use std::io::Write;
+            let ts = (now - jiff::SignedDuration::from_secs(ago)).to_string();
+            let event = Event { seq, ts, turn: 0, payload };
+            seq += 1;
+            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
+            writeln!(file, "{}", serde_json::to_string(&event).unwrap()).unwrap();
+        };
+        let start = || EventPayload::RunStart {
+            provider: "p".into(),
+            model: "m".into(),
+            context_window: None,
+            cwd: "/".into(),
+            input: "go".into(),
+            mode: None,
+            effort: None,
+        };
+        let end = || EventPayload::RunEnd { reason: StopReason::FinalResponse };
+        log(4000, start());
+        w.poll().unwrap();
+        log(275, end());
+        w.poll().unwrap();
+        w.state = Some(SessionState::Completed);
+        assert!(screen_tick(&w, 0).contains("● done · 1h 2m 5s "), "{}", screen_tick(&w, 0));
+        // The next message, in the same session.
+        log(125, start());
+        w.poll().unwrap();
+        w.state = Some(SessionState::Running);
+        let shown = screen_tick(&w, 0);
+        println!("{shown}");
+        assert!(shown.contains("working 2m 5s") || shown.contains("working 2m 6s"), "{shown}");
+        assert!(!shown.contains("turn"), "{shown}");
+        log(117, end());
+        w.poll().unwrap();
+        w.state = Some(SessionState::Completed);
+        assert!(screen_tick(&w, 0).contains("● done · 8s "));
     }
 
     #[test]
@@ -5020,28 +6122,22 @@ mod tests {
     }
 
     #[test]
-    fn success_settles_to_green_and_failure_to_red() {
-        let mut w = watch();
-        call(&mut w, "ok");
-        call(&mut w, "bad");
-        result(&mut w, "ok", true);
-        result(&mut w, "bad", false);
-        // Long enough ago that the bright flash has faded.
-        for row in &mut w.rows {
-            row.since = Instant::now() - Duration::from_secs(5);
-        }
-        assert_eq!(styled_at(&w, 0, 100, 20, "✓"), Some(GREEN));
-        assert_eq!(styled_at(&w, 0, 100, 20, "✗"), Some(RED));
-    }
-
-    #[test]
-    fn a_fresh_result_starts_bright_and_fades_into_its_colour() {
-        let mut w = watch();
-        call(&mut w, "c1");
-        result(&mut w, "c1", true);
-        let fresh = styled_at(&w, 0, 100, 20, "✓").unwrap();
-        assert_ne!(fresh, GREEN, "just arrived: still flashing");
-        assert_eq!(lerp(GREEN, RED, 0.0), GREEN);
+    fn a_dot_is_green_for_doing_white_for_looking_and_red_for_failing() {
+        let dot = |tool: &str, ok, age| {
+            let mut w = watch();
+            w.apply(&EventPayload::ToolCall { id: "a".into(), tool: tool.into(), args: json!({}) });
+            result(&mut w, "a", ok);
+            // Long enough ago, or not, for the bright flash to have faded.
+            w.rows[0].since = Instant::now() - Duration::from_secs(age);
+            styled_at(&w, 0, 100, 20, "●").unwrap()
+        };
+        assert_eq!(dot("bash", true, 5), GREEN);
+        assert_eq!(dot("browser_click", true, 5), GREEN);
+        assert_eq!(dot("read_file", true, 5), WHITE);
+        assert_eq!(dot("browser_snapshot", true, 5), WHITE);
+        assert_eq!(dot("bash", false, 5), RED);
+        assert_eq!(dot("read_file", false, 5), RED);
+        assert_ne!(dot("bash", true, 0), GREEN, "just arrived: still flashing");
     }
 
     #[test]

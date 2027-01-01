@@ -131,6 +131,7 @@ async fn a_silent_stream_fails_as_transient_and_keeps_what_had_arrived() {
             tools: vec![],
             model: "m".into(),
             max_tokens: None,
+            effort: None,
         };
         let error = tokio::time::timeout(
             Duration::from_secs(5),

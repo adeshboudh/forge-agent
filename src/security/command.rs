@@ -180,7 +180,8 @@ const WRAPPERS: [(&str, &[&str]); 16] = [
     ("watch", &["-n"]),
 ];
 
-fn judge_words(words: &[String], context: &Context) -> Found {
+/// The program these words start and its arguments, without what stands before it.
+fn peel(words: &[String]) -> Option<(String, &[String])> {
     let mut words = words;
     loop {
         let first = words.first()?;
@@ -206,8 +207,45 @@ fn judge_words(words: &[String], context: &Context) -> Found {
             words = &words[1..];
         }
     }
-    let name = program(&words[0]);
-    let args = &words[1..];
+    Some((program(words.first()?), &words[1..]))
+}
+
+/// Every program this text starts, as far as the text shows it.
+pub fn programs(text: &str) -> Vec<(String, Vec<String>)> {
+    fn collect(text: &str, depth: usize, found: &mut Vec<(String, Vec<String>)>) {
+        let Some(script) = split(text).filter(|_| depth <= MAX_DEPTH) else {
+            return;
+        };
+        for command in &script.commands {
+            for words in command.words.split(|w| w == "{") {
+                let Some((name, args)) = peel(words) else {
+                    continue;
+                };
+                if name == "eval" {
+                    collect(&args.join(" "), depth + 1, found);
+                } else if SHELLS.contains(&name.as_str()) {
+                    if let Some(at) = inline(args) {
+                        collect(&args[at + 1..].join(" "), depth + 1, found);
+                    }
+                }
+                found.push((name, args.to_vec()));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    collect(text, 0, &mut found);
+    found
+}
+
+const ADMIN: [&str; 6] = ["sudo", "doas", "su", "runas", "pkexec", "gsudo"];
+
+/// Whether this asks for administrator rights, which forge leaves to the person.
+pub fn is_admin(text: &str) -> bool {
+    programs(text).iter().any(|(name, _)| ADMIN.contains(&name.as_str()))
+}
+
+fn judge_words(words: &[String], context: &Context) -> Found {
+    let (name, args) = peel(words)?;
     // `$tool --flag`, or PowerShell's `$x = command`.
     if name.contains('$') {
         return match args.first().map(String::as_str) {
@@ -271,9 +309,7 @@ fn judge_program(name: &str, args: &[String], context: &Context) -> Found {
     let operands: Vec<&str> = operands(args);
     let first = operands.first().copied().unwrap_or_default();
     match name {
-        "sudo" | "doas" | "su" | "runas" | "pkexec" | "gsudo" => {
-            destroys("runs with administrator rights")
-        }
+        _ if ADMIN.contains(&name) => destroys("runs with administrator rights"),
         "rm" | "del" | "erase" | "unlink" | "remove-item" | "ri" => {
             if !context.moved && !operands.is_empty() && operands.iter().all(|o| is_rebuildable(o))
             {
@@ -429,16 +465,20 @@ fn judge_program(name: &str, args: &[String], context: &Context) -> Found {
     }
 }
 
-fn judge_shell(args: &[String], context: &Context) -> Found {
+/// Where a shell's option is that says "the command follows".
+fn inline(args: &[String]) -> Option<usize> {
     // `-c`, `-lc`, PowerShell's `-Command`, `cmd /c`.
-    let inline = args.iter().position(|a| {
+    args.iter().position(|a| {
         let a = a.to_ascii_lowercase();
         a == "/c"
             || a == "/k"
             || a == "-command"
             || (a.starts_with('-') && !a.starts_with("--") && a.len() < 5 && a.ends_with('c'))
-    });
-    if let Some(at) = inline {
+    })
+}
+
+fn judge_shell(args: &[String], context: &Context) -> Found {
+    if let Some(at) = inline(args) {
         return judge_text(&args[at + 1..].join(" "), context.depth + 1);
     }
     if args

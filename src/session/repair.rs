@@ -65,6 +65,7 @@ pub fn answer_dangling_calls(history: &[Event]) -> Vec<(u32, EventPayload)> {
                         duration_ms: 0,
                         truncated: false,
                         site: None,
+                        pictures: vec![],
                     },
                 ))
             }

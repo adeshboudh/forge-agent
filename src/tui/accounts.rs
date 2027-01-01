@@ -28,7 +28,8 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use forge::providers::catalog::{CATALOG, ProviderInfo, find};
+use forge::providers::catalog::{ProviderInfo, find};
+use forge::providers::released::Offer;
 use forge::providers::credentials::{Resolved, clean_key, resolve_key};
 use forge::providers::pricing::PriceBook;
 use forge::providers::provider::ProviderError;
@@ -125,6 +126,7 @@ pub enum Done {
 /// No `Debug`: a `Flow` can hold a key.
 pub enum Flow {
     Providers {
+        offered: Vec<&'static ProviderInfo>,
         sel: usize,
     },
     Key {
@@ -158,6 +160,17 @@ pub enum Flow {
         model: String,
         lines: Vec<String>,
     },
+    /// How hard the model should think. Comes after a model is picked, when the
+    /// model list knows levels for it, and by itself with `/thinking`.
+    Thinking {
+        provider: &'static ProviderInfo,
+        model: String,
+        levels: Vec<String>,
+        /// 0 is "the model decides", then the levels.
+        sel: usize,
+        /// What was just saved, if a model was picked before this.
+        saved: Option<String>,
+    },
 }
 
 /// What a key or a poll did to the flow.
@@ -169,7 +182,11 @@ pub enum Next {
 
 impl Accounts {
     pub fn connect(&self) -> Flow {
-        Flow::Providers { sel: 0 }
+        Flow::Providers { offered: self.offer().providers(), sel: 0 }
+    }
+
+    fn offer(&self) -> Offer {
+        Offer::from_env(&*self.env)
     }
 
     /// `/model`: the models of the provider already in use, with its key.
@@ -194,6 +211,43 @@ impl Accounts {
             Resolved::Missing => return Err("that provider has no key: /connect it again".into()),
         };
         Ok(self.list(provider, auth))
+    }
+
+    /// `/thinking`: the levels of the model in use.
+    pub fn thinking(&self) -> Result<Flow, String> {
+        let selected = Selection::in_dir(&self.dir)
+            .selected()
+            .map_err(|e| e.to_string())?
+            .ok_or("no provider connected yet: /connect first")?;
+        let provider = find(&selected.provider)
+            .ok_or("the selected provider is not one this forge knows: /connect again")?;
+        self.levels_of(provider, &selected.model, None).ok_or_else(|| {
+            format!("the model list (models.dev) gives no thinking levels for {}", selected.model)
+        })
+    }
+
+    /// The page of the model's levels, with the one in use picked. `None` when
+    /// none are known: a guessed word would make the provider refuse every
+    /// request.
+    fn levels_of(&self, provider: &'static ProviderInfo, model: &str, saved: Option<String>) -> Option<Flow> {
+        let levels = PriceBook::load(&self.dir)?.efforts(provider.id, model).to_vec();
+        if levels.is_empty() {
+            return None;
+        }
+        let now = Selection::in_dir(&self.dir).thinking(provider.id, model);
+        let sel = now.and_then(|now| levels.iter().position(|l| *l == now)).map_or(0, |i| i + 1);
+        Some(Flow::Thinking { provider, model: model.to_owned(), levels, sel, saved })
+    }
+
+    /// Keep the model, then ask how hard it should think if that can be chosen.
+    fn save_then_ask(&self, provider: &'static ProviderInfo, auth: &Auth, model: &str, fits: bool) -> Next {
+        let note = self.save(provider, auth, model, fits);
+        if note.level == Level::Good
+            && let Some(flow) = self.levels_of(provider, model, Some(note.text.clone()))
+        {
+            return Next::Open(flow);
+        }
+        Next::Close(Some(note))
     }
 
     fn list(&self, provider: &'static ProviderInfo, auth: Auth) -> Flow {
@@ -271,17 +325,17 @@ impl Accounts {
                 Next::Close(Some(Note::new("cancelled; nothing was saved", Level::Info)))
             }
             Flow::Working { .. } => unreachable!("handled above"),
-            Flow::Providers { sel } => match key.code {
-                KeyCode::Up => Next::Open(Flow::Providers {
-                    sel: (sel + CATALOG.len() - 1) % CATALOG.len(),
-                }),
-                KeyCode::Down => Next::Open(Flow::Providers {
-                    sel: (sel + 1) % CATALOG.len(),
-                }),
-                KeyCode::Enter => Next::Open(self.picked(&CATALOG[sel])),
-                KeyCode::Esc => Next::Close(None),
-                _ => Next::Open(Flow::Providers { sel }),
-            },
+            Flow::Providers { offered, sel } => {
+                let count = offered.len();
+                let sel = match key.code {
+                    KeyCode::Up => (sel + count - 1) % count,
+                    KeyCode::Down => (sel + 1) % count,
+                    KeyCode::Enter => return Next::Open(self.picked(offered[sel])),
+                    KeyCode::Esc => return Next::Close(None),
+                    _ => sel,
+                };
+                Next::Open(Flow::Providers { offered, sel })
+            }
             Flow::Key {
                 provider,
                 mut typed,
@@ -365,8 +419,10 @@ impl Accounts {
                         let word = filter.trim();
                         // A listed model, else (no list, or no match) what
                         // was typed, if it is one word: the id.
+                        // Typing an id past the list is for testing models.
+                        let any = self.offer() == Offer::Everything;
                         let model = shown.get(sel).map(|m| (*m).clone()).or_else(|| {
-                            (!word.is_empty() && !word.contains(' ')).then(|| word.to_owned())
+                            (any && !word.is_empty() && !word.contains(' ')).then(|| word.to_owned())
                         });
                         if let Some(model) = model {
                             return Next::Open(self.test(provider, auth, model));
@@ -394,7 +450,7 @@ impl Accounts {
             } => match key.code {
                 // Deliberate: a letter, not Enter, so a stray Enter cannot
                 // keep a model that failed its test.
-                KeyCode::Char('u') => Next::Close(Some(self.save(provider, &auth, &model, false))),
+                KeyCode::Char('u') => self.save_then_ask(provider, &auth, &model, false),
                 KeyCode::Esc => Next::Close(Some(Note::new("nothing was saved", Level::Info))),
                 _ => Next::Open(Flow::Unfit {
                     provider,
@@ -403,6 +459,31 @@ impl Accounts {
                     lines,
                 }),
             },
+            Flow::Thinking { provider, model, levels, mut sel, saved } => {
+                let count = levels.len() + 1;
+                match key.code {
+                    // The model is already kept; only the level stays as it was.
+                    KeyCode::Esc => return Next::Close(saved.map(|text| Note::new(text, Level::Good))),
+                    KeyCode::Up => sel = (sel + count - 1) % count,
+                    KeyCode::Down => sel = (sel + 1) % count,
+                    KeyCode::Enter => {
+                        let level = sel.checked_sub(1).map(|i| levels[i].as_str());
+                        let done = Selection::in_dir(&self.dir).set_thinking(provider.id, &model, level);
+                        return Next::Close(Some(match done {
+                            Ok(()) => Note::new(
+                                format!(
+                                    "{model}: thinking is {}, from the next message on",
+                                    level.unwrap_or("left to the model")
+                                ),
+                                Level::Good,
+                            ),
+                            Err(why) => Note::new(format!("could not save: {why}"), Level::Bad),
+                        }));
+                    }
+                    _ => {}
+                }
+                Next::Open(Flow::Thinking { provider, model, levels, sel, saved })
+            }
         }
     }
 
@@ -452,7 +533,24 @@ impl Accounts {
                 }
             }
             (Job::Listing, Done::Models(result)) => {
+                let offer = self.offer();
                 let (all, listed, notice, returned) = match result {
+                    Ok(models) if offer == Offer::Tested => {
+                        let returned = models.clone();
+                        let ours = offer.models(provider.id, Some(models));
+                        // Say so, or a person looks for the model they know.
+                        let note = match ours.len() {
+                            0 => "this provider no longer offers any model that forge was tested with".to_owned(),
+                            _ => "only models that forge was tested with are listed".to_owned(),
+                        };
+                        (ours, true, Some(note), returned)
+                    }
+                    Err(why) if offer == Offer::Tested => (
+                        offer.models(provider.id, None),
+                        true,
+                        Some(format!("could not ask the provider for its models ({why:?}); these should work")),
+                        offer.models(provider.id, None),
+                    ),
                     Ok(models) => {
                         // What the provider returned, before the kind filter
                         // below hides anything: "gone" must mean absent from
@@ -498,6 +596,9 @@ impl Accounts {
                         ));
                     }
                 }
+                if offer == Offer::Tested {
+                    verified.retain(|m| all.contains(m));
+                }
                 let pool = arrange(&verified, all, |m| {
                     prices
                         .as_ref()
@@ -521,7 +622,7 @@ impl Accounts {
             }
             (Job::Testing(model), Done::Verdict(verdict)) => {
                 if verdict.fits() {
-                    Next::Close(Some(self.save(provider, &auth, &model, true)))
+                    self.save_then_ask(provider, &auth, &model, true)
                 } else {
                     let lines = verdict
                         .checks
@@ -642,6 +743,21 @@ const GREEN: Color = Color::Rgb(0x8f, 0xbf, 0x7f);
 const RED: Color = Color::Rgb(0xe0, 0x6c, 0x5a);
 const ROWS: usize = 14;
 
+/// In the list on the screen, if there is one: which row is picked, counted from
+/// the first shown, and how many are shown.
+pub fn picking(flow: &Flow) -> Option<(usize, usize)> {
+    match flow {
+        Flow::Providers { offered, sel } => Some((*sel, offered.len())),
+        Flow::Thinking { levels, sel, .. } => Some((*sel, levels.len() + 1)),
+        Flow::Models { pool, filter, sel, .. } => {
+            let start = sel.saturating_sub(ROWS - 1);
+            let count = narrow(pool, filter).len().saturating_sub(start).min(ROWS);
+            (count > 0).then_some((sel - start, count))
+        }
+        _ => None,
+    }
+}
+
 /// Title, lines, and the line to keep on screen.
 pub fn view(flow: &Flow, accounts: &Accounts) -> (String, Vec<Line<'static>>, Option<usize>) {
     let dim = Style::new().fg(DIM);
@@ -653,11 +769,11 @@ pub fn view(flow: &Flow, accounts: &Accounts) -> (String, Vec<Line<'static>>, Op
         }
     };
     match flow {
-        Flow::Providers { sel } => {
+        Flow::Providers { offered, sel } => {
             let stored = Vault::open(&accounts.dir, &*accounts.env)
                 .providers()
                 .unwrap_or_default();
-            let lines = CATALOG
+            let lines = offered
                 .iter()
                 .enumerate()
                 .map(|(i, p)| {
@@ -759,6 +875,7 @@ pub fn view(flow: &Flow, accounts: &Accounts) -> (String, Vec<Line<'static>>, Op
             }
             // A window around the selection: some providers list hundreds.
             let start = sel.saturating_sub(ROWS - 1);
+            let first = lines.len();
             for (i, m) in shown.iter().enumerate().skip(start).take(ROWS) {
                 lines.push(Line::from(vec![
                     Span::styled(format!(" {m}"), highlight(i == *sel)),
@@ -790,8 +907,24 @@ pub fn view(flow: &Flow, accounts: &Accounts) -> (String, Vec<Line<'static>>, Op
                     provider.name
                 ),
                 lines,
-                None,
+                Some(first + sel.saturating_sub(start)).filter(|_| !shown.is_empty()),
             )
+        }
+        Flow::Thinking { model, levels, sel, .. } => {
+            let mut lines = vec![
+                Line::raw(format!(" How hard should {model} think?")),
+                Line::styled(" More thinking is slower and costs more: it is billed as output.", dim),
+                Line::raw(""),
+            ];
+            let first = lines.len();
+            let rows = std::iter::once("default").chain(levels.iter().map(String::as_str));
+            lines.extend(rows.enumerate().map(|(i, level)| {
+                Line::from(vec![
+                    Span::styled(format!(" {level:<12}"), highlight(i == *sel)),
+                    Span::styled(if i == 0 { "the model decides" } else { "" }, dim),
+                ])
+            }));
+            (" thinking · ↑↓ pick · Enter use it · Esc go back ".into(), lines, Some(first + sel))
         }
         Flow::Unfit { model, lines, .. } => {
             let mut out = vec![Line::styled(

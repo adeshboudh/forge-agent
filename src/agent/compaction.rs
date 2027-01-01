@@ -105,6 +105,183 @@ pub fn prune_if_over(history: &[Event], config: &CompactionConfig) -> Vec<String
     }
 }
 
+/// Old pictures go when more than this many are in the context, whatever the
+/// window. Each is paid for again in every request, and Meta refuses a request
+/// with more than 50.
+/// NAIVE: both numbers are judgment calls, not measured.
+const MAX_PICTURES: usize = 12;
+/// What is left then. The distance between the two is the point: dropping one
+/// picture for each new one would change the prefix, and so lose the
+/// provider's cache, on every screenshot.
+const KEEP_PICTURES: usize = 4;
+
+/// What one picture adds. Meta: a 1280 px image is 1,300 to 1,500 tokens.
+/// NAIVE: the same for every size and every provider.
+const PICTURE_TOKENS: usize = 1_500;
+
+/// Ids of the results whose pictures are to go now, oldest first, or empty.
+/// Apart from `plan_compaction`, because it needs no known window.
+pub fn plan_picture_prune(history: &[Event]) -> Vec<String> {
+    // Behind a summary or already pruned: not sent, so not counted.
+    let first_kept = history.iter().rev().find_map(|e| match &e.payload {
+        EventPayload::ContextCheckpoint { first_kept_seq, .. } => Some(*first_kept_seq),
+        _ => None,
+    });
+    let already = pruned_ids(history);
+    // The newest turn's pictures have not been looked at yet.
+    let unseen = recent_tail_start(history, 0);
+    let mut kept = 0;
+    let mut total = 0;
+    let mut ids = Vec::new();
+    for (i, event) in history.iter().enumerate().rev() {
+        if first_kept.is_some_and(|seq| event.seq < seq) {
+            break;
+        }
+        if let EventPayload::ToolResult { id, pictures, .. } = &event.payload
+            && !pictures.is_empty()
+            && !already.contains(id.as_str())
+        {
+            total += pictures.len();
+            if i >= unseen || kept + pictures.len() <= KEEP_PICTURES {
+                kept += pictures.len();
+            } else {
+                ids.push(id.clone());
+            }
+        }
+    }
+    if total <= MAX_PICTURES {
+        ids.clear();
+    }
+    ids.reverse();
+    ids
+}
+
+/// Old looks at web pages are dropped together once they come to this many
+/// tokens. High on purpose: what stays the same is cached and nearly free, and a
+/// drop makes the provider read everything after it again. In a measured session
+/// the request after a drop cost ten times the one before.
+const MAX_OLD_PAGES: usize = 15_000;
+/// The newest looks always stay: what the page is now, and what it was before.
+const KEEP_PAGES: usize = 3;
+
+/// Whether a tool's result is a look at a web page: true once, and out of date
+/// as soon as the page changes.
+pub fn is_page_look(tool: &str) -> bool {
+    ["browser_snapshot", "browser_take_screenshot", "browser_batch"]
+        .iter()
+        .any(|name| tool.ends_with(name))
+}
+
+/// Ids of the page looks that should go, oldest first, or empty.
+///
+/// Unlike the other plans this one is not carried out at once. Only the model
+/// knows what on those pages mattered, and it often acts without writing that
+/// down. So the loop tells it first, while the pages can still be read, and
+/// drops them a turn later (see `Leaving`).
+pub fn plan_page_prune(history: &[Event]) -> Vec<String> {
+    let first_kept = history.iter().rev().find_map(|e| match &e.payload {
+        EventPayload::ContextCheckpoint { first_kept_seq, .. } => Some(*first_kept_seq),
+        _ => None,
+    });
+    let already = pruned_ids(history);
+    let looks: HashSet<&str> = history
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::ToolCall { id, tool, .. } if is_page_look(tool) => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let unseen = recent_tail_start(history, 0);
+    let mut kept = 0;
+    let mut tokens = 0;
+    let mut ids = Vec::new();
+    for (i, event) in history.iter().enumerate().rev() {
+        if first_kept.is_some_and(|seq| event.seq < seq) {
+            break;
+        }
+        let EventPayload::ToolResult {
+            id,
+            output,
+            error,
+            pictures,
+            ..
+        } = &event.payload
+        else {
+            continue;
+        };
+        if !looks.contains(id.as_str()) || already.contains(id.as_str()) {
+            continue;
+        }
+        if i >= unseen || kept < KEEP_PAGES {
+            kept += 1;
+            continue;
+        }
+        let text = output.as_ref().or(error.as_ref()).map_or(0, String::len);
+        tokens += text / 4 + pictures.len() * PICTURE_TOKENS;
+        ids.push(id.clone());
+    }
+    if tokens < MAX_OLD_PAGES {
+        ids.clear();
+    }
+    ids.reverse();
+    ids
+}
+
+/// Page looks the model has been told about and that go next.
+///
+/// Held by the loop, not recorded: a session resumed in between plans again and
+/// tells the model again, which is safe.
+#[derive(Debug, Default)]
+pub struct Leaving {
+    ids: Vec<String>,
+    told: u32,
+}
+
+impl Leaving {
+    /// Once per turn, before the request. Returns the ids to drop now.
+    ///
+    /// NAIVE: any text in the reply counts as the notes that were asked for.
+    /// A reply without text gets one more chance; then the pages go anyway, or a
+    /// silent model would keep them for ever.
+    pub fn step(&mut self, history: &[Event], turn: u32) -> Vec<String> {
+        let wrote = history.iter().rev().take_while(|e| e.turn + 1 >= turn).any(|e| {
+            matches!(&e.payload, EventPayload::AssistantMessage { text, .. }
+                if e.turn + 1 == turn && !text.trim().is_empty())
+        });
+        if self.told > 0 && (wrote || self.told >= 2) {
+            return std::mem::take(self).ids;
+        }
+        if self.told == 0 {
+            self.ids = plan_page_prune(history);
+        }
+        Vec::new()
+    }
+
+    /// What to tell the model with this request, if pages are about to go.
+    pub fn note(&mut self) -> Option<String> {
+        if self.ids.is_empty() {
+            return None;
+        }
+        self.told += 1;
+        Some(format!(
+            "Your {} oldest looks at web pages (snapshots and screenshots) are removed from this \
+             conversation after your reply; the newest {KEEP_PAGES} stay. Only what you write \
+             down survives. So before your next tool call, write the facts from them that you still \
+             need: findings, values, addresses, what you ruled out. Leave out the rest. If you \
+             need nothing from them, say so in a few words.",
+            self.ids.len()
+        ))
+    }
+}
+
+fn pruned_ids(history: &[Event]) -> HashSet<&str> {
+    let ids = history.iter().filter_map(|e| match &e.payload {
+        EventPayload::ContextPruned { ids } => Some(ids),
+        _ => None,
+    });
+    ids.flatten().map(String::as_str).collect()
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Compaction {
     /// Tier 1: stop sending these tool results.
@@ -135,8 +312,14 @@ fn tokens(payload: &EventPayload) -> usize {
             text.len()
         }
         EventPayload::ToolCall { args, .. } => args.to_string().len(),
-        EventPayload::ToolResult { output, error, .. } => {
-            output.as_deref().or(error.as_deref()).map_or(0, str::len)
+        EventPayload::ToolResult {
+            output,
+            error,
+            pictures,
+            ..
+        } => {
+            let text = output.as_deref().or(error.as_deref()).map_or(0, str::len);
+            text + pictures.len() * PICTURE_TOKENS * 4
         }
         // Only a `Stop` hook's output is a message of its own.
         EventPayload::HookRun {
@@ -215,24 +398,27 @@ pub fn plan_prune(history: &[Event], policy: &PrunePolicy) -> Vec<String> {
     let tail_start = recent_tail_start(history, policy.keep_recent_tokens);
 
     let mut tool_of: HashMap<&str, &str> = HashMap::new();
-    let mut already: HashSet<&str> = HashSet::new();
+    let already = pruned_ids(history);
     for event in history {
-        match &event.payload {
-            EventPayload::ToolCall { id, tool, .. } => {
-                tool_of.insert(id, tool);
-            }
-            EventPayload::ContextPruned { ids } => already.extend(ids.iter().map(String::as_str)),
-            _ => {}
+        if let EventPayload::ToolCall { id, tool, .. } = &event.payload {
+            tool_of.insert(id, tool);
         }
     }
 
     let mut ids = Vec::new();
     let mut saved = 0;
     for event in &history[..tail_start] {
-        if let EventPayload::ToolResult { id, ok: true, .. } = &event.payload
-            && tool_of
-                .get(id.as_str())
-                .is_some_and(|t| RERUNNABLE.contains(t))
+        // A picture can be taken again too, though of the page as it is then.
+        if let EventPayload::ToolResult {
+            id,
+            ok: true,
+            pictures,
+            ..
+        } = &event.payload
+            && (!pictures.is_empty()
+                || tool_of
+                    .get(id.as_str())
+                    .is_some_and(|t| RERUNNABLE.contains(t)))
             && !already.contains(id.as_str())
         {
             saved += tokens(&event.payload);

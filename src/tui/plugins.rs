@@ -570,7 +570,17 @@ impl Plugins {
         self.sel = self.sel.min(self.rows.len().saturating_sub(1));
     }
 
-    /// Title, lines, and which line to keep on screen: what `draw_overlay` takes.
+    /// Title, lines, and which line to keep on screen: what the page (page.rs) takes.
+    /// In the list on the screen, if there is one: which row is picked, of how many.
+    pub fn picking(&self) -> Option<(usize, usize)> {
+        let (sel, count) = match &self.mode {
+            Mode::List if !self.detail => (self.sel, self.rows.len()),
+            Mode::Market(m) => (m.sel, m.visible().len()),
+            _ => return None,
+        };
+        (count > 0).then_some((sel, count))
+    }
+
     pub fn view(&self) -> (String, Vec<Line<'static>>, Option<usize>) {
         let dim = Style::new().fg(DIM);
         let mut lines: Vec<Line<'static>> = Vec::new();
@@ -1338,15 +1348,22 @@ mod tests {
         type_text(&mut screen, &url);
         screen.on_key(press(KeyCode::Enter));
         assert!(text(&screen).contains("Cloning"), "{}", text(&screen));
+        let Mode::Cloning(clone) = &screen.mode else {
+            panic!("not cloning")
+        };
+        let cancel = clone.cancel.clone();
         screen.on_key(press(KeyCode::Esc));
         assert!(text(&screen).contains(&url), "back at the prompt: {}", text(&screen));
-        // The thread may still be finishing; it deletes its own work.
-        for _ in 0..100 {
-            if scratch(home.path()) == 0 {
+        // Wait for the thread, not for an empty folder: the folder is empty
+        // before the thread makes its clone too. The thread holds the other
+        // `cancel` until it ends, after it deleted its work.
+        for _ in 0..250 {
+            if Arc::strong_count(&cancel) == 1 {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(40));
         }
+        assert_eq!(Arc::strong_count(&cancel), 1, "the clone never stopped");
         assert_eq!(scratch(home.path()), 0);
         assert!(!home.path().join(forge::plugins::DIR).join("acme").exists());
     }

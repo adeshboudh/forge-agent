@@ -44,6 +44,8 @@ const CHIP_CHARS: usize = 200;
 #[derive(Clone, Debug, Default)]
 pub struct Draft {
     text: String,
+    /// Shell mode: this is a command for the person's own shell, not a message.
+    shell: bool,
     pastes: Vec<String>,
     /// Where typing goes: a byte offset into `text`, never inside a label.
     cursor: usize,
@@ -94,6 +96,22 @@ impl Draft {
         &self.text
     }
 
+    pub fn is_shell(&self) -> bool {
+        self.shell
+    }
+
+    /// A `!` typed into an empty box is the switch and not text.
+    pub fn enter_shell(&mut self) {
+        self.shell = true;
+    }
+
+    /// Put an earlier entry back; a command was kept with its `!`.
+    pub fn recall(&mut self, entry: &str) {
+        let command = entry.strip_prefix('!');
+        self.set(command.unwrap_or(entry).to_owned());
+        self.shell = command.is_some();
+    }
+
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
@@ -103,6 +121,7 @@ impl Draft {
     pub fn set(&mut self, text: String) {
         self.text = text.chars().filter(|c| clean(*c)).collect();
         self.pastes.clear();
+        self.shell = false;
         self.place(self.text.len(), false);
     }
 
@@ -124,6 +143,10 @@ impl Draft {
     /// Backspace: remove the selection, or the character before the cursor
     /// (the whole label, if that is what is there).
     pub fn pop(&mut self) {
+        // Nothing left to remove but the `!`.
+        if self.text.is_empty() {
+            self.shell = false;
+        }
         let range = self
             .selection()
             .unwrap_or_else(|| self.before(self.cursor)..self.cursor);
@@ -423,7 +446,9 @@ impl Draft {
     }
 
     /// The rows the draft takes at `width`, with room for the cursor where it
-    /// stands. NAIVE: wrapped at the column, not at a word.
+    /// stands. A word that does not fit moves down whole; only one longer than
+    /// the box is broken. A label's own spaces are no place to break, as it is
+    /// one thing.
     fn rows(&self, width: usize) -> Vec<Row> {
         let width = width.max(1);
         let mut rows = Vec::new();
@@ -447,9 +472,18 @@ impl Draft {
                 continue;
             }
             if !row.glyphs.is_empty() && row.width() + glyph.width > width {
-                row.end = glyph.at;
+                let space = row.glyphs.iter().rposition(|g| g.c == ' ' && !g.chip);
+                let word = row.glyphs.split_off(space.map_or(row.glyphs.len(), |at| at + 1));
+                row.end = word.first().map_or(glyph.at, |g| g.at);
                 row.wrapped = true;
                 rows.push(std::mem::take(&mut row));
+                row.glyphs = word;
+                // Only with a two-cell character: the word alone is too long.
+                if !row.glyphs.is_empty() && row.width() + glyph.width > width {
+                    row.end = glyph.at;
+                    row.wrapped = true;
+                    rows.push(std::mem::take(&mut row));
+                }
             }
             row.glyphs.push(glyph);
         }
@@ -608,7 +642,7 @@ fn offset_in(row: &Row, column: usize) -> usize {
 }
 
 /// How many cells a character takes (a CJK one takes two).
-fn cells(c: char) -> usize {
+pub(super) fn cells(c: char) -> usize {
     Span::raw(c.encode_utf8(&mut [0; 4]).to_owned()).width()
 }
 
@@ -948,6 +982,30 @@ mod tests {
         d.on_move(&key(KeyCode::End));
         let rows = text_of(&d.lines(4, 8, Style::new(), Span::raw("")));
         assert_eq!(rows, ["abcd", " ", "x"]);
+    }
+
+    #[test]
+    fn a_word_that_does_not_fit_moves_down_whole() {
+        let rows = |text: &str| text_of(&draft(text).lines(10, 8, Style::new(), Span::raw("")));
+        assert_eq!(rows("fix the input box"), ["fix the ", "input box "]);
+        // The space does not fit either: it stays with its word.
+        assert_eq!(rows("one second x"), ["one ", "second x "]);
+        assert_eq!(rows("a /home/someone/project b"), ["a ", "/home/some", "one/projec", "t b "]);
+        assert_eq!(rows("aaaaaaa 世界b"), ["aaaaaaa ", "世界b "]);
+
+        // Every place the cursor can stand in is drawn, where a click finds it.
+        let text = "fix the input box now please";
+        let mut d = draft(text);
+        d.drawn_in(Rect::new(0, 0, 10, 8));
+        for at in 0..text.len() {
+            d.place(at, false);
+            let all = d.rows(10);
+            let (row, column) = d.find(&all);
+            assert!(column < 10, "{at}");
+            d.place(0, false);
+            d.on_mouse(column as u16, row as u16, false);
+            assert_eq!(d.cursor, at);
+        }
     }
 
     #[test]

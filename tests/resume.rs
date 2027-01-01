@@ -26,6 +26,7 @@ fn crashed_after(extra: Vec<EventPayload>) -> MemoryLog {
             model: "fake-1".into(),
             context_window: None,
             mode: None,
+            effort: None,
         },
     );
     put(
@@ -91,6 +92,7 @@ fn answer_to_c1(request: &ModelRequest) -> String {
                 tool_call_id,
                 content,
                 ok,
+                ..
             } if tool_call_id == "c1" => {
                 assert!(!ok, "a repaired call is a failure");
                 Some(content.clone())
@@ -179,6 +181,7 @@ async fn a_call_that_was_answered_is_left_alone() {
         duration_ms: 5,
         truncated: false,
         site: None,
+        pictures: vec![],
     }]);
     resume(&mut log).await;
     let results = log

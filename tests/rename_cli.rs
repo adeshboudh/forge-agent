@@ -33,6 +33,7 @@ fn session(home: &Path, id: &str, input: &str) {
             model: "fake-1".into(),
             context_window: None,
             mode: None,
+            effort: None,
         },
     )
     .unwrap();

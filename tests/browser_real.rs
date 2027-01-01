@@ -16,7 +16,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-const PAGE: &str = r#"<title>Shop</title><h1>Hello</h1><input aria-label="Name">
+const PAGE: &str = r#"<title>Shop</title><style>.t{display:inline-block;width:80px;height:80px;margin:4px}</style>
+<i class=t style="background:green"></i><i class=t style="background:red"></i><h1>Hello</h1><input aria-label="Name">
 <button onclick="document.querySelector('h1').textContent='Hi '+document.querySelector('input').value;console.error('boom')">Greet</button>"#;
 
 async fn serve() -> String {
@@ -38,6 +39,12 @@ async fn serve() -> String {
 }
 
 async fn call(registry: &ToolRegistry, cwd: &Path, tool: &str, args: Value) -> (bool, String) {
+    // What the model has to say about each step that does something. The driver
+    // refuses arguments it does not know, so this also tests that it is removed.
+    let mut args = args;
+    if forge::mcp::risk::ACTS.contains(&tool) {
+        args["risk"] = json!("low");
+    }
     let call = ModelToolCall {
         id: "c".into(),
         name: format!("mcp__browser__{tool}"),
@@ -61,7 +68,7 @@ async fn call(registry: &ToolRegistry, cwd: &Path, tool: &str, args: Value) -> (
         cancel: CancellationToken::new(),
         max_output_bytes: 8000,
         call_id: "c".into(),
-        artifacts_dir: None,
+        artifacts_dir: Some(cwd.join("artifacts")),
         mode: PermissionMode::Auto,
         write_lock: None,
         confine: None,
@@ -100,6 +107,34 @@ async fn a_page_is_opened_read_typed_into_clicked_and_checked() {
     assert!(call(&registry, cwd, "browser_wait_for", wait).await.0);
     let (_, page) = call(&registry, cwd, "browser_snapshot", json!({})).await;
     assert!(page.contains("Hi Ada"), "{page}");
+    // The picture is kept, and the refs still stand after it (the key press
+    // below would ask otherwise). `FORGE_KEEP_SHOT` copies it out to look at.
+    let whole = json!({"fullPage": true});
+    for args in [json!({}), whole, json!({"target": greet, "element": "Greet"})] {
+        let (ok, text) = call(&registry, cwd, "browser_take_screenshot", args).await;
+        assert!(ok && text.contains("image/png"), "{text}");
+    }
+    let shots: Vec<_> = std::fs::read_dir(cwd.join("artifacts")).unwrap().flatten().collect();
+    assert_eq!(shots.len(), 3);
+    if let Some(keep) = std::env::var_os("FORGE_KEEP_SHOT") {
+        for shot in &shots {
+            std::fs::copy(shot.path(), Path::new(&keep).join(shot.file_name())).unwrap();
+        }
+    }
+    // A whole turn in one call: type, click, look.
+    let low = |tool: &str, mut args: Value| {
+        args["risk"] = json!("low");
+        json!({"tool": tool, "args": args})
+    };
+    let steps = json!([
+        low("browser_type", json!({"target": name, "text": "Grace"})),
+        low("browser_click", json!({"target": greet})),
+        {"tool": "browser_wait_for", "args": {"text": "Hi Grace"}},
+        {"tool": "browser_snapshot", "args": {}},
+        {"tool": "browser_take_screenshot", "args": {}},
+    ]);
+    let (ok, text) = call(&registry, cwd, "browser_batch", json!({"steps": steps})).await;
+    assert!(ok && text.contains("Hi Grace") && text.contains("image/png"), "{text}");
     let errors = json!({"level": "error"});
     assert!(call(&registry, cwd, "browser_console_messages", errors).await.1.contains("boom"));
     // The refs still stand after reading the console: no question, and it works.

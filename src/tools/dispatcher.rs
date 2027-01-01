@@ -18,6 +18,10 @@ use crate::security::confine::Confine;
 use crate::security::destructive;
 use crate::security::permissions::{PermissionDecision, PermissionMode, decide};
 
+const ADMIN: &str = "forge never runs a command with administrator rights. Do not look for a way around it, and do not \
+     ask for sudo without a password. Ask the user to run it: in the forge screen they type `!` and then the command, and \
+     you are shown what it printed with their next message";
+
 /// Room above the limit for a tool's own notice and continuation hint.
 const NOTICE_ALLOWANCE: usize = 1024;
 
@@ -30,6 +34,8 @@ pub struct Checked {
     by_rule: bool,
     /// Set when "always" may be offered: the command it would be for.
     can_remember: Option<Remember>,
+    /// A plain yes already counts as the "always" above.
+    yes_covers_place: bool,
     pub decision: PermissionDecision,
 }
 
@@ -65,6 +71,7 @@ pub fn check(
     let mut unconfined = false;
     let mut by_rule = false;
     let mut can_remember = None;
+    let mut yes_covers_place = false;
     if let Some(command) = invocation.command() {
         // `bash` has one risk for everything from `ls` to `mkfs`. The text says
         // more, so the mode decides again with what it says.
@@ -114,6 +121,11 @@ pub fn check(
                 reason: "OUTSIDE CONFINEMENT, with all your access".into(),
             };
         }
+        // In every mode, `bypass` too. A password is the person's to type, and
+        // without one the command would hang or fail anyway.
+        if command::is_admin(command) {
+            decision = PermissionDecision::Deny { reason: ADMIN.into() };
+        }
         // Only for a question the mode alone asked. The others are there to be
         // asked every time.
         if allowed.is_some()
@@ -138,8 +150,12 @@ pub fn check(
                     reason: why.clone(),
                 };
             }
-            Verdict::Granted | Verdict::Local | Verdict::Asks | Verdict::Refused(_) => {
-                risk = if reach.verdict == Verdict::Local {
+            Verdict::Granted
+            | Verdict::Local
+            | Verdict::Harmless
+            | Verdict::Asks
+            | Verdict::Refused(_) => {
+                risk = if matches!(reach.verdict, Verdict::Local | Verdict::Harmless) {
                     ToolRisk::ExternalEffect
                 } else {
                     ToolRisk::RemoteEffect
@@ -152,6 +168,10 @@ pub fn check(
                     } else {
                         reason.clone_from(&reach.what);
                         can_remember = reach.covers.clone().map(Remember::Place);
+                        // One question per website in `auto`, not one per click:
+                        // people stop reading the tenth. The question says what
+                        // the yes covers. `work` still offers "once".
+                        yes_covers_place = mode == PermissionMode::Auto && reach.is_website();
                     }
                 }
             }
@@ -163,6 +183,7 @@ pub fn check(
         unconfined,
         by_rule,
         can_remember,
+        yes_covers_place,
         decision,
     })
 }
@@ -175,6 +196,11 @@ impl Checked {
     /// What an "always" would be for, when it may be offered.
     pub fn can_remember(&self) -> Option<&Remember> {
         self.can_remember.as_ref()
+    }
+
+    /// Whether there is no "once" to choose: a yes is for the whole place.
+    pub fn yes_covers_place(&self) -> bool {
+        self.yes_covers_place
     }
 
     /// See `Invocation::grant`.

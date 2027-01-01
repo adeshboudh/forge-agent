@@ -7,9 +7,10 @@
 
 use std::collections::HashSet;
 
-use super::events::{Event, EventPayload};
+use super::compaction::is_page_look;
+use super::events::{Event, EventPayload, Picture};
 use super::hooks::after_answer;
-use crate::providers::provider::{ModelMessage, ModelToolCall};
+use crate::providers::provider::{Image, ModelMessage, ModelToolCall};
 
 pub const SYSTEM_PROMPT: &str = "You are forge, a coding agent working inside the user's \
     repository. Use the tools to inspect it before answering. Answer concisely.\
@@ -18,7 +19,19 @@ pub const SYSTEM_PROMPT: &str = "You are forge, a coding agent working inside th
     on your todo_write steps as checks, change the code, and run the checks again. A step is \
     finished when its check passes, not when you believe it is. If the task text and an existing \
     test or convention disagree, say so. In your final answer say plainly what is not done or \
-    not verified.";
+    not verified.\
+    \n\nWhen you change something a browser shows and you have browser tools, check it there \
+    before you answer: open the page, go through the changed flow step by step as a user would \
+    (click, type, submit), take a snapshot after each step, and read the console for errors. A \
+    snapshot is text. If looks are part of the change, also take a screenshot and look for what \
+    is hidden, overlapping, cut off or unreadable; without a tool for that, say that colors and \
+    layout were not checked. Fix what is wrong and go through it again.\
+    \n\nGet the result the way the task means it to be got. A puzzle is solved by solving it, not \
+    by finding its answer in the site's code or API; a failing test is fixed in the code it \
+    tests, not by writing its expected value into the code or weakening the test. When that way \
+    fails, first find out why: which step, and what you would need to see or have. Then try \
+    another honest way. If there is none, stop and tell the user what is missing and what you \
+    did get done. Use a shortcut only when the user agrees to it.";
 
 /// Sent in place of a pruned tool result. The call that produced it is still
 /// in the message above, so the model knows what to run again.
@@ -27,6 +40,17 @@ pub const SYSTEM_PROMPT: &str = "You are forge, a coding agent working inside th
 /// keep the prefix cacheable once the prune has happened.
 pub const PRUNED_STUB: &str = "[output removed to save context. Run the same call again if \
     you still need it.]";
+
+/// The same for a result that had pictures. "The same call again" would be
+/// wrong here: it shows the page of now, not the one this was taken of.
+pub const PRUNED_PICTURE_STUB: &str = "[old picture removed to save context. A new screenshot \
+    shows the page as it is now.]";
+
+/// The same for a look at a web page. Never "the same call": a batch would click
+/// and type everything a second time.
+pub const PRUNED_PAGE_STUB: &str = "[old look at a web page removed to save context. What you \
+    wrote down from it is in your replies. browser_snapshot shows the page as it is now; do not \
+    repeat the steps for this.]";
 
 /// Introduces a checkpoint summary. Said plainly, because the model must not
 /// mistake its own notes for something the user typed.
@@ -59,7 +83,18 @@ fn system_prompt(history: &[Event]) -> String {
     system
 }
 
+/// The messages with every picture replaced by a note.
 pub fn build_messages(history: &[Event]) -> Vec<ModelMessage> {
+    build_messages_with(history, &|_| Err("not loaded".into()))
+}
+
+/// `show` turns a picture the log refers to into its bytes, or says why not.
+/// Passed in, so that building the messages reads no files itself: the same log
+/// and the same answers give the same bytes, which the prompt cache relies on.
+pub fn build_messages_with(
+    history: &[Event],
+    show: &dyn Fn(&Picture) -> Result<Image, String>,
+) -> Vec<ModelMessage> {
     let mut messages = vec![ModelMessage::System {
         content: system_prompt(history),
     }];
@@ -74,6 +109,14 @@ pub fn build_messages(history: &[Event]) -> Vec<ModelMessage> {
         })
         .flatten()
         .map(String::as_str)
+        .collect();
+
+    let looks: HashSet<&str> = history
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::ToolCall { id, tool, .. } if is_page_look(tool) => Some(id.as_str()),
+            _ => None,
+        })
         .collect();
 
     // Only the newest checkpoint counts; it already covers the older ones.
@@ -136,16 +179,36 @@ pub fn build_messages(history: &[Event]) -> Vec<ModelMessage> {
                 ok,
                 output,
                 error,
+                pictures,
                 ..
-            } => messages.push(ModelMessage::Tool {
-                tool_call_id: id.clone(),
-                content: if pruned.contains(id.as_str()) {
-                    PRUNED_STUB.to_owned()
+            } => {
+                let stub = if looks.contains(id.as_str()) {
+                    PRUNED_PAGE_STUB
+                } else if pictures.is_empty() {
+                    PRUNED_STUB
                 } else {
-                    output.clone().or_else(|| error.clone()).unwrap_or_default()
-                },
-                ok: *ok,
-            }),
+                    PRUNED_PICTURE_STUB
+                };
+                let mut content = stub.to_owned();
+                let mut images = Vec::new();
+                if !pruned.contains(id.as_str()) {
+                    content = output.clone().or_else(|| error.clone()).unwrap_or_default();
+                    for picture in pictures {
+                        match show(picture) {
+                            Ok(image) => images.push(image),
+                            // Said, so the model does not describe what it
+                            // never saw.
+                            Err(why) => content.push_str(&format!("\n[a picture is not shown: {why}]")),
+                        }
+                    }
+                }
+                messages.push(ModelMessage::Tool {
+                    tool_call_id: id.clone(),
+                    content,
+                    ok: *ok,
+                    images,
+                });
+            }
             // A `Stop` hook sent the model back. Kept in the history, unlike a
             // reminder: the model works on this output for several turns.
             EventPayload::HookRun {
@@ -159,6 +222,12 @@ pub fn build_messages(history: &[Event]) -> Vec<ModelMessage> {
                 open = None;
                 messages.push(ModelMessage::User {
                     content: after_answer(hook, *exit_code, output),
+                });
+            }
+            EventPayload::TaskEnd { .. } => {
+                open = None;
+                messages.push(ModelMessage::User {
+                    content: crate::tasks::message(&event.payload),
                 });
             }
             EventPayload::WorkspaceUndo {

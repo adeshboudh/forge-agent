@@ -6,11 +6,18 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use forge::agent::events::ApprovalChoice;
+use forge::agent::runtime::{RunConfig, Runtime};
 use forge::mcp::{config, servers};
+use forge::providers::fake::{FakeProvider, calls_tool, says};
 use forge::providers::provider::ModelToolCall;
 use forge::security::commands::CommandRules;
-use forge::security::permissions::{PermissionDecision, PermissionMode};
+use forge::security::permissions::{
+    ApprovalFuture, ApprovalRequest, Approver, PermissionDecision, PermissionMode,
+};
+use forge::session::MemoryLog;
 use forge::tools::dispatcher::{check, execute};
 use forge::tools::registry::ToolRegistry;
 use forge::tools::tool::{ToolContext, ToolRisk};
@@ -397,4 +404,89 @@ fn an_unknown_driver_name_skips_the_server_and_says_so() {
         "{:?}",
         loaded.warnings
     );
+}
+
+/// Like `BROWSER`, but it answers any number of calls, always from one page.
+const SITE: &str = r####"
+read line
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"sh","version":"0"}}}'
+read line
+read line
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"browser_navigate","inputSchema":{"type":"object"}},{"name":"browser_click","inputSchema":{"type":"object"}},{"name":"browser_press_key","inputSchema":{"type":"object"}},{"name":"browser_snapshot","inputSchema":{"type":"object"}}]}}'
+n=3
+while read line; do
+  printf '{"jsonrpc":"2.0","id":%d,"result":{"content":[{"type":"text","text":"### Page\\n- Page URL: https://shop.example/a\\n### Snapshot r1\\n```yaml\\n- button \\"Go\\" [ref=e5]\\n```"}]}}\n' "$n"
+  n=$((n+1))
+done
+"####;
+
+/// Says a plain yes, and keeps what it was asked.
+#[derive(Default)]
+struct Yes(std::sync::Mutex<Vec<ApprovalRequest>>);
+
+impl Approver for Yes {
+    fn ask(&self, request: ApprovalRequest) -> ApprovalFuture<'_> {
+        self.0.lock().unwrap().push(request);
+        Box::pin(async { ApprovalChoice::Allow })
+    }
+}
+
+/// The questions a person gets for the same calls in `mode`.
+async fn questions(mode: PermissionMode) -> Vec<ApprovalRequest> {
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(home.path().join(".forge-agent")).unwrap();
+    let file = json!({"mcpServers": {"b": {
+        "command": "sh", "args": ["-c", SITE], "screen": "playwright"}}});
+    fs::write(home.path().join(config::FILE), file.to_string()).unwrap();
+    let started = servers::start(&config::load(home.path()).servers).await;
+    let mut registry = ToolRegistry::default();
+    for tool in started.tools {
+        registry.register(tool).unwrap();
+    }
+    let open = |url: &str| calls_tool("mcp__b__browser_navigate", json!({"url": url}));
+    let replies = vec![
+        open("https://shop.example/"),
+        calls_tool("mcp__b__browser_snapshot", json!({})),
+        calls_tool("mcp__b__browser_click", json!({"target": "e5"})),
+        open("https://shop.example/b"),
+        calls_tool("mcp__b__browser_press_key", json!({"key": "Enter"})),
+        open("https://other.example/"),
+        says("done"),
+    ];
+    let yes = Arc::new(Yes::default());
+    let mut config = RunConfig::new("fake", home.path().to_path_buf());
+    config.mode = mode;
+    let mut log = MemoryLog::default();
+    let (sender, _) = tokio::sync::mpsc::channel(1);
+    Runtime::new(Arc::new(FakeProvider::new(replies)), Arc::new(registry), config)
+        .with_approver(yes.clone())
+        .run("go", &mut log, sender, Default::default())
+        .await
+        .unwrap();
+    std::mem::take(&mut *yes.0.lock().unwrap())
+}
+
+#[tokio::test]
+async fn in_auto_one_yes_covers_a_website_and_in_work_it_does_not() {
+    let reasons = |asked: &[ApprovalRequest]| -> Vec<String> {
+        asked.iter().map(|r| r.reason.clone()).collect()
+    };
+    let auto = questions(PermissionMode::Auto).await;
+    assert_eq!(
+        reasons(&auto),
+        [
+            "open https://shop.example",
+            "open https://other.example",
+        ]
+    );
+    // The question says what the yes covers, and offers no second kind of yes.
+    assert_eq!(
+        auto[0].covers.as_deref(),
+        Some("open, click and type on https://shop.example")
+    );
+    assert!(!auto[0].can_remember);
+
+    let work = questions(PermissionMode::Work).await;
+    assert_eq!(work.len(), 5, "{:?}", reasons(&work));
+    assert!(work[0].can_remember);
 }

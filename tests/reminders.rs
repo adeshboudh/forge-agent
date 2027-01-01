@@ -444,6 +444,21 @@ async fn a_step_cannot_be_completed_until_its_check_has_passed_since_the_last_ed
     let (_, log) = work(script, |_| {}).await;
     assert_eq!(accepted(&log), vec![false, true]);
 
+    // What a model adds to see the result. All of these succeed; only the first
+    // proves that the check did.
+    for (command, proves) in [
+        ("test -d . && echo PASS", true),
+        ("test -d . || echo FAIL", false),
+        ("test -d . ; echo PASS", false),
+        ("test -d . | cat", false),
+        ("test -d . && echo PASS || true", false),
+        ("test -d . && sleep 0 &", false),
+    ] {
+        let done = list(vec![step("1", "completed", Some("test -d ."))]);
+        let (_, log) = work(vec![bash(command), done, says("ok")], |_| {}).await;
+        assert_eq!(accepted(&log), vec![proves], "{command}");
+    }
+
     // A check that failed does not count.
     let script = vec![bash("exit 1 # pytest"), done(), says("ok")];
     let (_, log) = work(script, |_| {}).await;

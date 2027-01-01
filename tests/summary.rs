@@ -38,6 +38,7 @@ fn call(log: &mut MemoryLog, turn: u32, id: &str, tool: &str, args: Value, resul
             duration_ms: 1,
             truncated: false,
             site: None,
+            pictures: vec![],
         },
     )
     .unwrap();

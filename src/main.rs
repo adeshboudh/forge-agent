@@ -29,7 +29,6 @@ use forge::agent::instructions;
 use forge::agent::runtime::{RunConfig, Runtime};
 use forge::providers::catalog::{ProviderInfo, find};
 use forge::providers::credentials::{Resolved, resolve_key};
-use forge::providers::openai_compatible::OpenAiCompatible;
 use forge::providers::selection::Selection;
 use forge::providers::switchboard::Switchboard;
 use forge::providers::vault::Vault;
@@ -40,7 +39,8 @@ use forge::session::list::list;
 use forge::session::store::JsonlSession;
 use forge::session::{EventLog, last_cwd};
 use forge::skills;
-use forge::tools::bash::Bash;
+use forge::tasks::Tasks;
+use forge::tools::bash::{Bash, BashOrTask};
 use forge::tools::edit_file::EditFile;
 use forge::tools::find_files::FindFiles;
 use forge::tools::grep::Grep;
@@ -48,6 +48,7 @@ use forge::tools::list_directory::ListDirectory;
 use forge::tools::load_skill::LoadSkill;
 use forge::tools::read_file::ReadFile;
 use forge::tools::registry::ToolRegistry;
+use forge::tools::stop_task::StopTask;
 use forge::tools::todo_write::TodoWrite;
 use forge::tools::write_file::WriteFile;
 #[cfg(unix)]
@@ -103,6 +104,13 @@ struct Cli {
     /// Internal: this process is the detached session with this id.
     #[arg(long, hide = true, value_name = "ID")]
     worker: Option<String>,
+    /// Internal: nobody typed anything, a background task of this session ended.
+    #[arg(long, hide = true, requires = "resume")]
+    woken: bool,
+    /// Internal: this process runs the background task in this folder
+    /// (`tasks::runner`).
+    #[arg(long, hide = true, value_name = "DIR", exclusive = true)]
+    task: Option<PathBuf>,
     /// Internal: a person is at a screen that can show `ask_user`'s questions
     /// (the TUI passes it). Without one the tool is not offered, because a
     /// script that stopped to ask would never be answered.
@@ -334,6 +342,16 @@ async fn main() -> ExitCode {
         }
     }
 
+    if let Some(dir) = &cli.task {
+        return match forge::tasks::runner::run(dir).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("forge: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     // None of these involve the model, so none needs a key.
     match &cli.command {
         Some(Command::Ps) => return ps(),
@@ -513,9 +531,13 @@ impl Startup {
         let model = named
             .or(self.chosen_model)
             .or_else(|| self.provider.default_model.map(str::to_owned))?;
+        let effort = forge::platform::home_dir().and_then(|home| {
+            Selection::in_dir(home.join(".forge-agent")).thinking(self.provider.id, &model)
+        });
         Some(Connection {
             provider: self.provider,
             key: self.key,
+            effort,
             model,
         })
     }
@@ -527,11 +549,16 @@ struct Connection {
     provider: &'static ProviderInfo,
     key: Option<String>,
     model: String,
+    /// How hard the model should think, as chosen for it with `/thinking`.
+    effort: Option<String>,
 }
 
 impl PartialEq for Connection {
     fn eq(&self, other: &Self) -> bool {
-        self.provider.id == other.provider.id && self.key == other.key && self.model == other.model
+        self.provider.id == other.provider.id
+            && self.key == other.key
+            && self.model == other.model
+            && self.effort == other.effort
     }
 }
 
@@ -539,8 +566,8 @@ impl Connection {
     /// Send the session's requests here from now on.
     fn attach(self, board: &Switchboard) -> Result<(), Box<dyn std::error::Error>> {
         let endpoint = self.provider.endpoint(|name| env::var(name).ok());
-        let adapter = OpenAiCompatible::new(self.provider.id, &endpoint, self.key)?;
-        board.connect(self.provider.id, Arc::new(adapter), self.model);
+        let adapter = forge::providers::connect(self.provider, &endpoint, self.key)?;
+        board.connect_thinking(self.provider.id, adapter, self.model, self.effort);
         Ok(())
     }
 
@@ -1072,7 +1099,6 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     registry.register(Arc::new(Grep))?;
     registry.register(Arc::new(EditFile))?;
     registry.register(Arc::new(WriteFile))?;
-    registry.register(Arc::new(Bash))?;
     registry.register(Arc::new(TodoWrite))?;
     if cli.ask_user {
         registry.register(Arc::new(forge::tools::ask_user::AskUser))?;
@@ -1080,6 +1106,19 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
 
     // The command that detached us chose the id, so it can print it.
     let id = cli.worker.clone().unwrap_or_else(new_session_id);
+    // Only with a screen: somebody has to hear that a task ended.
+    let owner = cli.resume.as_ref().unwrap_or(&id);
+    let tasks = match env::current_exe() {
+        Ok(forge) if cli.ask_user => Some(Tasks::new(&sessions_dir(&home), owner, forge)),
+        _ => None,
+    };
+    match &tasks {
+        Some(tasks) => {
+            registry.register(Arc::new(BashOrTask(tasks.clone())))?;
+            registry.register(Arc::new(StopTask(tasks.clone())))?;
+        }
+        None => registry.register(Arc::new(Bash))?,
+    }
     let worker = cli.worker.is_some();
     if !worker && let Some(notice) = forge::project_dir::warning(&workspace) {
         eprintln!("forge: {notice}");
@@ -1166,6 +1205,8 @@ async fn run(cli: Cli, startup: Startup) -> Result<StopReason, Box<dyn std::erro
     }
     config.skill_manifest = skill_manifest;
     config.artifacts_dir = Some(sessions.join(&id).join("artifacts"));
+    config.tasks = tasks;
+    config.woken = cli.woken;
     config.compaction = cli.context_window.map(CompactionConfig::new);
     config.mode = mode_of(cli.mode, cli.dangerously_skip_permissions);
     if let Some(n) = cli.limits.max_turns {

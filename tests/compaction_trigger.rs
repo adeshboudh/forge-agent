@@ -184,6 +184,7 @@ fn a_usage_reading_from_before_a_prune_is_not_trusted() {
         duration_ms: 1,
         truncated: false,
         site: None,
+        pictures: vec![],
     };
     let call = |id: &str| EventPayload::ToolCall {
         id: id.into(),

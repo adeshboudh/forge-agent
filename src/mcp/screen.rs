@@ -24,6 +24,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::risk;
 use crate::platform::{self, Process};
 
 /// The longest control or window name in a question. The place comes after it
@@ -63,6 +64,9 @@ pub enum Verdict {
     /// more than `curl localhost` in a command, so it is asked about like one:
     /// in `work`, not in `auto`.
     Local,
+    /// A step on a website in forge's own, empty browser, and neither the model
+    /// nor forge sees harm in it (`risk`). Asked about as `Local` is.
+    Harmless,
     Asks,
     /// The person said "always" to this place.
     Granted,
@@ -81,6 +85,12 @@ pub struct Reach {
 }
 
 impl Reach {
+    /// A website, which shows the model only what its own browser may open.
+    /// A desktop app is not: it is the person's, with their data in it.
+    pub fn is_website(&self) -> bool {
+        matches!(self.place, Some(Place::Site(_)))
+    }
+
     fn asks(what: impl Into<String>) -> Self {
         Self {
             what: what.into(),
@@ -93,7 +103,10 @@ impl Reach {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Label {
+    /// For a person: `button "Save"`.
     text: String,
+    /// `Save`, whole.
+    name: String,
     /// Inside an `iframe`, which can belong to another website.
     framed: bool,
 }
@@ -109,6 +122,11 @@ struct State {
     refs: HashMap<String, Label>,
     /// The website they were read on. On any other they mean nothing.
     refs_site: Option<String>,
+    /// The last thing acted on may have put the focus into a frame, so a key
+    /// could go to another website.
+    focus_in_frame: bool,
+    /// The open dialog is an `alert`, which can only be closed.
+    only_alert: bool,
     /// Cua's snapshots: whose window, and its rows.
     windows: HashMap<String, (u32, HashMap<String, String>)>,
 }
@@ -120,6 +138,8 @@ pub struct Screen {
     state: Mutex<State>,
     /// `platform::process`, or a table in tests.
     look_up: fn(u32) -> Option<Process>,
+    /// Ask by what a step could cost and not by website.
+    by_risk: bool,
 }
 
 impl Screen {
@@ -128,7 +148,19 @@ impl Screen {
             driver,
             state: Mutex::default(),
             look_up: platform::process,
+            by_risk: false,
         }
+    }
+
+    /// For the browser that forge starts itself: see `risk` for why not for any
+    /// other.
+    pub fn by_risk(mut self) -> Self {
+        self.by_risk = true;
+        self
+    }
+
+    pub fn is_by_risk(&self) -> bool {
+        self.by_risk
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -136,14 +168,20 @@ impl Screen {
     }
 
     /// What this call would do. `args` have passed the server's schema.
-    pub fn judge(&self, tool: &str, args: &Value) -> Reach {
+    /// `says`: why the model itself calls it a high risk, if it does.
+    pub fn judge(&self, tool: &str, args: &Value, says: Option<&str>) -> Reach {
         let state = self.state();
         let mut reach = match self.driver {
+            Driver::Playwright if self.by_risk => {
+                weigh(&state, tool, args, says, browser(&state, tool, args))
+            }
             Driver::Playwright => browser(&state, tool, args),
             Driver::Cua => desktop(&state, self.look_up, tool, args),
         };
-        if matches!(reach.verdict, Verdict::Asks | Verdict::Local)
-            && reach
+        if matches!(
+            reach.verdict,
+            Verdict::Asks | Verdict::Local | Verdict::Harmless
+        )            && reach
                 .place
                 .as_ref()
                 .is_some_and(|p| state.granted.contains(p))
@@ -168,10 +206,16 @@ impl Screen {
         let state = &mut *guard;
         match self.driver {
             Driver::Playwright => {
+                // Before the call, while the refs are still those it was
+                // judged by. A call that failed has run this far too.
+                if text.is_none() {
+                    follow_focus(state, tool, args);
+                }
                 let known = matches!(
                     tool,
                     "browser_navigate"
                         | "browser_snapshot"
+                        | "browser_take_screenshot"
                         | "browser_click"
                         | "browser_hover"
                         | "browser_type"
@@ -201,12 +245,29 @@ impl Screen {
                     }
                     Some(text) => page_site(text),
                 };
-                // A snapshot of one part has no line for a frame around it.
+                if let Some(text) = text {
+                    state.only_alert = is_alert(text);
+                }
                 if let Some(text) = text
                     && tool == "browser_snapshot"
-                    && args.get("target").is_none()
                 {
-                    state.refs = page_refs(text);
+                    let mut refs = page_refs(text);
+                    if args.get("target").is_some() {
+                        // One part has no line for a frame around it, but a ref
+                        // from a frame is written `f1e2`.
+                        for (reference, label) in &mut refs {
+                            label.framed |= reference.starts_with('f');
+                        }
+                        // The rest of the page is still there.
+                        if state.refs_site == state.site {
+                            refs.extend(
+                                std::mem::take(&mut state.refs)
+                                    .into_iter()
+                                    .filter(|(r, _)| !text.contains(&format!("[ref={r}]"))),
+                            );
+                        }
+                    }
+                    state.refs = refs;
                     state.refs_site.clone_from(&state.site);
                 }
             }
@@ -249,6 +310,49 @@ fn shown(text: &str) -> String {
 
 // ---- Playwright ----
 
+/// The element a ref of the last snapshot stands for, if it still does.
+fn listed<'a>(state: &'a State, target: &str) -> Option<&'a Label> {
+    let label = state.refs.get(target);
+    label.filter(|_| state.site.is_none() || state.site == state.refs_site)
+}
+
+/// Whether a target that is not in the snapshot is a selector that can only
+/// find something in the page itself. To reach into a frame, Playwright's
+/// selectors need a word with "frame" in it. What looks like a ref is an old one.
+fn in_the_page_itself(target: &str) -> bool {
+    let reference = target.trim_start_matches(|c: char| c == 'f' || c.is_ascii_digit());
+    let old_ref = reference
+        .strip_prefix('e')
+        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    let lower = target.to_ascii_lowercase();
+    !target.is_empty()
+        && !old_ref
+        && !["frame", "aria-ref", "internal:"].iter().any(|w| lower.contains(w))
+}
+
+/// Keep track of whether the next key may go to a frame.
+///
+/// NAIVE: a page can also move the focus into a frame by itself, and a selector
+/// such as `#pay` can be a frame without saying so. The driver tells us neither. The person allowed that page, and it chose the frame.
+fn follow_focus(state: &mut State, tool: &str, args: &Value) {
+    match tool {
+        "browser_navigate" => state.focus_in_frame = false,
+        "browser_click" | "browser_type" | "browser_select_option" => {
+            let target = text_arg(args, "target").unwrap_or_default();
+            state.focus_in_frame = match listed(state, target) {
+                // A click on the frame as a whole lands inside it as well.
+                Some(label) => label.framed || label.text.starts_with("iframe"),
+                None => !in_the_page_itself(target),
+            };
+        }
+        // It walks through the page's fields and on into its frames.
+        "browser_press_key" if text_arg(args, "key").is_some_and(|k| k.contains("Tab")) => {
+            state.focus_in_frame = true;
+        }
+        _ => {}
+    }
+}
+
 /// Prints text that the page chose, and does nothing to the page.
 fn listing(tool: &str) -> bool {
     matches!(tool, "browser_console_messages" | "browser_network_requests")
@@ -259,8 +363,8 @@ fn browser(state: &State, tool: &str, args: &Value) -> Reach {
         verdict: Verdict::Reads,
         ..Reach::asks(what)
     };
-    // No "always": a key goes to whatever has the focus, which can be a frame
-    // from another website, and forge cannot see which.
+    // No "always": a dialog can ask anything, and a key goes to whatever has the
+    // focus, which here may be a frame from another website.
     let somewhere = |what: String| {
         let site = state.site.as_deref();
         Reach {
@@ -287,7 +391,14 @@ fn browser(state: &State, tool: &str, args: &Value) -> Reach {
         "browser_close" if only(args, &[]) => return reads("close the browser"),
         "browser_press_key" if only(args, &["key"]) => {
             let key = text_arg(args, "key").unwrap_or_default();
-            return somewhere(format!("press the key \"{}\"", shown(key)));
+            let what = format!("press the key \"{}\"", in_quotes(key));
+            // Part of typing on a page, so covered like typing is.
+            return match &state.site {
+                Some(site) if !state.focus_in_frame => {
+                    on_site(format!("{what} on {site}"), site.clone())
+                }
+                _ => somewhere(what),
+            };
         }
         "browser_handle_dialog" if only(args, &["accept", "promptText"]) => {
             let yes = args.get("accept").and_then(Value::as_bool) == Some(true);
@@ -295,6 +406,10 @@ fn browser(state: &State, tool: &str, args: &Value) -> Reach {
         }
         "browser_snapshot" if only(args, &["target", "depth", "boxes"]) => {
             return reads("read the page");
+        }
+        // Like the snapshot: it shows what the person let the model open.
+        "browser_take_screenshot" if only(args, &["element", "target", "fullPage"]) => {
+            return reads("take a picture of the page");
         }
         "browser_snapshot" => {
             return Reach::asks(match text_arg(args, "filename") {
@@ -335,12 +450,9 @@ fn browser(state: &State, tool: &str, args: &Value) -> Reach {
         }
     };
     let target = text_arg(args, "target").unwrap_or_default();
-    let label = state
-        .refs
-        .get(target)
-        .filter(|_| state.site.is_none() || state.site == state.refs_site);
+    let label = listed(state, target);
     let name = label.map_or_else(
-        || format!("the element {:?}", shown(target)),
+        || format!("the element \"{}\"", in_quotes(target)),
         |l| l.text.clone(),
     );
     match (&state.site, label) {
@@ -348,11 +460,65 @@ fn browser(state: &State, tool: &str, args: &Value) -> Reach {
             on_site(format!("{verb} {name} on {site}"), site.clone())
         }
         (Some(site), Some(_)) => Reach::asks(format!("{verb} {name} in a frame inside {site}")),
+        // Text goes into a field and does nothing by itself, so a field found by
+        // a selector is enough. A click can be on anything: that asks.
+        (Some(site), None) if tool == "browser_type" && in_the_page_itself(target) => {
+            on_site(format!("{verb} {name} on {site}"), site.clone())
+        }
         (Some(site), None) => Reach::asks(format!(
             "{verb} {name}, not in the last snapshot, on {site}"
         )),
         (None, _) => Reach::asks(format!("{verb} {name} on a page forge cannot identify")),
     }
+}
+
+/// The same step in forge's own browser: a question if it could do harm, and
+/// none if not, wherever it is.
+fn weigh(state: &State, tool: &str, args: &Value, says: Option<&str>, reach: Reach) -> Reach {
+    // A page this computer serves is the one being built. Trying its "Delete"
+    // button is the test.
+    if !risk::ACTS.contains(&tool) || reach.verdict == Verdict::Local {
+        return reach;
+    }
+    let site = match tool {
+        "browser_navigate" => text_arg(args, "url").and_then(site_of),
+        _ => state.site.clone(),
+    };
+    let Some(site) = site else {
+        return reach;
+    };
+    let target = text_arg(args, "target").unwrap_or_default();
+    let name = match listed(state, target) {
+        Some(label) => label.name.as_str(),
+        // What a selector says is all there is to go by.
+        None => target,
+    };
+    let harmless_dialog = tool == "browser_handle_dialog" && state.only_alert;
+    let seen = risk::seen(tool, args, name).filter(|_| !harmless_dialog);
+    let why = match (seen, says) {
+        (Some(seen), None) => Some(seen.to_owned()),
+        (Some(seen), Some(says)) => Some(format!("{seen}; the agent says: {}", shown(says))),
+        (None, Some(says)) => Some(format!("the agent says: {}", shown(says))),
+        (None, None) => None,
+    };
+    if let Some(why) = why {
+        // About this step alone, also where the person said "always".
+        return Reach::asks(format!("{}. Risk: {why}", reach.what));
+    }
+    // An old ref: the driver refuses it, or it is something forge never read.
+    let unknown = !target.is_empty() && listed(state, target).is_none() && !in_the_page_itself(target);
+    if unknown || risk::is_private(&site) {
+        return reach;
+    }
+    Reach {
+        verdict: Verdict::Harmless,
+        ..reach
+    }
+}
+
+/// For a name between quotes: it cannot end them and go on as forge's words.
+fn in_quotes(name: &str) -> String {
+    shown(name).replace('"', "'")
 }
 
 fn on_site(what: String, site: String) -> Reach {
@@ -392,6 +558,13 @@ fn is_local(site: &str) -> bool {
             .trim_matches(['[', ']'])
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether the open dialog is an `alert`. Only the first line under the heading
+/// is surely the driver's: a dialog's text can hold line breaks.
+fn is_alert(text: &str) -> bool {
+    let mut lines = text.lines().skip_while(|l| !l.starts_with("### Modal state"));
+    lines.nth(1).is_some_and(|l| l.starts_with("- [\"alert\" dialog "))
 }
 
 /// Whether the driver, or something pretending to be it, says where we are.
@@ -457,10 +630,11 @@ fn page_refs(text: &str) -> HashMap<String, Label> {
         let text = if name.is_empty() {
             shown(role)
         } else {
-            format!("{} \"{}\"", shown(role), shown(&name))
+            format!("{} \"{}\"", shown(role), in_quotes(&name))
         };
         let label = Label {
             text,
+            name,
             framed: frame.is_some(),
         };
         refs.entry(reference.to_owned())
@@ -756,7 +930,7 @@ mod tests {
     }
 
     fn click(screen: &Screen, target: &str) -> Reach {
-        screen.judge("browser_click", &json!({"target": target}))
+        screen.judge("browser_click", &json!({"target": target}), None)
     }
 
     #[test]
@@ -772,7 +946,7 @@ mod tests {
         let screen = on_page();
         assert_eq!(
             click(&screen, "e2").what,
-            format!("click button \"Save \"x\" [ref=e99]: hi\" on {SITE}")
+            format!("click button \"Save 'x' [ref=e99]: hi\" on {SITE}")
         );
         for fake in ["e99", "e98"] {
             assert_eq!(click(&screen, fake).covers, None, "{fake}");
@@ -790,7 +964,7 @@ mod tests {
         }
         let open = |url: &str| {
             screen
-                .judge("browser_navigate", &json!({"url": url}))
+                .judge("browser_navigate", &json!({"url": url}), None)
                 .verdict
         };
         assert_eq!(open("http://site.example:43125/other?q=1"), Verdict::Granted);
@@ -850,24 +1024,63 @@ mod tests {
     }
 
     #[test]
-    fn a_key_and_a_dialog_are_never_covered_by_a_yes() {
+    fn a_yes_covers_typing_and_keys_but_no_dialog_and_no_frame() {
         let screen = on_page();
         screen.learn(
             "browser_navigate",
             &json!({}),
             Some("### Page\n- Page URL: https://shop.example/"),
         );
-        let open = screen.judge("browser_navigate", &json!({"url": "https://shop.example/"}));
+        let open = screen.judge("browser_navigate", &json!({"url": "https://shop.example/"}), None);
         assert_eq!(open.verdict, Verdict::Asks);
         screen.grant(&open);
+        let type_into = |target: &str| {
+            screen.judge("browser_type", &json!({"target": target, "text": "x"}), None).verdict
+        };
+        let key = |name: &str| screen.judge("browser_press_key", &json!({"key": name}), None);
+        // What `tool.rs` does around a call.
+        let run = |tool: &str, args: Value| {
+            screen.learn(tool, &args, None);
+            let page = "### Page\n- Page URL: https://shop.example/";
+            screen.learn(tool, &args, Some(page));
+        };
+        for target in ["#search", "text=Name", "input[name=q]"] {
+            assert_eq!(type_into(target), Verdict::Granted, "{target}");
+        }
+        // Refs of another page, and ways into a frame.
+        for target in ["e5", "f1e2", "", "#pay >> internal:control=enter-frame >> input",
+            "frameLocator('#pay').locator('input')", "aria-ref=f1e2"] {
+            assert_eq!(type_into(target), Verdict::Asks, "{target}");
+        }
+        assert_eq!(key("Enter").verdict, Verdict::Granted);
+
         for (tool, args) in [
-            ("browser_press_key", json!({"key": "Enter"})),
-            ("browser_handle_dialog", json!({"accept": true})),
+            ("browser_click", json!({"target": "f1e2"})),
+            ("browser_click", json!({"target": "iframe#pay"})),
+            ("browser_press_key", json!({"key": "Shift+Tab"})),
         ] {
-            let reach = screen.judge(tool, &args);
-            assert_eq!(reach.verdict, Verdict::Asks, "{tool}");
-            assert_eq!(reach.covers, None, "{tool}");
-            assert!(reach.what.ends_with("on https://shop.example"), "{}", reach.what);
+            run(tool, args);
+            let reach = key("Enter");
+            assert_eq!((reach.verdict, reach.covers), (Verdict::Asks, None), "{tool}");
+            run("browser_type", json!({"target": "#search", "text": "x"}));
+            assert_eq!(key("Enter").verdict, Verdict::Granted, "back in the page");
+        }
+
+        let dialog = screen.judge("browser_handle_dialog", &json!({"accept": true}), None);
+        assert_eq!((dialog.verdict, dialog.covers), (Verdict::Asks, None));
+        assert!(dialog.what.ends_with("on https://shop.example"), "{}", dialog.what);
+    }
+
+    #[test]
+    fn a_click_on_a_frame_as_a_whole_takes_the_focus_into_it() {
+        let screen = on_page();
+        screen.grant(&click(&screen, "e5"));
+        let key = || screen.judge("browser_press_key", &json!({"key": "4"}), None).verdict;
+        for (target, verdict) in [("e5", Verdict::Granted), ("e7", Verdict::Asks)] {
+            let args = json!({"target": target});
+            screen.learn("browser_click", &args, None);
+            screen.learn("browser_click", &args, Some(ALERT));
+            assert_eq!(key(), verdict, "{target}");
         }
     }
 
@@ -962,7 +1175,7 @@ mod tests {
     fn a_snapshot_only_reads_unless_an_argument_says_otherwise() {
         let screen = on_page();
         screen.grant(&click(&screen, "e5"));
-        let judge = |args| screen.judge("browser_snapshot", &args);
+        let judge = |args| screen.judge("browser_snapshot", &args, None);
         assert_eq!(judge(json!({})).verdict, Verdict::Reads);
         assert_eq!(
             judge(json!({"depth": 2, "filename": null})).verdict,
@@ -981,15 +1194,103 @@ mod tests {
         for tool in [
             "browser_evaluate",
             "browser_file_upload",
-            "browser_press_key",
         ] {
-            let reach = screen.judge(tool, &json!({}));
+            let reach = screen.judge(tool, &json!({}), None);
             assert_eq!(
                 (reach.verdict, reach.covers),
                 (Verdict::Asks, None),
                 "{tool}"
             );
         }
+    }
+
+    // ---- forge's own browser, by risk ----
+
+    const SHOP: &str = "### Page\n- Page URL: https://shop.example/\n### Snapshot\n```yaml\n- button \"Classic\" [ref=e1]\n- button \"Pay now\" [ref=e2]\n- textbox \"Password\" [ref=e3]\n- textbox \"Search\" [ref=e4]\n- iframe [ref=e5]:\n  - textbox \"Card number\" [ref=f1e1]\n  - button \"Close\" [ref=f1e2]\n```";
+
+    fn own(page: &str) -> Screen {
+        let screen = Screen::new(Driver::Playwright).by_risk();
+        screen.learn("browser_snapshot", &json!({}), Some(page));
+        screen
+    }
+
+    fn on(screen: &Screen, tool: &str, target: &str) -> Reach {
+        screen.judge(tool, &json!({"target": target, "text": "x"}), None)
+    }
+
+    #[test]
+    fn looking_around_and_playing_is_not_asked_about_and_paying_is() {
+        let screen = own(SHOP);
+        let click = |target| screen.judge("browser_click", &json!({"target": target}), None);
+        for target in ["e1", "f1e2", "text=Kassadin"] {
+            assert_eq!(click(target).verdict, Verdict::Harmless, "{target}");
+        }
+        assert_eq!(on(&screen, "browser_type", "e4").verdict, Verdict::Harmless);
+        let key = screen.judge("browser_press_key", &json!({"key": "Enter"}), None);
+        assert_eq!(key.verdict, Verdict::Harmless);
+
+        let pay = click("e2");
+        assert_eq!(pay.verdict, Verdict::Asks);
+        assert_eq!(
+            pay.what,
+            "click button \"Pay now\" on https://shop.example. Risk: may spend money"
+        );
+        for target in ["e3", "f1e1"] {
+            assert_eq!(on(&screen, "browser_type", target).verdict, Verdict::Asks, "{target}");
+        }
+        for target in ["text=Pay now", "e99"] {
+            assert_eq!(click(target).verdict, Verdict::Asks, "{target}");
+        }
+    }
+
+    #[test]
+    fn either_reader_can_raise_the_risk_and_an_always_does_not_lower_it() {
+        let screen = own(SHOP);
+        let click = |target, says| screen.judge("browser_click", &json!({"target": target}), says);
+        screen.grant(&click("e1", None));
+        assert_eq!(click("e1", None).verdict, Verdict::Granted);
+        // The model called neither of these high, or only the model did.
+        for (target, says) in [("e2", None), ("e1", Some("starts a paid trial"))] {
+            let reach = click(target, says);
+            assert_eq!((reach.verdict, reach.covers), (Verdict::Asks, None), "{target}");
+        }
+    }
+
+    #[test]
+    fn on_the_page_being_built_nothing_is_a_risk() {
+        let screen = own(&SHOP.replace("https://shop.example", "http://localhost:3000"));
+        assert_eq!(on(&screen, "browser_type", "e3").verdict, Verdict::Local);
+        let pay = screen.judge("browser_click", &json!({"target": "e2"}), Some("pays"));
+        assert_eq!(pay.verdict, Verdict::Local);
+        // Somebody's router is not that page.
+        let router = own(&SHOP.replace("https://shop.example", "http://192.168.1.1"));
+        let click = router.judge("browser_click", &json!({"target": "e1"}), None);
+        assert_eq!(click.verdict, Verdict::Asks);
+    }
+
+    #[test]
+    fn a_part_of_the_page_adds_names_and_keeps_the_others() {
+        let screen = own(SHOP);
+        let part = "### Page\n- Page URL: https://shop.example/\n```yaml\n- button \"Delete\" [ref=e7]\n- button \"Classic\" [ref=e2]\n```";
+        screen.learn("browser_snapshot", &json!({"target": "e6"}), Some(part));
+        let click = |target| screen.judge("browser_click", &json!({"target": target}), None);
+        assert!(click("e7").what.contains("may delete"));
+        assert_eq!(click("e1").verdict, Verdict::Harmless, "still known");
+        assert_eq!(click("e2").verdict, Verdict::Harmless, "the newer name counts");
+    }
+
+    #[test]
+    fn closing_an_alert_is_free_and_agreeing_to_a_question_is_not() {
+        let dialog = |kind: &str, accept: bool| {
+            let page = format!("### Page\n- Page URL: https://shop.example/\n### Modal state\n- [\"{kind}\" dialog with message \"Sure?\"]: can be handled");
+            let screen = own(SHOP);
+            screen.learn("browser_click", &json!({}), None);
+            screen.learn("browser_click", &json!({}), Some(&page));
+            screen.judge("browser_handle_dialog", &json!({"accept": accept}), None).verdict
+        };
+        assert_eq!(dialog("alert", true), Verdict::Harmless);
+        assert_eq!(dialog("confirm", false), Verdict::Harmless);
+        assert_eq!(dialog("confirm", true), Verdict::Asks);
     }
 
     // ---- desktop ----
@@ -1026,19 +1327,19 @@ mod tests {
     fn a_desktop_click_names_the_button_and_the_program() {
         let screen = desk();
         let args = json!({"pid": 10, "element_token": "s00000001:2"});
-        let reach = screen.judge("click", &args);
+        let reach = screen.judge("click", &args, None);
         assert_eq!(reach.what, "click button \"Save\" in gedit (process 10)");
         screen.grant(&reach);
-        assert_eq!(screen.judge("click", &args).verdict, Verdict::Granted);
+        assert_eq!(screen.judge("click", &args, None).verdict, Verdict::Granted);
         assert_eq!(
             screen
-                .judge("get_window_state", &json!({"pid": 10}))
+                .judge("get_window_state", &json!({"pid": 10}), None)
                 .verdict,
             Verdict::Granted
         );
         assert_eq!(
             screen
-                .judge("get_window_state", &json!({"pid": 20}))
+                .judge("get_window_state", &json!({"pid": 20}), None)
                 .verdict,
             Verdict::Asks
         );
@@ -1051,10 +1352,10 @@ mod tests {
         }
         let mut screen = desk();
         let args = json!({"pid": 10});
-        screen.grant(&screen.judge("get_window_state", &args));
+        screen.grant(&screen.judge("get_window_state", &args, None));
         screen.look_up = later;
         assert_eq!(
-            screen.judge("get_window_state", &args).verdict,
+            screen.judge("get_window_state", &args, None).verdict,
             Verdict::Asks
         );
     }
@@ -1062,7 +1363,7 @@ mod tests {
     #[test]
     fn what_reaches_past_the_allowed_app_asks_every_time() {
         let screen = desk();
-        screen.grant(&screen.judge("click", &json!({"pid": 10, "x": 1, "y": 1})));
+        screen.grant(&screen.judge("click", &json!({"pid": 10, "x": 1, "y": 1}), None));
         for (tool, args) in [
             ("click", json!({"pid": 10, "element_token": "s00000009:2"})),
             (
@@ -1086,7 +1387,7 @@ mod tests {
             ("run_steps", json!({"pid": 10})),
             ("clipboard_read", json!({})),
         ] {
-            let reach = screen.judge(tool, &args);
+            let reach = screen.judge(tool, &args, None);
             assert_eq!(
                 (reach.verdict, reach.covers),
                 (Verdict::Asks, None),
@@ -1094,7 +1395,7 @@ mod tests {
             );
         }
         // A token of another app's window is not that app's.
-        let reach = screen.judge("click", &json!({"pid": 20, "element_token": "s00000001:2"}));
+        let reach = screen.judge("click", &json!({"pid": 20, "element_token": "s00000001:2"}), None);
         assert_eq!(reach.covers, None);
     }
 
@@ -1103,7 +1404,7 @@ mod tests {
         let screen = desk();
         for pid in [30, 31] {
             for tool in ["type_text", "get_window_state", "some_new_tool"] {
-                let reach = screen.judge(tool, &json!({"pid": pid, "text": "rm -rf ~"}));
+                let reach = screen.judge(tool, &json!({"pid": pid, "text": "rm -rf ~"}), None);
                 assert!(matches!(reach.verdict, Verdict::Refused(_)), "{tool} {pid}");
             }
         }

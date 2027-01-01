@@ -15,5 +15,6 @@ pub mod security;
 pub mod session;
 pub mod skill_cli;
 pub mod skills;
+pub mod tasks;
 pub mod tools;
 pub mod undo;

@@ -2,7 +2,7 @@ mod support;
 
 use forge::providers::openai_compatible::OpenAiCompatible;
 use forge::providers::provider::{
-    LlmProvider, ModelMessage, ModelRequest, ModelResponse, ModelStopReason, ModelToolCall,
+    Image, ImageKind, LlmProvider, ModelMessage, ModelRequest, ModelResponse, ModelStopReason, ModelToolCall,
     ProviderError,
 };
 use forge::tools::registry::ToolSchema;
@@ -21,6 +21,7 @@ fn request(messages: Vec<ModelMessage>) -> ModelRequest {
         }],
         model: "muse-spark-1.3".into(),
         max_tokens: Some(100),
+        effort: None,
     }
 }
 
@@ -83,11 +84,13 @@ async fn sends_the_chat_completions_shape() {
             tool_call_id: "c1".into(),
             content: "data".into(),
             ok: true,
+            images: vec![],
         },
         ModelMessage::Tool {
             tool_call_id: "c2".into(),
             content: "bad args".into(),
             ok: false,
+            images: vec![],
         },
     ];
     provider(&mock.url)
@@ -125,6 +128,58 @@ async fn sends_the_chat_completions_shape() {
             }}]
         })
     );
+}
+
+#[tokio::test]
+async fn pictures_follow_the_last_tool_result_in_a_user_message() {
+    let done = || (200, reply(json!({"role": "assistant", "content": "ok"}), "stop"));
+    let mock = support::serve(vec![done(), done()]).await;
+    let result = |id: &str, images| ModelMessage::Tool {
+        tool_call_id: id.into(),
+        content: "done".into(),
+        ok: true,
+        images,
+    };
+    let image = |kind, data: &[u8]| Image {
+        kind,
+        data: data.into(),
+    };
+    let mut history = user();
+    history.extend([
+        result("c1", vec![image(ImageKind::Png, b"one")]),
+        result("c2", vec![]),
+        result("c3", vec![image(ImageKind::Jpeg, b"two")]),
+    ]);
+    for then in [None, Some("go on")] {
+        let mut history = history.clone();
+        history.extend(then.map(|text| ModelMessage::User {
+            content: text.into(),
+        }));
+        provider(&mock.url)
+            .generate(request(history), CancellationToken::new())
+            .await
+            .unwrap();
+    }
+
+    let seen = mock.seen.lock().unwrap();
+    let sent = seen[0].body["messages"].as_array().unwrap();
+    let roles: Vec<&str> = sent.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["user", "tool", "tool", "tool", "user"]);
+    assert_eq!(sent[1]["content"], "done", "the results stay plain text");
+    let parts = sent[4]["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 4);
+    assert!(parts[0]["text"].as_str().unwrap().contains("tool call c1,"));
+    assert_eq!(
+        parts[1],
+        json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,b25l"}})
+    );
+    assert!(parts[2]["text"].as_str().unwrap().contains("tool call c3,"));
+    assert_eq!(parts[3]["image_url"]["url"], "data:image/jpeg;base64,dHdv");
+
+    // What the person says next comes after them, in a message of its own.
+    let next = seen[1].body["messages"].as_array().unwrap();
+    assert_eq!(next[..5], sent[..], "the same bytes, so the cache still fits");
+    assert_eq!(next[5], json!({"role": "user", "content": "go on"}));
 }
 
 #[tokio::test]
@@ -284,4 +339,14 @@ async fn a_trailing_slash_on_the_base_url_does_not_double_up() {
             .head
             .starts_with("get /v1/models ")
     );
+}
+
+#[tokio::test]
+async fn how_hard_to_think_is_sent_only_when_it_was_chosen() {
+    for (effort, sent) in [(Some("xhigh"), json!("xhigh")), (None, Value::Null)] {
+        let mock = support::serve(vec![(200, reply(json!({"role": "assistant", "content": "ok"}), "stop"))]).await;
+        let asked = ModelRequest { effort: effort.map(str::to_owned), ..request(user()) };
+        provider(&mock.url).generate(asked, CancellationToken::new()).await.unwrap();
+        assert_eq!(mock.seen.lock().unwrap()[0].body["reasoning_effort"], sent);
+    }
 }

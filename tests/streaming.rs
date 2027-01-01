@@ -47,6 +47,7 @@ async fn stream(body: String) -> (Result<ModelResponse, ProviderError>, Vec<Stri
         tools: vec![],
         model: "m".into(),
         max_tokens: None,
+        effort: None,
     };
     let response = provider
         .generate_streaming(request, sender, Default::default())

@@ -25,19 +25,21 @@ fn reorders_or_hides(c: char) -> bool {
     matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
 }
 
+/// Text with what a terminal would act on, or not show, spelled out.
+pub fn visible(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\n' | '\t' => c.to_string(),
+            c if c.is_control() || reorders_or_hides(c) => c.escape_default().to_string(),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
 /// Everything that will be acted on, in full: a person cannot approve what they
 /// cannot see. Control characters are shown escaped, not dropped, so nothing
 /// can hide.
 pub fn preview(args: &Value) -> String {
-    let visible = |text: &str| -> String {
-        text.chars()
-            .map(|c| match c {
-                '\n' | '\t' => c.to_string(),
-                c if c.is_control() || reorders_or_hides(c) => c.escape_default().to_string(),
-                c => c.to_string(),
-            })
-            .collect()
-    };
     let Some(fields) = args.as_object() else {
         return visible(&args.to_string());
     };
@@ -168,6 +170,12 @@ pub fn describe(payload: &EventPayload) -> Vec<String> {
             restored.len(),
             removed.len()
         )],
+        EventPayload::TaskEnd { command, outcome, person: true, .. } => {
+            vec![format!("! {}: {outcome}", clean(command))]
+        }
+        EventPayload::TaskEnd { task, command, outcome, .. } => {
+            vec![format!("background task {task} ended, {outcome}: {}", clean(command))]
+        }
         // Silence is success. A complaint shows what the model was told.
         EventPayload::HookRun {
             hook,
@@ -231,6 +239,9 @@ fn show(payload: &EventPayload) {
                     "[y] once  [a] always this session: {}  [N] no:",
                     clean(place)
                 )
+            }
+            Some(place) => {
+                format!("[y] yes, this session: {}  [N] no:", clean(place))
             }
             None if *can_remember => {
                 "[y] once  [a] always, this command in this folder  [N] no:".to_owned()

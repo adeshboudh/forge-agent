@@ -53,6 +53,8 @@ impl Tty {
         // Tests must not reach the network for the price list.
         command.env("FORGE_PRICES_URL", "off");
         command.env("FORGE_UPDATE_URL", "off");
+        // Tests bring their own providers and models.
+        command.env("FORGE_UNTESTED", "1");
         for (name, value) in env {
             command.env(name, value);
         }

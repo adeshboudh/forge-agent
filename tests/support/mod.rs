@@ -56,7 +56,7 @@ pub async fn serve(responses: Vec<(u16, String)>) -> Mock {
                 head,
                 body: serde_json::from_slice(&data[start..]).unwrap_or(Value::Null),
             });
-            let kind = if body.starts_with("data:") || body.starts_with(':') {
+            let kind = if ["data:", "event:", ":"].iter().any(|start| body.starts_with(start)) {
                 "text/event-stream"
             } else {
                 "application/json"

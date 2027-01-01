@@ -51,6 +51,7 @@ fn history(turns: u32, tokens: usize) -> MemoryLog {
                 duration_ms: 1,
                 truncated: false,
                 site: None,
+                pictures: vec![],
             },
         )
         .unwrap();
