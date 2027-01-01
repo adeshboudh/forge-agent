@@ -64,6 +64,7 @@ async fn the_usage_event_carries_cached_tokens_and_the_cost_at_that_moment() {
             output_tokens,
             cache_read_tokens,
             cost_usd,
+            ..
         },
     ] = events.as_slice()
     else {

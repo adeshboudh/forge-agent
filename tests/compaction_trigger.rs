@@ -175,6 +175,7 @@ fn a_usage_reading_from_before_a_prune_is_not_trusted() {
         output_tokens: 1,
         cache_read_tokens: None,
         cost_usd: None,
+        summary: false,
     };
     let result = |id: &str| EventPayload::ToolResult {
         id: id.into(),

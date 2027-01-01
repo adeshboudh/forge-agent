@@ -112,6 +112,7 @@ fn wire_format_is_stable() {
                 output_tokens: 2,
                 cache_read_tokens: None,
                 cost_usd: None,
+                summary: false,
             },
             json!({"type": "usage", "inputTokens": 10, "outputTokens": 2}),
         ),
@@ -154,6 +155,11 @@ fn a_usage_event_without_cache_or_cost_still_reads_and_leaves_them_out() {
     };
     assert_eq!((*cache_read_tokens, *cost_usd), (None, None));
     assert_eq!(serde_json::to_string(&payload).unwrap(), old);
+
+    let marked = r#"{"type":"usage","inputTokens":10,"outputTokens":2,"summary":true}"#;
+    let payload: EventPayload = serde_json::from_str(marked).unwrap();
+    assert!(matches!(payload, EventPayload::Usage { summary: true, .. }));
+    assert_eq!(serde_json::to_string(&payload).unwrap(), marked);
 }
 
 #[test]

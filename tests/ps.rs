@@ -186,6 +186,7 @@ fn the_summary_carries_the_model_the_window_and_the_last_measured_prompt() {
         output_tokens: 10,
         cache_read_tokens: None,
         cost_usd: None,
+        summary: false,
     };
     let mut windowed = start("/w", "go");
     if let EventPayload::RunStart { context_window, .. } = &mut windowed {

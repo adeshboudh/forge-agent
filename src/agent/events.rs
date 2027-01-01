@@ -335,6 +335,12 @@ pub enum EventPayload {
         /// published price (not the same as free).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cost_usd: Option<f64>,
+        /// The request that wrote a checkpoint, not a turn of the conversation.
+        /// It was paid for like any other, but its prompt says nothing about how
+        /// full the context is. A field and not an event of its own, so that an
+        /// older forge can still read the log.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        summary: bool,
     },
     /// `recoverable` matters: a failing test command is data for the model,
     /// not a crash.

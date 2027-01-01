@@ -395,6 +395,7 @@ mod tests {
                 output_tokens: 1,
                 cache_read_tokens: None,
                 cost_usd: None,
+                summary: false,
             },
             EventPayload::AssistantMessage {
                 text: "ab".into(),

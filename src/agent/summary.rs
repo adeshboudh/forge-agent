@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::events::{Event, EventPayload};
 use super::report;
 use crate::providers::provider::{
-    LlmProvider, ModelMessage, ModelRequest, ModelStopReason, ProviderError,
+    LlmProvider, ModelMessage, ModelRequest, ModelResponse, ModelStopReason, ModelUsage, ProviderError,
 };
 
 const SYSTEM: &str = "You write a context checkpoint for a coding agent that is running out of \
@@ -177,6 +177,20 @@ fn files_touched(events: &[Event]) -> String {
     }
 }
 
+/// What came of asking for a summary.
+pub struct Written {
+    pub text: Result<String, ProviderError>,
+    /// What the request used. Also there for an answer that was refused below:
+    /// the provider bills that one too.
+    pub usage: Option<ModelUsage>,
+}
+
+impl From<ProviderError> for Written {
+    fn from(error: ProviderError) -> Self {
+        Self { text: Err(error), usage: None }
+    }
+}
+
 /// The text for a `context.checkpoint` that keeps everything from `cut_seq`.
 ///
 /// Fails rather than returning a partial summary: a cut-off one would quietly
@@ -187,11 +201,10 @@ pub async fn write_checkpoint(
     history: &[Event],
     cut_seq: u64,
     cancel: CancellationToken,
-) -> Result<String, ProviderError> {
-    let end = history
-        .iter()
-        .position(|e| e.seq == cut_seq)
-        .ok_or_else(|| ProviderError::Other("the checkpoint cut is not in the log".into()))?;
+) -> Written {
+    let Some(end) = history.iter().position(|e| e.seq == cut_seq) else {
+        return ProviderError::Other("the checkpoint cut is not in the log".into()).into();
+    };
     // Chain on the newest checkpoint: only what came after its cut is new.
     let previous = history.iter().rev().find_map(|e| match &e.payload {
         EventPayload::ContextCheckpoint {
@@ -231,8 +244,18 @@ pub async fn write_checkpoint(
         max_tokens: None,
         effort: None,
     };
-    let response = provider.generate(request, cancel).await?;
+    let response = match provider.generate(request, cancel).await {
+        Ok(response) => response,
+        Err(error) => return error.into(),
+    };
+    Written {
+        text: checked(&response).map(|text| format!("{text}{}", files_touched(&history[..end]))),
+        usage: response.usage,
+    }
+}
 
+/// The summary in the reply, if it is a whole one.
+fn checked(response: &ModelResponse) -> Result<&str, ProviderError> {
     let text = response.text.trim();
     if response.stop_reason != ModelStopReason::Stop || !response.tool_calls.is_empty() {
         return Err(ProviderError::Other(format!(
@@ -243,7 +266,7 @@ pub async fn write_checkpoint(
     if text.is_empty() {
         return Err(ProviderError::Other("the summary was empty".into()));
     }
-    Ok(format!("{text}{}", files_touched(&history[..end])))
+    Ok(text)
 }
 
 #[cfg(test)]

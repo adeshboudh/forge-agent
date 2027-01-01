@@ -4,9 +4,8 @@
 //! the logs already (`usage`), so this adds them up. A sub-agent has a log of its
 //! own in the same directory, and is counted by it.
 //!
-//! What the logs do not have is missing here too: a log that was deleted, a reply
-//! that failed half-way, and the request that sums up a long chat (compaction),
-//! whose usage is not recorded yet.
+//! What the logs do not have is missing here too: a log that was deleted, and a
+//! reply that failed half-way.
 //!
 //! NAIVE: every log is read in full each time, like `list`. An index, or totals
 //! kept per day, comes if that gets slow.
@@ -86,7 +85,7 @@ pub fn by_day(dir: &Path, zone: &TimeZone) -> Result<Usage, SessionError> {
             let Ok(Event { ts, payload, .. }) = serde_json::from_str(line) else {
                 continue;
             };
-            let EventPayload::Usage { input_tokens, output_tokens, cache_read_tokens, cost_usd } = payload else {
+            let EventPayload::Usage { input_tokens, output_tokens, cache_read_tokens, cost_usd, .. } = payload else {
                 continue;
             };
             let Ok(at) = ts.parse::<Timestamp>() else {

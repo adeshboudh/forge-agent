@@ -591,8 +591,11 @@ impl Watch {
                 output_tokens,
                 cache_read_tokens,
                 cost_usd,
+                summary,
             } => {
-                self.tokens = Some(*input_tokens);
+                if !summary {
+                    self.tokens = Some(*input_tokens);
+                }
                 self.total_in += input_tokens;
                 self.total_out += output_tokens;
                 self.total_cached += cache_read_tokens.unwrap_or(0);
@@ -5956,6 +5959,7 @@ mod tests {
             output_tokens: 800,
             cache_read_tokens: Some(3_000),
             cost_usd: Some(0.0123),
+            summary: false,
         });
         w
     }
@@ -6323,6 +6327,7 @@ mod tests {
             output_tokens: out,
             cache_read_tokens: cached,
             cost_usd: cost,
+            summary: false,
         };
         w.apply(&usage(10_000, Some(8_000), 500, Some(0.01)));
         w.apply(&usage(12_000, Some(11_000), 700, Some(0.02)));
@@ -6341,6 +6346,15 @@ mod tests {
             screen_tick(&w, 0).contains("$0.0300+"),
             "a floor, not the total"
         );
+        // A summary's request costs money, but is not the size of the chat.
+        w.apply(&EventPayload::Usage {
+            input_tokens: 50_000,
+            output_tokens: 90,
+            cache_read_tokens: None,
+            cost_usd: Some(0.07),
+            summary: true,
+        });
+        assert_eq!((w.tokens, w.total_in), (Some(1_000), 73_000));
     }
 
     #[test]

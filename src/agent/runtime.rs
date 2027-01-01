@@ -23,7 +23,8 @@ use super::reminders::{Budget, reminder, stale_check, tampered, unfinished};
 use super::summary::write_checkpoint;
 use crate::providers::pricing::PriceBook;
 use crate::providers::provider::{
-    LlmProvider, ModelRequest, ModelResponse, ModelStopReason, ModelToolCall, ProviderError,
+    LlmProvider, ModelRequest, ModelResponse, ModelStopReason, ModelToolCall, ModelUsage,
+    ProviderError,
 };
 use crate::security::allow::Allowed;
 use crate::security::commands::CommandRules;
@@ -409,7 +410,10 @@ impl Runtime {
                             cancel.clone(),
                         )
                         .await;
-                        match written {
+                        if let Some(usage) = written.usage {
+                            out.emit(turn, self.used(usage, true)).await?;
+                        }
+                        match written.text {
                             Ok(summary) => {
                                 let event = EventPayload::ContextCheckpoint {
                                     summary,
@@ -497,26 +501,7 @@ impl Runtime {
                 }
             };
             if let Some(usage) = response.usage {
-                // Priced by whoever answered, read now: `/connect` can switch
-                // provider between turns.
-                let cost_usd = self
-                    .pricing
-                    .as_ref()
-                    .and_then(|book| book.get(self.provider.id(), &self.model()))
-                    .map(|price| {
-                        price.cost(
-                            usage.input_tokens,
-                            usage.cached_input_tokens,
-                            usage.output_tokens,
-                        )
-                    });
-                let usage = EventPayload::Usage {
-                    input_tokens: usage.input_tokens,
-                    output_tokens: usage.output_tokens,
-                    cache_read_tokens: usage.cached_input_tokens,
-                    cost_usd,
-                };
-                out.emit(turn, usage).await?;
+                out.emit(turn, self.used(usage, false)).await?;
             }
 
             // A reply cut off mid-way may carry half-written arguments.
@@ -807,6 +792,19 @@ impl Runtime {
         let confine = self.config.confine.as_deref();
         hook.run(event, &self.config.workspace_root, confine, cancel)
             .await
+    }
+
+    /// The log's record of what a request used. Priced by whoever answered, read
+    /// now: `/connect` can switch provider between turns.
+    fn used(&self, usage: ModelUsage, summary: bool) -> EventPayload {
+        let price = self.pricing.as_ref().and_then(|book| book.get(self.provider.id(), &self.model()));
+        EventPayload::Usage {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cache_read_tokens: usage.cached_input_tokens,
+            cost_usd: price.map(|p| p.cost(usage.input_tokens, usage.cached_input_tokens, usage.output_tokens)),
+            summary,
+        }
     }
 
     /// The outer `Result` is the log failing; the inner one is the provider.

@@ -81,10 +81,11 @@ pub fn threshold(context_window: u64) -> u64 {
 /// The provider reports the size of the request it just served, so the
 /// newest results are not counted. A `usage` older than the last prune or
 /// checkpoint describes a prompt that no longer exists, so it is ignored
-/// until the next reply brings a fresh one.
+/// until the next reply brings a fresh one. The request that wrote a checkpoint
+/// had a prompt of its own, so it measures nothing here.
 pub fn measured_tokens(history: &[Event]) -> Option<u64> {
     history.iter().rev().find_map(|e| match &e.payload {
-        EventPayload::Usage { input_tokens, .. } => Some(Some(*input_tokens)),
+        EventPayload::Usage { input_tokens, summary: false, .. } => Some(Some(*input_tokens)),
         EventPayload::ContextPruned { .. } | EventPayload::ContextCheckpoint { .. } => Some(None),
         _ => None,
     })?
